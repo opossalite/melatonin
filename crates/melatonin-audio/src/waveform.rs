@@ -54,6 +54,7 @@ pub fn generate(
     cancel: &AtomicBool,
 ) -> Result<Waveform, WaveformError> {
     let err = |e: &dyn std::fmt::Display| WaveformError::Gst(e.to_string());
+    gst::init().map_err(|e| err(&e))?; // idempotent: do not rely on the engine having started first
     let uri = gst::glib::filename_to_uri(path, None).map_err(|e| err(&e))?;
     let pipeline = gst::parse::launch(&format!(
         "uridecodebin uri=\"{}\" ! audioconvert ! audio/x-raw,format=F32LE,layout=interleaved ! appsink name=sink sync=false max-buffers=64",

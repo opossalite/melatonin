@@ -88,6 +88,8 @@ pub struct Player {
     error_streak: u32,
     /// Told when a track starts, so lyrics can be looked up (set by `start`).
     lyrics: Option<crossbeam_channel::Sender<crate::LyricsCommand>>,
+    /// Asked to prepare seek-bar waveforms for the current and next track.
+    waveforms: Option<crate::WaveformClient>,
     previous_restart_secs: f64,
     last_position_save: Instant,
     seed: u64,
@@ -118,6 +120,7 @@ impl Player {
             loaded: false,
             error_streak: 0,
             lyrics: None,
+            waveforms: None,
             previous_restart_secs,
             last_position_save: Instant::now(),
             seed,
@@ -126,6 +129,10 @@ impl Player {
 
     pub fn set_lyrics(&mut self, tx: crossbeam_channel::Sender<crate::LyricsCommand>) {
         self.lyrics = Some(tx);
+    }
+
+    pub fn set_waveforms(&mut self, client: crate::WaveformClient) {
+        self.waveforms = Some(client);
     }
 
     pub fn engine(&self) -> &Engine {
@@ -183,6 +190,12 @@ impl Player {
             .and_then(|i| self.queue.entries().get(i));
         self.pending_next = next.map(|e| e.id);
         self.engine.set_next(next.map(|e| e.path.clone()));
+        if let Some(w) = &self.waveforms {
+            w.prepare(
+                self.queue.current().map(|e| e.path.clone()),
+                next.map(|e| e.path.clone()),
+            );
+        }
     }
 
     fn load_current(&mut self, play: bool, position_ms: u64) {
@@ -633,6 +646,33 @@ mod tests {
             })
             .collect();
         assert_eq!(told, ["a", "b"]);
+    }
+
+    #[test]
+    fn waveforms_are_prepared_for_current_then_next_track() {
+        use melatonin_core::fs_safety::AppFs;
+        use melatonin_core::paths::AppPaths;
+
+        let mut h = Harness::new();
+        let paths = AppPaths::rooted_at(h.dir.path());
+        let fs = AppFs::new(&paths);
+        fs.create_dir_all(&paths.data_dir).unwrap();
+        let (wtx, wrx) = async_channel::unbounded();
+        let (_keep_alive, shutdown) = crossbeam_channel::bounded::<()>(1);
+        h.player
+            .set_waveforms(crate::waveform::spawn(paths.clone(), fs, EventSink(wtx), shutdown).unwrap());
+
+        let items = vec![h.track("a", 0.5), h.track("b", 0.5)];
+        h.player.handle(PlayerCommand::Play { items, start: 0 });
+        // Event for the current track arrives; both files end up in the cache.
+        let first = wrx.recv_blocking().unwrap();
+        assert!(matches!(first, Event::Waveform { path, .. } if path.ends_with("a.wav")));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let cached = |paths: &AppPaths| std::fs::read_dir(paths.waveform_cache_dir()).map_or(0, |d| d.count());
+        while cached(&paths) < 2 {
+            assert!(Instant::now() < deadline, "next track's waveform was not prepared");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

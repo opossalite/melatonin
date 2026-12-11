@@ -7,6 +7,7 @@
 //! * `melatonin-player`: queue + engine (+ own DB connection). Commands, engine events, 4 Hz tick.
 //! * `melatonin-library`: scanning, regrouping, watcher events (own DB connection).
 //! * `melatonin-playlists`: playlist tree, edits, overrides, conflicts, watcher (own DB connection).
+//! * `melatonin-waveform`: seek-bar peaks for the current and next track, cached on disk.
 //! * `melatonin-lyrics` (+ `-online`): lyrics lookup. The online thread does the blocking network I/O.
 //! * GStreamer's own threads (engine bus thread, streaming threads).
 //!
@@ -19,6 +20,7 @@ pub mod library;
 pub mod lyrics;
 pub mod player;
 pub mod playlists;
+pub mod waveform;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,6 +41,7 @@ pub use lyrics::{LyricsCommand, LyricsState};
 pub use melatonin_lyrics::{Candidate, FoundLyrics, LyricsSource};
 pub use player::{PlayerCommand, PlayerSnapshot};
 pub use playlists::{PlaylistCommand, PlaylistView};
+pub use waveform::WaveformClient;
 
 /// Everything the UI needs to hear about.
 #[derive(Debug, Clone)]
@@ -75,6 +78,12 @@ pub enum Event {
         track: PathBuf,
         state: LyricsState,
     },
+    /// Peak data (0..=255 per bucket, 1200 buckets) for the CURRENT track's seek bar. Not sent
+    /// when the track cannot be decoded: clear the old waveform on `TrackChanged`.
+    Waveform {
+        path: PathBuf,
+        peaks: Vec<u8>,
+    },
     /// Alternatives from the online providers, for "choose another result".
     LyricsCandidates {
         track: PathBuf,
@@ -106,8 +115,8 @@ pub enum ServiceError {
     Other(String),
 }
 
-/// Threads that listen on the shutdown channel (player, library, playlists, lyrics).
-const SERVICE_THREADS: usize = 4;
+/// Threads that listen on the shutdown channel (player, library, playlists, lyrics, waveform).
+const SERVICE_THREADS: usize = 5;
 
 /// Handle used by the UI. Cheap to clone.
 #[derive(Clone)]
@@ -189,6 +198,9 @@ pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_ch
         shutdown_rx.clone(),
     )?;
 
+    // ---- waveform thread ----
+    let waveforms = waveform::spawn(paths.clone(), fs.clone(), sink.clone(), shutdown_rx.clone())?;
+
     // ---- player thread ----
     let player_db = Db::open(&paths.database_file())?;
     let device: String = player_db
@@ -203,12 +215,14 @@ pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_ch
     let restart_secs = config.playback.previous_restarts_after_secs;
     let player_sink = sink.clone();
     let player_lyrics = lyrics_tx.clone();
+    let player_waveforms = waveforms.clone();
     let player_shutdown = shutdown_rx.clone();
     std::thread::Builder::new()
         .name("melatonin-player".into())
         .spawn(move || {
             let mut player = player::Player::new(engine, player_db, player_sink, restart_secs);
             player.set_lyrics(player_lyrics);
+            player.set_waveforms(player_waveforms);
             if resume {
                 player.resume_on_launch();
             }

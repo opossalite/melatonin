@@ -158,4 +158,5 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Config typo | Last good config kept, toast with file and line |
 | Hostile theme name (`../`) | Names containing `/` or a leading `.` are rejected |
 | Skipping through the queue starts a lookup per track | One online thread handles requests in order and skips any whose generation is no longer current. Late results for a previous track are dropped (lyrics.rs) |
+| Skipping tracks queues up waveform decoding | `WaveformClient::prepare` cancels the in-flight decode at once if its track is no longer current or next (waveform.rs) |
 | Hostile online lyrics responses | Timeouts, typed errors, no HTML rendering (plain text only) |
