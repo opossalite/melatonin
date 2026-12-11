@@ -1,10 +1,8 @@
 //! Online lyrics providers. Each one is isolated: a broken provider (site redesign,
 //! API change) must fail with `ProviderError`, never panic or block others.
 //!
-//! Implemented: `lrclib` (https://lrclib.net, no key, synced).
-//! TODO (phase 6), with Tauon's t_lyrics.py as the reference:
-//! * `lrcmux`: GET https://api.lrcmux.dev/get?artist=&title=&format=json (no key, synced). Honour Retry-After on 429.
-//! * `lyrics.ovh`: GET https://api.lyrics.ovh/v1/{artist}/{title} (no key, plain).
+//! Implemented: `lrclib` (https://lrclib.net, synced), `lrcmux` (aggregator incl. Genius,
+//! synced), `lyrics.ovh` (plain). None need a key. Tauon's t_lyrics.py was the reference.
 //!
 //! DEFERRED (not phase 6): a direct `genius` provider. lrcmux already uses Genius as one
 //! of its upstream sources, so Melatonin gets Genius coverage without scraping. Only build
@@ -12,6 +10,8 @@
 //! `genius.rs`, tested against a saved fixture page. See IMPLEMENTATION_PLAN "Later" L.1.
 
 pub mod lrclib;
+pub mod lrcmux;
+pub mod lyrics_ovh;
 
 /// User-Agent for every request (no user data in it).
 pub const USER_AGENT: &str = concat!(
@@ -19,3 +19,13 @@ pub const USER_AGENT: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " (https://github.com/opossalite/melatonin)"
 );
+
+/// Shared HTTP agent: global timeout, no error-on-status (providers map status codes).
+pub(crate) fn http_agent(timeout: std::time::Duration, user_agent: &str) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .user_agent(user_agent)
+        .http_status_as_error(false)
+        .build()
+        .into()
+}

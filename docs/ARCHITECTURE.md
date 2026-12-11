@@ -151,6 +151,7 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Partial writes and crashes | All writes are atomic (temp file + fsync + rename + dir fsync) |
 | Our own writes triggering the watcher | Hidden `.…melatonin-tmp-*` temp files are ignored. TODO phase 4: ignore events whose content hash equals the last write |
 | Gapless race (queue edited while the next file is pre-rolled) | Controller reconciles on `TrackStarted` (player.rs) |
+| `about-to-finish` fires before the next file is registered (very short tracks) → engine hits EOS with entries left | `EndOfStream` handler continues with the next entry (a small gap, never silence). Tested (player.rs) |
 | Output device unplugged | Device monitor → fall back to the default output, keep the position, toast (engine.rs) |
 | Exclusive mode while PipeWire holds the card | Fails with a message. TODO phase 5: `org.freedesktop.ReserveDevice1` |
 | Config typo | Last good config kept, toast with file and line |

@@ -346,6 +346,15 @@ impl Player {
             EngineEvent::EndOfStream => {
                 self.loaded = false;
                 self.save_position(0);
+                // Normally the engine continues gaplessly into `pending_next` and never
+                // reaches EOS while the queue has more. It does when `about-to-finish` fired
+                // before the next file was registered (very short tracks, or a queue edit
+                // right at the end). Fall back to a (gapped) manual continue, not silence.
+                if self.state != PlayState::Stopped && self.queue.advance(Advance::Automatic).is_some() {
+                    tracing::info!("engine reached EOS with entries left: continuing without gapless");
+                    self.load_current(true, 0);
+                    self.emit_queue();
+                }
                 self.emit_player();
             }
             EngineEvent::Error { path, message } => self.on_error(path, message),
@@ -443,5 +452,203 @@ impl Player {
         }
         let _ = self.db.set_state(state_keys::QUEUE, &self.queue);
         self.engine.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Controller tests against the real engine with a clock-synced `fakesink` (no speakers).
+    //! Fixtures are short generated WAV files. Time-bound: each test finishes in a few seconds.
+    #![allow(clippy::disallowed_methods)]
+
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use crossbeam_channel::Receiver;
+    use melatonin_audio::EngineSettings;
+    use melatonin_core::config::PlaybackConfig;
+
+    use super::*;
+
+    fn write_wav(path: &Path, secs: f32) {
+        let rate = 22050u32;
+        let frames = (secs * rate as f32) as u32;
+        let mut data = Vec::new();
+        for i in 0..frames {
+            let v = ((i as f32 / rate as f32 * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16;
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        std::fs::write(path, out).unwrap();
+    }
+
+    struct Harness {
+        player: Player,
+        engine_rx: Receiver<EngineEvent>,
+        ui_rx: async_channel::Receiver<Event>,
+        dir: tempfile::TempDir,
+        titles: Vec<String>,
+        toasts: Vec<String>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (player, engine_rx, ui_rx) = Self::make_player(&dir);
+            Self {
+                player,
+                engine_rx,
+                ui_rx,
+                dir,
+                titles: vec![],
+                toasts: vec![],
+            }
+        }
+
+        fn make_player(dir: &tempfile::TempDir) -> (Player, Receiver<EngineEvent>, async_channel::Receiver<Event>) {
+            let (etx, engine_rx) = crossbeam_channel::unbounded();
+            let engine = Engine::with_sink_override(
+                EngineSettings::from(&PlaybackConfig::default()),
+                "default",
+                etx,
+                Some("fakesink".into()),
+            )
+            .unwrap();
+            let (utx, ui_rx) = async_channel::unbounded();
+            let db = Db::open(&dir.path().join("t.sqlite3")).unwrap();
+            (Player::new(Arc::new(engine), db, EventSink(utx), 3.0), engine_rx, ui_rx)
+        }
+
+        /// Create a track file `name` of `secs` seconds and return its queue item.
+        fn track(&self, name: &str, secs: f32) -> (PathBuf, PlaybackSource) {
+            let p = self.dir.path().join(format!("{name}.wav"));
+            write_wav(&p, secs);
+            (p, PlaybackSource::Loose)
+        }
+
+        fn drain_ui(&mut self) {
+            while let Ok(ev) = self.ui_rx.try_recv() {
+                match ev {
+                    Event::TrackChanged(e) => self.titles.push(e.path.file_stem().unwrap().to_string_lossy().into()),
+                    Event::Toast(t) => self.toasts.push(t),
+                    _ => {}
+                }
+            }
+        }
+
+        /// Feed engine events to the player until `done(harness)` or the timeout.
+        fn pump(&mut self, secs: u64, done: impl Fn(&Harness) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < deadline {
+                self.drain_ui();
+                if done(self) {
+                    return;
+                }
+                if let Ok(ev) = self.engine_rx.recv_timeout(Duration::from_millis(50)) {
+                    self.player.handle_engine(ev);
+                }
+            }
+            self.drain_ui();
+        }
+    }
+
+    #[test]
+    fn gapless_advance_follows_queue_order() {
+        let mut h = Harness::new();
+        let items = vec![h.track("a", 0.4), h.track("b", 0.4), h.track("c", 0.4)];
+        h.player.handle(PlayerCommand::Play { items, start: 0 });
+        h.pump(10, |h| h.titles.len() >= 3);
+        assert_eq!(h.titles, ["a", "b", "c"]);
+        assert_eq!(h.player.snapshot().current_index, Some(2));
+    }
+
+    #[test]
+    fn play_next_during_playback_is_played_next() {
+        let mut h = Harness::new();
+        let items = vec![h.track("a", 0.8), h.track("b", 0.4), h.track("c", 0.4)];
+        h.player.handle(PlayerCommand::Play { items, start: 0 });
+        let d = h.track("d", 0.4);
+        h.player.handle(PlayerCommand::PlayNext(vec![d]));
+        h.pump(10, |h| h.titles.len() >= 4);
+        assert_eq!(h.titles, ["a", "d", "b", "c"]);
+    }
+
+    #[test]
+    fn removing_the_pending_next_skips_it() {
+        let mut h = Harness::new();
+        let items = vec![h.track("a", 0.8), h.track("b", 0.4), h.track("c", 0.4)];
+        h.player.handle(PlayerCommand::Play { items, start: 0 });
+        let b_id = h.player.queue.entries()[1].id;
+        h.player.handle(PlayerCommand::Remove(b_id));
+        h.pump(10, |h| h.titles.len() >= 2);
+        assert_eq!(h.titles, ["a", "c"]);
+    }
+
+    #[test]
+    fn repeat_track_replays_gaplessly() {
+        let mut h = Harness::new();
+        let items = vec![h.track("a", 0.4), h.track("b", 0.4)];
+        h.player.handle(PlayerCommand::Play { items, start: 0 });
+        h.player.handle(PlayerCommand::SetRepeat(RepeatMode::Track));
+        h.pump(10, |h| h.titles.len() >= 3);
+        h.player.handle(PlayerCommand::Stop);
+        assert_eq!(h.titles[..3], ["a", "a", "a"]);
+    }
+
+    #[test]
+    fn queue_ends_after_last_track() {
+        let mut h = Harness::new();
+        let items = vec![h.track("a", 0.3)];
+        h.player.handle(PlayerCommand::Play { items, start: 0 });
+        h.pump(10, |h| {
+            h.player.snapshot().state == PlayState::Stopped && !h.titles.is_empty()
+        });
+        assert_eq!(h.titles, ["a"]);
+        assert_eq!(h.player.snapshot().state, PlayState::Stopped);
+    }
+
+    #[test]
+    fn unplayable_tracks_stop_after_error_streak() {
+        let mut h = Harness::new();
+        let items: Vec<_> = (0..8)
+            .map(|i| (h.dir.path().join(format!("missing{i}.wav")), PlaybackSource::Loose))
+            .collect();
+        h.player.handle(PlayerCommand::Play { items, start: 0 });
+        h.pump(10, |h| h.toasts.iter().any(|t| t.contains("repeated errors")));
+        assert!(
+            h.toasts.iter().any(|t| t.contains("repeated errors")),
+            "toasts: {:?}",
+            h.toasts
+        );
+        let cannot_play = h.toasts.iter().filter(|t| t.starts_with("Cannot play")).count();
+        assert_eq!(cannot_play, MAX_ERROR_STREAK as usize);
+    }
+
+    #[test]
+    fn queue_and_position_are_restored() {
+        let mut h = Harness::new();
+        let items = vec![h.track("a", 2.0), h.track("b", 0.4)];
+        h.player.handle(PlayerCommand::Play { items, start: 1 });
+        h.player.handle(PlayerCommand::Pause);
+        h.player.shutdown();
+        drop(h.player);
+
+        let (p2, _rx, _ui) = Harness::make_player(&h.dir);
+        let snap = p2.snapshot();
+        assert_eq!(snap.current.as_ref().and_then(|e| e.path.file_stem()).unwrap(), "b");
+        assert_eq!(snap.current_index, Some(1));
+        assert_eq!(snap.state, PlayState::Stopped, "no device is opened until Play");
     }
 }

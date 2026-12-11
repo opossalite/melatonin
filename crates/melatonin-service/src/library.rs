@@ -14,8 +14,9 @@ use crossbeam_channel::{Receiver, Sender, select, tick};
 use melatonin_core::config::{Config, expand_tilde};
 use melatonin_core::fs_safety::AppFs;
 use melatonin_core::grouping::GroupingOptions;
+use melatonin_core::model::AlbumId;
 use melatonin_core::paths::AppPaths;
-use melatonin_library::regroup::regroup_library;
+use melatonin_library::regroup::{self, regroup_library};
 use melatonin_library::scanner::{ScanEvent, ScanOptions, rescan_paths, scan_root};
 use melatonin_library::watch::{FsChange, FsWatcher, WatchError};
 use melatonin_storage::{Db, RootRow};
@@ -28,14 +29,12 @@ pub enum LibraryCommand {
     RescanAll,
     /// Config changed (roots, exclusions …).
     ConfigChanged(Box<Config>),
-    /// Manual album corrections.
-    MergeAlbums {
-        track_paths: Vec<PathBuf>,
-        group_id: String,
-    },
-    ClearCorrections {
-        track_paths: Vec<PathBuf>,
-    },
+    /// Manual album correction: merge albums into one.
+    MergeAlbums { albums: Vec<AlbumId> },
+    /// Manual album correction: move the selected tracks into a new album.
+    SplitAlbum { album: AlbumId, track_paths: Vec<PathBuf> },
+    /// Remove every manual correction affecting this album.
+    ResetAlbum { album: AlbumId },
 }
 
 const REGROUP_DEBOUNCE: Duration = Duration::from_millis(800);
@@ -148,21 +147,26 @@ impl Worker {
                     self.handle(LibraryCommand::RescanAll);
                 }
             }
-            LibraryCommand::MergeAlbums { track_paths, group_id } => {
-                if let Err(e) = self.db.assign_manual_group(&track_paths, &group_id) {
-                    self.sink
-                        .send(Event::Toast(format!("Could not save album correction: {e}")));
-                }
-                self.regroup();
+            LibraryCommand::MergeAlbums { albums } => {
+                let r = regroup::merge_albums(&mut self.db, &albums);
+                self.finish_correction(r.map(|_| ()), "save the album correction");
             }
-            LibraryCommand::ClearCorrections { track_paths } => {
-                if let Err(e) = self.db.clear_manual_groups(&track_paths) {
-                    self.sink
-                        .send(Event::Toast(format!("Could not reset album correction: {e}")));
-                }
-                self.regroup();
+            LibraryCommand::SplitAlbum { album, track_paths } => {
+                let r = regroup::split_album(&mut self.db, &album, &track_paths);
+                self.finish_correction(r.map(|_| ()), "save the album correction");
+            }
+            LibraryCommand::ResetAlbum { album } => {
+                let r = regroup::reset_album(&mut self.db, &album);
+                self.finish_correction(r, "reset the album correction");
             }
         }
+    }
+
+    fn finish_correction(&mut self, result: Result<(), melatonin_storage::DbError>, what: &str) {
+        if let Err(e) = result {
+            self.sink.send(Event::Toast(format!("Could not {what}: {e}")));
+        }
+        self.regroup();
     }
 
     /// Register configured roots in the DB, drop removed ones, (re)establish watches.

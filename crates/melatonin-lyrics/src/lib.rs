@@ -8,8 +8,8 @@
 //! Within a source, synced lyrics win over plain ones if `prefer_synced`.
 //! Source files are only read.
 //!
-//! STATUS: resolver, cache and the LRCLIB provider are implemented. lrcmux and lyrics.ovh
-//! are TODO (phase 6). A direct Genius provider is deferred: lrcmux already queries Genius
+//! STATUS: resolver, cache and the providers lrclib, lrcmux and lyrics.ovh are implemented
+//! (response parsing is tested on fixtures, never over the network). A direct Genius provider is deferred: lrcmux already queries Genius
 //! among its sources. See docs/IMPLEMENTATION_PLAN.md, phase 6 and "Later".
 
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
@@ -208,6 +208,8 @@ pub fn providers_from_config(cfg: &melatonin_core::config::LyricsConfig) -> Vec<
         .filter_map(|name| -> Option<Box<dyn LyricsProvider>> {
             match name.as_str() {
                 "lrclib" => Some(Box::new(providers::lrclib::Lrclib::new(timeout))),
+                "lrcmux" => Some(Box::new(providers::lrcmux::Lrcmux::new(timeout))),
+                "lyrics.ovh" => Some(Box::new(providers::lyrics_ovh::LyricsOvh::new(timeout))),
                 other => {
                     tracing::debug!("lyrics provider `{other}` not implemented yet");
                     None

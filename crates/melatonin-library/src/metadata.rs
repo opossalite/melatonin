@@ -1,10 +1,11 @@
 //! Read-only metadata extraction with `lofty` (spec §13). Files are opened for READING
 //! only. Lofty's write APIs must never be called anywhere in Melatonin.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use lofty::config::{ParseOptions, ParsingMode};
-use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::prelude::{Accessor, ItemKey};
 use lofty::tag::Tag;
 use melatonin_core::model::{AudioProperties, ReplayGainInfo, TrackMeta};
@@ -79,6 +80,7 @@ pub fn read_track_meta(path: &Path, split_separators: &[String]) -> Result<Track
     for tag in tags {
         fill_from_tag(&mut meta, tag, split_separators);
     }
+    capture_native_tags(path, tagged.file_type(), &mut meta.raw_tags);
     Ok(meta)
 }
 
@@ -185,7 +187,7 @@ fn fill_from_tag(meta: &mut TrackMeta, tag: &Tag, seps: &[String]) {
     meta.has_embedded_lyrics |= tag.get_string(ItemKey::Lyrics).is_some_and(|l| !l.trim().is_empty());
 
     // Preserve every known item under its native key (spec §13: keep what we do not display).
-    // TODO(phase 3): also capture keys lofty's generic Tag drops (format-specific readers).
+    // Keys the generic Tag drops are added by `capture_native_tags`.
     let tag_type = tag.tag_type();
     for item in tag.items() {
         let key = item
@@ -198,6 +200,102 @@ fn fill_from_tag(meta: &mut TrackMeta, tag: &Tag, seps: &[String]) {
             if !entry.iter().any(|v| v == text) && text.len() < 4096 {
                 entry.push(text.to_string());
             }
+        }
+    }
+}
+
+const MAX_RAW_VALUE_LEN: usize = 4096;
+
+fn push_raw(raw: &mut BTreeMap<String, Vec<String>>, key: &str, value: &str) {
+    let value = value.trim();
+    if key.is_empty() || value.is_empty() || value.len() >= MAX_RAW_VALUE_LEN {
+        return;
+    }
+    let entry = raw.entry(key.to_uppercase()).or_default();
+    if !entry.iter().any(|v| v == value) {
+        entry.push(value.to_string());
+    }
+}
+
+fn raw_options() -> ParseOptions {
+    ParseOptions::new()
+        .parsing_mode(ParsingMode::Relaxed)
+        .read_properties(false)
+        .read_cover_art(false)
+}
+
+/// Spec §13: preserve every tag, even ones we do not display. lofty's generic `Tag`
+/// drops keys it has no mapping for (custom Vorbis fields, APE items, ID3v2 TXXX), so
+/// the concrete tag types are read directly. This re-opens the file (without audio
+/// properties or pictures; the OS page cache makes it cheap). Failures are ignored: raw
+/// tags are best-effort. Read-only.
+fn capture_native_tags(path: &Path, file_type: FileType, raw: &mut BTreeMap<String, Vec<String>>) {
+    use lofty::file::AudioFile;
+    let Ok(file) = std::fs::File::open(path) else { return };
+    let mut r = std::io::BufReader::new(file);
+    let o = raw_options();
+    match file_type {
+        FileType::Flac => {
+            if let Ok(f) = lofty::flac::FlacFile::read_from(&mut r, o) {
+                f.vorbis_comments().inspect(|t| raw_vorbis(t, raw));
+            }
+        }
+        FileType::Vorbis => {
+            if let Ok(f) = lofty::ogg::VorbisFile::read_from(&mut r, o) {
+                raw_vorbis(f.vorbis_comments(), raw);
+            }
+        }
+        FileType::Opus => {
+            if let Ok(f) = lofty::ogg::OpusFile::read_from(&mut r, o) {
+                raw_vorbis(f.vorbis_comments(), raw);
+            }
+        }
+        FileType::WavPack => {
+            if let Ok(f) = lofty::wavpack::WavPackFile::read_from(&mut r, o) {
+                f.ape().inspect(|t| raw_ape(t, raw));
+            }
+        }
+        FileType::Ape => {
+            if let Ok(f) = lofty::ape::ApeFile::read_from(&mut r, o) {
+                f.ape().inspect(|t| raw_ape(t, raw));
+            }
+        }
+        FileType::Mpeg => {
+            if let Ok(f) = lofty::mpeg::MpegFile::read_from(&mut r, o) {
+                f.id3v2().inspect(|t| raw_id3v2(t, raw));
+                f.ape().inspect(|t| raw_ape(t, raw));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn raw_vorbis(tag: &lofty::ogg::tag::VorbisComments, raw: &mut BTreeMap<String, Vec<String>>) {
+    for (k, v) in tag.items() {
+        push_raw(raw, k, v);
+    }
+}
+
+fn raw_ape(tag: &lofty::ape::ApeTag, raw: &mut BTreeMap<String, Vec<String>>) {
+    for item in tag {
+        if let Some(text) = item.value().text() {
+            push_raw(raw, item.key(), text);
+        }
+    }
+}
+
+/// ID3v2: user text (`TXXX:<description>`) and plain text frames (`TIT2`, `TPE1`, …).
+fn raw_id3v2(tag: &lofty::id3::v2::Id3v2Tag, raw: &mut BTreeMap<String, Vec<String>>) {
+    use lofty::id3::v2::Frame;
+    for frame in tag {
+        match frame {
+            Frame::UserText(f) => push_raw(raw, &format!("TXXX:{}", f.description), &f.content),
+            Frame::Text(f) => {
+                for v in f.value.split('\0') {
+                    push_raw(raw, frame.id().as_str(), v);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -291,5 +389,70 @@ mod tests {
         assert!(is_audio_file(Path::new("/a/b.FLAC")));
         assert!(is_audio_file(Path::new("/a/b.wv")));
         assert!(!is_audio_file(Path::new("/a/cover.jpg")));
+    }
+
+    /// A minimal FLAC with no audio frames: STREAMINFO + VORBIS_COMMENT (built by hand, so
+    /// tests never need lofty's write APIs).
+    fn tiny_flac(comments: &[&str]) -> Vec<u8> {
+        let mut out = b"fLaC".to_vec();
+        // STREAMINFO (type 0, not last), 34 bytes.
+        out.extend([0x00, 0, 0, 34]);
+        out.extend([0x10, 0x00, 0x10, 0x00]); // block sizes 4096
+        out.extend([0; 6]); // frame sizes unknown
+        let packed: u64 = (44100u64 << 44) | (1 << 41) | (15 << 36); // 44.1 kHz, 2 ch, 16 bit, 0 samples
+        out.extend(packed.to_be_bytes());
+        out.extend([0; 16]); // md5
+        // VORBIS_COMMENT (type 4, last).
+        let mut vc = Vec::new();
+        let vendor = b"test";
+        vc.extend((vendor.len() as u32).to_le_bytes());
+        vc.extend(vendor);
+        vc.extend((comments.len() as u32).to_le_bytes());
+        for c in comments {
+            vc.extend((c.len() as u32).to_le_bytes());
+            vc.extend(c.as_bytes());
+        }
+        out.push(0x80 | 4);
+        out.extend(&(vc.len() as u32).to_be_bytes()[1..]);
+        out.extend(vc);
+        out
+    }
+
+    #[test]
+    fn raw_tags_keep_custom_vorbis_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.flac");
+        std::fs::write(
+            &path,
+            tiny_flac(&[
+                "TITLE=Song",
+                "ARTIST=A",
+                "MYFIELD=custom one",
+                "MYFIELD=custom two",
+                "mood=calm",
+            ]),
+        )
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let meta = read_track_meta(&path, &[]).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("Song"));
+        assert_eq!(meta.raw_tags["MYFIELD"], vec!["custom one", "custom two"]);
+        assert_eq!(meta.raw_tags["MOOD"], vec!["calm"]);
+        assert_eq!(meta.raw_tags["TITLE"], vec!["Song"]);
+        // Reading never modifies the file.
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn raw_tags_ignore_empty_and_oversized_values() {
+        let mut raw = BTreeMap::new();
+        push_raw(&mut raw, "K", "  ");
+        push_raw(&mut raw, "", "v");
+        push_raw(&mut raw, "K", &"x".repeat(MAX_RAW_VALUE_LEN));
+        push_raw(&mut raw, "k", "v");
+        push_raw(&mut raw, "K", "v");
+        assert_eq!(raw["K"], vec!["v"]);
+        assert_eq!(raw.len(), 1);
     }
 }
