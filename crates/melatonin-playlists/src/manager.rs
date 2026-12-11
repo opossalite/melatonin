@@ -683,4 +683,63 @@ mod tests {
             Err(PlaylistError::NotManaged)
         ));
     }
+
+    /// Malformed playlist files must neither break discovery nor crash loading: binary junk,
+    /// invalid UTF-8 / Latin-1, an empty file, a directory named like a playlist, a NUL-filled
+    /// line, a broken `.pls`.
+    #[test]
+    fn malformed_files_never_break_discovery_or_loading() {
+        let f = fx();
+        let dir = f.music.join("Playlists");
+        std::fs::write(dir.join("good.m3u8"), "#EXTM3U\n../A/01.flac\n").unwrap();
+        std::fs::write(
+            dir.join("junk.m3u8"),
+            [0u8, 159, 146, 150, 0, 0xFF, 0xFE, b'\n', 0, 1, 2],
+        )
+        .unwrap();
+        std::fs::write(dir.join("latin1.m3u"), b"#EXTM3U\nCaf\xe9/01.flac\n").unwrap();
+        std::fs::write(dir.join("empty.m3u8"), "").unwrap();
+        std::fs::write(
+            dir.join("broken.pls"),
+            "[playlist]\nFile1=\nNumberOfEntries=banana\nFile=\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("long.m3u8"),
+            format!("#EXTINF:{}\n{}\n", "9".repeat(5000), "x/".repeat(5000)),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("folder.m3u8")).unwrap();
+
+        let nodes = crate::discovery::discover(&[crate::discovery::PlaylistRoot {
+            path: dir.clone(),
+            kind: crate::discovery::RootKind::External,
+        }]);
+        assert!(
+            crate::discovery::find(&nodes, &dir.join("good.m3u8")).is_some(),
+            "the good playlist must still be listed"
+        );
+        for name in [
+            "good.m3u8",
+            "junk.m3u8",
+            "latin1.m3u",
+            "empty.m3u8",
+            "broken.pls",
+            "long.m3u8",
+        ] {
+            // Ok with whatever could be read, or a plain error: never a panic.
+            let _ = f.mgr.load(&dir.join(name));
+        }
+        assert_eq!(f.mgr.load(&dir.join("good.m3u8")).unwrap().entries.len(), 1);
+        assert_eq!(f.mgr.load(&dir.join("empty.m3u8")).unwrap().entries.len(), 0);
+        let latin = f.mgr.load(&dir.join("latin1.m3u")).unwrap();
+        assert!(
+            latin.entries[0]
+                .path
+                .as_ref()
+                .unwrap()
+                .to_string_lossy()
+                .contains("Caf\u{e9}")
+        );
+    }
 }

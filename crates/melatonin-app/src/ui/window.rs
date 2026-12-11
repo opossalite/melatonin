@@ -16,7 +16,7 @@
 
 use adw::prelude::*;
 use melatonin_core::model::{AlbumSort, SortDirection};
-use melatonin_service::{Event, ServiceHandle};
+use melatonin_service::{ArtworkTarget, Event, ServiceHandle};
 
 use super::Shared;
 use super::playbar::Playbar;
@@ -198,6 +198,16 @@ pub fn build(
     // ---- MPRIS (media keys, desktop media controls) ----
     let mpris = super::mpris::start(app, &window, &handle, &hold);
 
+    // ---- removable drives: re-check the library roots as soon as the desktop mounts or
+    // unmounts something, instead of waiting for the periodic check ----
+    let volumes = gtk::gio::VolumeMonitor::get();
+    {
+        let h = handle.clone();
+        volumes.connect_mount_added(move |_, _| h.library(melatonin_service::LibraryCommand::CheckAvailability));
+        let h = handle.clone();
+        volumes.connect_mount_removed(move |_, _| h.library(melatonin_service::LibraryCommand::CheckAvailability));
+    }
+
     // ---- event dispatch ----
     let reader = handle.open_reader().ok();
     let refresh_albums = move |model: &gtk::StringList| {
@@ -221,10 +231,23 @@ pub fn build(
     };
     refresh_albums(&albums_model);
     gtk::glib::spawn_future_local(async move {
+        let artwork = handle.artwork().clone();
+        let mut last_entry = None;
+        let _volumes = volumes; // keeps the monitor (and its signal handlers) alive with the window
         while let Ok(ev) = events.recv().await {
             mpris.on_event(&ev);
             match ev {
-                Event::Player(snap) => playbar.update(&snap),
+                Event::Player(snap) => {
+                    // Cover for the desktop's media controls (and later the now-playing panel).
+                    let id = snap.current.as_ref().map(|e| e.id);
+                    if id != last_entry {
+                        last_entry = id;
+                        if let Some(e) = &snap.current {
+                            artwork.request(ArtworkTarget::Track(e.path.clone()), 384);
+                        }
+                    }
+                    playbar.update(&snap)
+                }
                 Event::LibraryChanged => refresh_albums(&albums_model),
                 Event::Toast(t) => toasts.add_toast(adw::Toast::new(&t)),
                 Event::ScanProgress { seen, .. } => tracing::debug!(seen, "scanning"),

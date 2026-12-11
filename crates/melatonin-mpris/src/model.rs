@@ -330,3 +330,32 @@ mod tests {
         assert!(!d.observe(50_000, true, t0 + Duration::from_secs(7)));
     }
 }
+
+/// `file://` URL of a local path, percent-encoded (spaces, `#`, `?`, non-ASCII …), as
+/// `mpris:artUrl` wants it.
+pub fn file_url(path: &std::path::Path) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("file://");
+    for &b in path.as_os_str().as_encoded_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+
+    #[test]
+    fn file_urls_are_percent_encoded() {
+        assert_eq!(file_url(std::path::Path::new("/a/b.png")), "file:///a/b.png");
+        assert_eq!(
+            file_url(std::path::Path::new("/home/me/My Music/#1 hits/é.png")),
+            "file:///home/me/My%20Music/%231%20hits/%C3%A9.png"
+        );
+    }
+}

@@ -14,6 +14,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use melatonin_core::model::TrackMeta;
 use melatonin_storage::{Db, DbError, RootRow, ScannedTrack};
 use walkdir::WalkDir;
 
@@ -176,7 +177,7 @@ pub fn scan_root(
     };
     let mut seen: HashSet<PathBuf> = HashSet::with_capacity(stamps.len());
     let mut failed_dirs: Vec<PathBuf> = Vec::new();
-    let mut batch: Vec<ScannedTrack> = Vec::with_capacity(BATCH);
+    let mut pending: Vec<(PathBuf, u64, i64)> = Vec::with_capacity(BATCH);
     let mut visited = 0usize;
 
     let walker = WalkDir::new(&root.path)
@@ -229,25 +230,9 @@ pub fn scan_root(
             summary.unchanged += 1;
             continue;
         }
-        let track_meta = match read_track_meta(&path, &opts.split_separators) {
-            Ok(m) => m,
-            Err(e) => {
-                // Still index it: it may be playable, and the folder fallback names it.
-                on_event(ScanEvent::Warning(e.to_string()));
-                Default::default()
-            }
-        };
-        batch.push(ScannedTrack {
-            root_id: root.id,
-            path,
-            size,
-            mtime_ns: mtime,
-            meta: track_meta,
-        });
-        if batch.len() >= BATCH {
-            summary.added_or_updated += batch.len();
-            db.upsert_tracks(&batch)?;
-            batch.clear();
+        pending.push((path, size, mtime));
+        if pending.len() >= BATCH {
+            flush_pending(db, root, opts, &mut pending, &mut summary, &mut on_event)?;
             on_event(ScanEvent::Progress {
                 root: root.path.clone(),
                 seen: visited,
@@ -255,10 +240,7 @@ pub fn scan_root(
             });
         }
     }
-    if !batch.is_empty() {
-        summary.added_or_updated += batch.len();
-        db.upsert_tracks(&batch)?;
-    }
+    flush_pending(db, root, opts, &mut pending, &mut summary, &mut on_event)?;
 
     for dir in find_playlist_dirs(&root.path, opts) {
         on_event(ScanEvent::PlaylistDir(dir));
@@ -275,6 +257,62 @@ pub fn scan_root(
         db.mark_root_scanned(root.id)?;
     }
     Ok(summary)
+}
+
+/// Threads reading tags at once. Tag reading is mostly waiting on the disk, so a few threads
+/// overlap I/O latency (a clear win on SSD/network shares); more only adds seeks on an HDD.
+const READ_THREADS: usize = 4;
+
+/// Read the tags of `paths` with up to [`READ_THREADS`] threads, keeping the order.
+fn read_many(paths: &[&Path], separators: &[String]) -> Vec<Result<TrackMeta, String>> {
+    let one = |p: &Path| read_track_meta(p, separators).map_err(|e| e.to_string());
+    if paths.len() < 8 {
+        return paths.iter().map(|p| one(p)).collect();
+    }
+    let chunk = paths.len().div_ceil(READ_THREADS);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = paths
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().map(|p| one(p)).collect::<Vec<_>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("tag reader thread panicked"))
+            .collect()
+    })
+}
+
+/// Read the pending files' tags (in parallel) and write them to the DB in one batch. Files whose
+/// tags cannot be read are still indexed: they may be playable and the folder fallback names them.
+fn flush_pending(
+    db: &mut Db,
+    root: &RootRow,
+    opts: &ScanOptions,
+    pending: &mut Vec<(PathBuf, u64, i64)>,
+    summary: &mut ScanSummary,
+    on_event: &mut impl FnMut(ScanEvent),
+) -> Result<(), DbError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<&Path> = pending.iter().map(|(p, ..)| p.as_path()).collect();
+    let metas = read_many(&paths, &opts.split_separators);
+    let mut batch = Vec::with_capacity(pending.len());
+    for ((path, size, mtime_ns), meta) in pending.drain(..).zip(metas) {
+        let meta = meta.unwrap_or_else(|e| {
+            on_event(ScanEvent::Warning(e));
+            Default::default()
+        });
+        batch.push(ScannedTrack {
+            root_id: root.id,
+            path,
+            size,
+            mtime_ns,
+            meta,
+        });
+    }
+    summary.added_or_updated += batch.len();
+    db.upsert_tracks(&batch)
 }
 
 /// Directories named like playlist dirs anywhere below the root (not inside excluded dirs).
@@ -462,5 +500,47 @@ mod tests {
         std::fs::remove_dir_all(root_path.join("B")).unwrap();
         let s = rescan_paths(&mut db, &root, &[root_path.join("B")], &opts()).unwrap();
         assert_eq!(s.removed, 1);
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+
+    /// More files than one batch and one thread: every file is indexed exactly once, with its own
+    /// metadata (order preserved by `read_many`), and an unreadable file is indexed anyway.
+    #[test]
+    fn parallel_read_keeps_each_files_own_tags() {
+        let t = tempfile::tempdir().unwrap();
+        let root_path = t.path().join("m");
+        for i in 0..(BATCH + 40) {
+            melatonin_testkit::TinyFlac::new()
+                .tag("TITLE", &format!("T{i}"))
+                .tag("ALBUM", "Big")
+                .tag("TRACKNUMBER", &(i + 1).to_string())
+                .write(&root_path.join(format!("{i:04}.flac")));
+        }
+        melatonin_testkit::write_file(&root_path.join("broken.flac"), b"junk");
+        let mut db = Db::open_in_memory().unwrap();
+        db.upsert_root(&root_path).unwrap();
+        let root = db.roots().unwrap().remove(0);
+        let mut warnings = 0;
+        let s = scan_root(&mut db, &root, &ScanOptions::default(), &AtomicBool::new(false), |e| {
+            if matches!(e, ScanEvent::Warning(_)) {
+                warnings += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(s.added_or_updated, BATCH + 41);
+        assert_eq!(warnings, 1);
+        let all = db.all_tracks().unwrap();
+        assert_eq!(all.len(), BATCH + 41);
+        for i in [0, 7, BATCH - 1, BATCH, BATCH + 39] {
+            let tr = db
+                .track_by_path(&root_path.join(format!("{i:04}.flac")))
+                .unwrap()
+                .unwrap();
+            assert_eq!(tr.meta.title.as_deref(), Some(format!("T{i}").as_str()));
+        }
     }
 }

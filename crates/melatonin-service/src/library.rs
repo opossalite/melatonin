@@ -35,10 +35,22 @@ pub enum LibraryCommand {
     SplitAlbum { album: AlbumId, track_paths: Vec<PathBuf> },
     /// Remove every manual correction affecting this album.
     ResetAlbum { album: AlbumId },
+    /// A drive was mounted or unmounted (from the desktop's volume monitor): re-check the
+    /// library roots now instead of waiting for the periodic check.
+    CheckAvailability,
 }
 
 const REGROUP_DEBOUNCE: Duration = Duration::from_millis(800);
 const AVAILABILITY_CHECK: Duration = Duration::from_secs(30);
+
+/// Scanning a large library must not make the desktop sluggish: put this thread in the kernel's
+/// idle I/O class (only effective with the BFQ/CFQ-style schedulers; harmless elsewhere).
+fn lower_io_priority() {
+    use ioprio::{Class, Pid, Priority, Target};
+    if let Err(e) = ioprio::set_priority(Target::Process(Pid::from_raw(0)), Priority::new(Class::Idle)) {
+        tracing::debug!("could not lower the library thread's I/O priority: {e}");
+    }
+}
 
 pub fn spawn(
     paths: AppPaths,
@@ -53,6 +65,7 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("melatonin-library".into())
         .spawn(move || {
+            lower_io_priority();
             let mut w = Worker::new(db, config, sink, playlists);
             w.run(&rx, &shutdown);
         })
@@ -150,6 +163,7 @@ impl Worker {
                     self.handle(LibraryCommand::RescanAll);
                 }
             }
+            LibraryCommand::CheckAvailability => self.check_availability(),
             LibraryCommand::MergeAlbums { albums } => {
                 let r = regroup::merge_albums(&mut self.db, &albums);
                 self.finish_correction(r.map(|_| ()), "save the album correction");
@@ -310,5 +324,65 @@ impl Worker {
             }
             Err(e) => self.sink.send(Event::Toast(format!("Grouping albums failed: {e}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use melatonin_testkit::TinyFlac;
+
+    fn worker(root: &std::path::Path) -> (Worker, async_channel::Receiver<Event>) {
+        let (tx, rx) = async_channel::unbounded();
+        let (ptx, _prx) = crossbeam_channel::unbounded();
+        let mut config = Config::default();
+        config.library.roots = vec![root.to_path_buf()];
+        config.library.watch = false;
+        (
+            Worker::new(Db::open_in_memory().unwrap(), config, EventSink(tx), ptx),
+            rx,
+        )
+    }
+
+    fn root_state(w: &Worker) -> (bool, usize) {
+        let row = w.db.roots().unwrap().remove(0);
+        let tracks = w.db.scan_stamps(row.id).unwrap().len();
+        (row.available, tracks)
+    }
+
+    /// Unplugging a drive marks its root unavailable without deleting tracks; plugging it back
+    /// (CheckAvailability, no 30 s wait) makes it available again.
+    #[test]
+    fn check_availability_follows_the_drive() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("usb");
+        TinyFlac::new().tag("TITLE", "a").write(&root.join("a.flac"));
+        let (mut w, _events) = worker(&root);
+        w.handle(LibraryCommand::RescanAll);
+        assert_eq!(root_state(&w), (true, 1));
+
+        let away = t.path().join("usb-unplugged");
+        std::fs::rename(&root, &away).unwrap();
+        w.handle(LibraryCommand::CheckAvailability);
+        assert_eq!(
+            root_state(&w),
+            (false, 1),
+            "tracks must be kept while the drive is away"
+        );
+
+        std::fs::rename(&away, &root).unwrap();
+        w.handle(LibraryCommand::CheckAvailability);
+        assert_eq!(root_state(&w), (true, 1));
+    }
+
+    #[test]
+    fn io_priority_becomes_idle_for_the_calling_thread() {
+        std::thread::spawn(|| {
+            lower_io_priority();
+            let p = ioprio::get_priority(ioprio::Target::Process(ioprio::Pid::from_raw(0))).unwrap();
+            assert_eq!(p.class(), Some(ioprio::Class::Idle));
+        })
+        .join()
+        .unwrap();
     }
 }

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 async-channel = "2.5.0"
 crossbeam-channel = "0.5.17"
+ioprio = "0.2.0"
 melatonin-audio = { version = "0.1.0", path = "../melatonin-audio" }
 melatonin-core = { version = "0.1.0", path = "../melatonin-core" }
 melatonin-library = { version = "0.1.0", path = "../melatonin-library" }
@@ -22,4 +23,6 @@ tracing = "0.1.44"
 workspace = true
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+melatonin-testkit = { path = "../melatonin-testkit" }
 tempfile = "3.27.0"

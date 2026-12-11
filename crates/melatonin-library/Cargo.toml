@@ -22,4 +22,5 @@ walkdir = "2.5"
 workspace = true
 
 [dev-dependencies]
+melatonin-testkit = { path = "../melatonin-testkit" }
 tempfile = "3.27.0"

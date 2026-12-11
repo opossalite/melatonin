@@ -393,6 +393,47 @@ impl Db {
         Ok(out)
     }
 
+    /// One album by id (`None` when it no longer exists, e.g. after a regroup).
+    pub fn album(&self, id: &AlbumId) -> Result<Option<Album>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, title, artists_json, year, directory, track_count, disc_count, duration_ms,
+                        is_compilation, unavailable FROM albums WHERE id = ?1",
+                [id.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<i32>>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, bool>(8)?,
+                        r.get::<_, bool>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|r| {
+            Ok(Album {
+                id: AlbumId(r.0),
+                title: r.1,
+                artists: serde_json::from_str(&r.2)?,
+                year: r.3,
+                directory: blob_path(r.4),
+                track_count: r.5 as u32,
+                disc_count: r.6 as u32,
+                duration_ms: r.7 as u64,
+                is_compilation: r.8,
+                unavailable: r.9,
+            })
+        })
+        .transpose()
+    }
+
     // ------------------------------------------------- manual album corrections
 
     /// Assign tracks (by path) to a manual group. Used for both split and merge:

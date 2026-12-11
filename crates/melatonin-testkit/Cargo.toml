@@ -1,0 +1,13 @@
+[package]
+name = "melatonin-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Test support: builds tagged audio files and a fixture music library. Dev-dependency only."
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[lints]
+workspace = true

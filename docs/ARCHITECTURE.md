@@ -161,4 +161,8 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Skipping tracks queues up waveform decoding | `WaveformClient::prepare` cancels the in-flight decode at once if its track is no longer current or next (waveform.rs) |
 | Desktop "Raise"/"Quit" while the window is hidden | MPRIS `Raise` presents the window, `Quit` stops the services and releases the single background hold (app/ui/mpris.rs) |
 | No D-Bus session (containers, minimal setups) | MPRIS fails softly with a log line, the app runs without media keys |
+| Small cover art (e.g. 300 px) requested at 768 px | Thumbnails are never upscaled; the UI scales the widget (artwork.rs) |
+| Grid scrolled quickly: hundreds of art requests | Newest first, duplicates dropped; stale thumbnails simply land in the cache |
+| Album regrouped between request and generation | The album no longer exists: the answer is `path: None` (placeholder), the UI re-requests on `LibraryChanged` |
+| Drive unplugged / plugged back in | `CheckAvailability` from the desktop's mount signals; tracks are kept while the root is away |
 | Hostile online lyrics responses | Timeouts, typed errors, no HTML rendering (plain text only) |

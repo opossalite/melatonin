@@ -19,7 +19,7 @@ use melatonin_audio::PlayState;
 use melatonin_core::model::{PlaybackSource, RepeatMode, TrackMeta};
 use melatonin_core::queue::QueueEntry;
 use melatonin_mpris::{Hooks, start_with_name};
-use melatonin_service::{Event, PlayerCommand, PlayerSnapshot};
+use melatonin_service::{ArtworkTarget, Event, PlayerCommand, PlayerSnapshot};
 use mpris_server::zbus::proxy::{Builder as ProxyBuilder, CacheProperties};
 use mpris_server::zbus::{Connection, Proxy};
 use mpris_server::zbus::{ObjectPath, OwnedVariant};
@@ -167,6 +167,24 @@ fn mpris_round_trip() {
             );
             let trackid = ObjectPath::try_from(md["mpris:trackid"].try_clone().unwrap()).unwrap();
             assert_eq!(trackid.as_str(), "/io/github/opossalite/Melatonin/track/42");
+
+            // The cover arrives later, as a thumbnail event; a cover for another file is ignored.
+            mpris.on_event(&Event::Artwork {
+                target: ArtworkTarget::Track("/music/other.flac".into()),
+                size: 384,
+                path: Some("/cache/other.png".into()),
+            });
+            mpris.on_event(&Event::Artwork {
+                target: ArtworkTarget::Track("/music/song.flac".into()),
+                size: 384,
+                path: Some("/cache/my art.png".into()),
+            });
+            wait_until("artUrl", || async {
+                let md: HashMap<String, OwnedVariant> = player.get_property("Metadata").await.unwrap();
+                md.get("mpris:artUrl")
+                    .is_some_and(|v| String::try_from(v.try_clone().unwrap()).unwrap() == "file:///cache/my%20art.png")
+            })
+            .await;
 
             // Position is whatever the app pushed last.
             mpris.set_position(12_345);

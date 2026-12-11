@@ -11,16 +11,20 @@
 //! * `melatonin-lyrics` (+ `-online`): lyrics lookup. The online thread does the blocking network I/O.
 //! * GStreamer's own threads (engine bus thread, streaming threads).
 //!
-//! STATUS: player, library, playlists and lyrics are implemented. Config/theme hot
+//! STATUS: player, library, playlists, lyrics, waveform and artwork are implemented. Config/theme hot
 //! reload and the search index still need wiring here. See docs/IMPLEMENTATION_PLAN.md.
 
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+pub mod artwork;
 pub mod library;
 pub mod lyrics;
 pub mod player;
 pub mod playlists;
 pub mod waveform;
+
+#[cfg(test)]
+mod safety_tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,6 +40,7 @@ use melatonin_core::paths::AppPaths;
 use melatonin_core::queue::QueueEntry;
 use melatonin_storage::{Db, state_keys};
 
+pub use artwork::{ArtworkClient, ArtworkTarget};
 pub use library::LibraryCommand;
 pub use lyrics::{LyricsCommand, LyricsState};
 pub use melatonin_lyrics::{Candidate, FoundLyrics, LyricsSource};
@@ -84,6 +89,13 @@ pub enum Event {
         path: PathBuf,
         peaks: Vec<u8>,
     },
+    /// A thumbnail requested through `ServiceHandle::artwork`. `path` is a cached PNG, or `None`
+    /// when the target has no artwork (draw the placeholder).
+    Artwork {
+        target: ArtworkTarget,
+        size: u32,
+        path: Option<PathBuf>,
+    },
     /// Alternatives from the online providers, for "choose another result".
     LyricsCandidates {
         track: PathBuf,
@@ -116,7 +128,7 @@ pub enum ServiceError {
 }
 
 /// Threads that listen on the shutdown channel (player, library, playlists, lyrics, waveform).
-const SERVICE_THREADS: usize = 5;
+const SERVICE_THREADS: usize = 5 + artwork::ARTWORK_THREADS;
 
 /// Handle used by the UI. Cheap to clone.
 #[derive(Clone)]
@@ -125,6 +137,7 @@ pub struct ServiceHandle {
     library_tx: Sender<LibraryCommand>,
     playlists_tx: Sender<PlaylistCommand>,
     lyrics_tx: Sender<LyricsCommand>,
+    artwork: ArtworkClient,
     shutdown_tx: Sender<()>,
     /// For the spectrum widget (read on the UI thread every frame; lock-light).
     pub spectrum_tap: Arc<SpectrumTap>,
@@ -152,6 +165,10 @@ impl ServiceHandle {
     pub fn lyrics(&self, cmd: LyricsCommand) {
         let _ = self.lyrics_tx.send(cmd);
     }
+    /// Request thumbnails; the answers arrive as `Event::Artwork`.
+    pub fn artwork(&self) -> &ArtworkClient {
+        &self.artwork
+    }
     /// Tell every service about a new configuration (after a reload or a settings change).
     /// Each one applies what concerns it and ignores the rest. Theme and interface settings
     /// are UI business and are not handled here.
@@ -160,6 +177,7 @@ impl ServiceHandle {
         self.library(LibraryCommand::ConfigChanged(Box::new(config.clone())));
         self.playlists(PlaylistCommand::ConfigChanged(Box::new(config.clone())));
         self.lyrics(LyricsCommand::ConfigChanged(Box::new(config.clone())));
+        self.artwork.set_library_config(&config.library);
     }
     /// Open a read connection for UI queries (albums list, album tracks).
     /// Each caller keeps its own: connections are not shared between threads.
@@ -202,6 +220,15 @@ pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_ch
     let lyrics_tx = lyrics::spawn(
         paths.clone(),
         config.clone(),
+        fs.clone(),
+        sink.clone(),
+        shutdown_rx.clone(),
+    )?;
+
+    // ---- artwork threads ----
+    let artwork = artwork::spawn(
+        paths.clone(),
+        config.library.clone(),
         fs.clone(),
         sink.clone(),
         shutdown_rx.clone(),
@@ -266,6 +293,7 @@ pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_ch
             library_tx,
             playlists_tx,
             lyrics_tx,
+            artwork,
             shutdown_tx,
             spectrum_tap,
             clock,

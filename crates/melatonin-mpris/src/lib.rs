@@ -25,13 +25,13 @@ pub mod model;
 
 use std::cell::RefCell;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Instant;
 
 use melatonin_core::model::TrackMeta;
-use melatonin_service::{Event, PlayerCommand, PlayerSnapshot};
+use melatonin_service::{ArtworkTarget, Event, PlayerCommand, PlayerSnapshot};
 use mpris_server::{LocalServerRunTask, LoopStatus, Metadata, PlaybackStatus, Player, Time, TrackId, zbus};
 
 use crate::model::{Loop, Model, SeekAction, SeekDetector, Status, TrackInfo};
@@ -42,6 +42,9 @@ pub const DESKTOP_ENTRY: &str = "io.github.opossalite.Melatonin";
 /// falls back to `melatonin.instance<pid>`, as the spec recommends.
 pub const BUS_NAME_SUFFIX: &str = "melatonin";
 
+/// Library metadata for a file (`None` outside the library).
+pub type LookupFn = Box<dyn Fn(&Path) -> Option<TrackMeta>>;
+
 /// What the bridge needs from the application. Called on the main thread.
 pub struct Hooks {
     /// Send a command to the player service.
@@ -49,7 +52,7 @@ pub struct Hooks {
     /// Current playback position (cheap clock query).
     pub position_ms: Rc<dyn Fn() -> Option<u64>>,
     /// Library metadata of a file (a small DB read), `None` if unknown.
-    pub lookup: Box<dyn Fn(&Path) -> Option<TrackMeta>>,
+    pub lookup: LookupFn,
     /// Present the main window (also when hidden in the background).
     pub raise: Rc<dyn Fn()>,
     /// Quit the application.
@@ -59,6 +62,11 @@ pub struct Hooks {
 enum Update {
     Snapshot(Box<PlayerSnapshot>),
     Position(u64),
+    /// A thumbnail for the track at this path is ready.
+    Art {
+        track: PathBuf,
+        file: PathBuf,
+    },
 }
 
 /// Feeds state into the bridge. Cheap, non-blocking, callable from sync code.
@@ -70,8 +78,22 @@ pub struct Mpris {
 impl Mpris {
     /// Call for every service event (only player snapshots matter).
     pub fn on_event(&self, ev: &Event) {
-        if let Event::Player(s) = ev {
-            let _ = self.tx.try_send(Update::Snapshot(s.clone()));
+        match ev {
+            Event::Player(s) => {
+                let _ = self.tx.try_send(Update::Snapshot(s.clone()));
+            }
+            // The cover of a track (request it with `ArtworkTarget::Track`, any size ≥ 192).
+            Event::Artwork {
+                target: ArtworkTarget::Track(track),
+                path: Some(file),
+                ..
+            } => {
+                let _ = self.tx.try_send(Update::Art {
+                    track: track.clone(),
+                    file: file.clone(),
+                });
+            }
+            _ => {}
         }
     }
 
@@ -96,6 +118,9 @@ struct Shared {
     model: Model,
     duration_ms: Option<u64>,
     seek: SeekDetector,
+    /// File of the playing queue entry, and its cover URL once the thumbnail exists.
+    current_path: Option<PathBuf>,
+    art_url: Option<String>,
 }
 
 /// Register on the session bus as `org.mpris.MediaPlayer2.melatonin` (or the instance fallback).
@@ -117,6 +142,8 @@ pub async fn start_with_name(hooks: Hooks, suffix: &str) -> zbus::Result<Started
         model: Model::default(),
         duration_ms: None,
         seek: SeekDetector::default(),
+        current_path: None,
+        art_url: None,
     }));
     connect_callbacks(&player, &hooks, &shared);
 
@@ -127,6 +154,7 @@ pub async fn start_with_name(hooks: Hooks, suffix: &str) -> zbus::Result<Started
             match update {
                 Update::Snapshot(s) => apply_snapshot(&player, &hooks, &shared, &s).await,
                 Update::Position(ms) => apply_position(&player, &shared, ms).await,
+                Update::Art { track, file } => apply_art(&player, &shared, &track, &file).await,
             }
         }
     });
@@ -199,7 +227,7 @@ fn connect_callbacks(player: &Player, hooks: &Hooks, shared: &Rc<RefCell<Shared>
     });
 }
 
-fn metadata_for(track: Option<&TrackInfo>) -> Metadata {
+fn metadata_for(track: Option<&TrackInfo>, art_url: Option<&str>) -> Metadata {
     let mut m = Metadata::new();
     let Some(t) = track else {
         m.set_trackid(Some(TrackId::NO_TRACK));
@@ -222,6 +250,9 @@ fn metadata_for(track: Option<&TrackInfo>) -> Metadata {
     if let Some(l) = t.length_ms {
         m.set_length(Some(Time::from_millis(l as i64)));
     }
+    if let Some(u) = art_url {
+        m.set_art_url(Some(u.to_string()));
+    }
     m.set_track_number(t.track_number.map(|n| n as i32));
     m.set_disc_number(t.disc_number.map(|n| n as i32));
     m
@@ -231,6 +262,26 @@ fn log_err<T>(what: &str, r: zbus::Result<T>) {
     if let Err(e) = r {
         tracing::debug!("MPRIS {what}: {e}");
     }
+}
+
+/// The cover for the playing track arrived: advertise it (ignored if the track moved on).
+async fn apply_art(player: &Player, shared: &Rc<RefCell<Shared>>, track: &Path, file: &Path) {
+    let (info, url) = {
+        let mut st = shared.borrow_mut();
+        if st.current_path.as_deref() != Some(track) {
+            return;
+        }
+        let url = model::file_url(file);
+        if st.art_url.as_deref() == Some(url.as_str()) {
+            return;
+        }
+        st.art_url = Some(url.clone());
+        (st.model.track.clone(), url)
+    };
+    log_err(
+        "art",
+        player.set_metadata(metadata_for(info.as_ref(), Some(&url))).await,
+    );
 }
 
 /// Push the differences between the advertised model and the new one to D-Bus.
@@ -243,11 +294,18 @@ async fn apply_snapshot(player: &Player, hooks: &Hooks, shared: &Rc<RefCell<Shar
     let old = {
         let mut st = shared.borrow_mut();
         st.duration_ms = s.duration_ms;
+        // A different queue entry: the old cover must not stay on the new track.
+        if st.model.track.as_ref().map(|t| &t.id) != new.track.as_ref().map(|t| &t.id) {
+            st.art_url = None;
+        }
+        st.current_path = s.current.as_ref().map(|e| e.path.clone());
         std::mem::replace(&mut st.model, new.clone())
     };
 
     if old.track != new.track {
-        log_err("metadata", player.set_metadata(metadata_for(new.track.as_ref())).await);
+        // Build first: no RefCell borrow may live across the await.
+        let metadata = metadata_for(new.track.as_ref(), shared.borrow().art_url.as_deref());
+        log_err("metadata", player.set_metadata(metadata).await);
         if old.track.as_ref().map(|t| &t.id) != new.track.as_ref().map(|t| &t.id) {
             // A new track starts at 0: not a user seek.
             let mut st = shared.borrow_mut();
