@@ -611,6 +611,8 @@ pub mod state_keys {
     pub const OUTPUT_DEVICE: &str = "playback.output_device";
     pub const LAYOUT: &str = "ui.layout";
     pub const ALBUM_SORT: &str = "ui.album_sort";
+    /// Navigation history of the main window (`ui::nav::Nav`).
+    pub const NAV: &str = "ui.nav";
     pub const TIME_DISPLAY_REMAINING: &str = "ui.time_remaining";
     pub const LYRICS_SYNCED_VIEW: &str = "ui.lyrics_synced";
     /// Playlist directories found inside library roots: `HashMap<root, Vec<dir>>`.

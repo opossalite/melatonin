@@ -6,6 +6,7 @@ Read in this order: this file → `docs/ARCHITECTURE.md` → `docs/IMPLEMENTATIO
 The host is Fedora Silverblue. The toolchain and libraries live in the **`diamond` distrobox (Arch)**. `cargo` on the host is a wrapper that runs inside it automatically. GTK 4.24, libadwaita 1.10 and GStreamer 1.28 are installed there.
 - Build: `cargo build` · Test: `cargo test --workspace` · Lint: `cargo clippy --workspace --all-targets`
 - Run other binaries inside the box: `distrobox-enter -n diamond -- <cmd>`. Do **not** export `XDG_*` on the host (it breaks distrobox). Use a wrapper script that exports them inside.
+- Try the UI with a fixture library: `cargo run -p melatonin-testkit --example make_library -- <scratch>/music`, then put `[library]\nroots = ["<scratch>/music"]` in `<XDG_DATA_HOME>/melatonin/overrides/config.toml` (the override file lives in the DATA dir, not the config dir).
 - Run isolated (never touch the user's real data): a script exporting `XDG_CONFIG_HOME/XDG_DATA_HOME/XDG_CACHE_HOME` to a scratch dir and `MELATONIN_AUDIO_SINK=fakesink`, then `exec target/debug/melatonin`.
 
 ## Hard rules

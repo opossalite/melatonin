@@ -38,6 +38,9 @@ pub enum LibraryCommand {
     /// A drive was mounted or unmounted (from the desktop's volume monitor): re-check the
     /// library roots now instead of waiting for the periodic check.
     CheckAvailability,
+    /// Remember a piece of UI state (sort order, layout, navigation history) under one of
+    /// `state_keys`. The UI thread must not write to the database, so it asks us to.
+    SetUiState { key: String, value: serde_json::Value },
 }
 
 const REGROUP_DEBOUNCE: Duration = Duration::from_millis(800);
@@ -164,6 +167,11 @@ impl Worker {
                 }
             }
             LibraryCommand::CheckAvailability => self.check_availability(),
+            LibraryCommand::SetUiState { key, value } => {
+                if let Err(e) = self.db.set_state(&key, &value) {
+                    tracing::warn!(key, "saving UI state failed: {e}");
+                }
+            }
             LibraryCommand::MergeAlbums { albums } => {
                 let r = regroup::merge_albums(&mut self.db, &albums);
                 self.finish_correction(r.map(|_| ()), "save the album correction");

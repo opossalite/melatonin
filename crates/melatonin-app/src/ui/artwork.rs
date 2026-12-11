@@ -1,0 +1,196 @@
+//! Artwork in the UI: an LRU cache of decoded textures in front of the thumbnail service (plan
+//! 3.7/7.2), and the little widget that shows a cover or a placeholder.
+//!
+//! Nothing here blocks on the disk: requests go to the service, the cached PNG is read
+//! asynchronously through GIO and only the (small) decode runs on the main thread. A target that
+//! has no art is cached as `None` so scrolling does not ask again; those negative entries are
+//! forgotten when the library changes (a cover may have appeared).
+//!
+//! Known gap: a cover that changes on disk is only picked up after a restart (textures are keyed
+//! by target, not by source file).
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+
+use gtk::prelude::*;
+use gtk::{gdk, gio, glib};
+use melatonin_service::{ArtworkClient, ArtworkTarget, Event};
+
+/// Decoded textures kept (the plan's ≈ 500).
+pub const CAPACITY: usize = 500;
+
+type Key = (ArtworkTarget, u32);
+type Callback = Box<dyn FnOnce(Option<gdk::Texture>)>;
+
+#[derive(Default)]
+struct State {
+    textures: HashMap<Key, Option<gdk::Texture>>,
+    /// Least recently used first.
+    order: VecDeque<Key>,
+    waiting: HashMap<Key, Vec<Callback>>,
+}
+
+impl State {
+    fn touch(&mut self, key: &Key) {
+        if let Some(i) = self.order.iter().position(|k| k == key) {
+            self.order.remove(i);
+        }
+        self.order.push_back(key.clone());
+    }
+    fn insert(&mut self, key: Key, tex: Option<gdk::Texture>) {
+        self.textures.insert(key.clone(), tex);
+        self.touch(&key);
+        while self.order.len() > CAPACITY {
+            if let Some(old) = self.order.pop_front() {
+                self.textures.remove(&old);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ArtworkCache(Rc<Inner>);
+
+struct Inner {
+    client: ArtworkClient,
+    state: RefCell<State>,
+}
+
+impl ArtworkCache {
+    pub fn new(client: ArtworkClient) -> Self {
+        ArtworkCache(Rc::new(Inner {
+            client,
+            state: RefCell::default(),
+        }))
+    }
+
+    /// Call `cb` with the texture (`None` = no art) now if cached, else when it arrives.
+    pub fn get(&self, target: ArtworkTarget, size: u32, cb: impl FnOnce(Option<gdk::Texture>) + 'static) {
+        let key = (target, size);
+        let mut st = self.0.state.borrow_mut();
+        if let Some(t) = st.textures.get(&key).cloned() {
+            st.touch(&key);
+            drop(st);
+            cb(t);
+            return;
+        }
+        let first = !st.waiting.contains_key(&key);
+        st.waiting.entry(key.clone()).or_default().push(Box::new(cb));
+        drop(st);
+        if first {
+            self.0.client.request(key.0, key.1);
+        }
+    }
+
+    /// Feed every service event through here.
+    pub fn on_event(&self, ev: &Event) {
+        match ev {
+            Event::LibraryChanged => {
+                self.0.state.borrow_mut().textures.retain(|_, t| t.is_some());
+                let live: std::collections::HashSet<Key> = self.0.state.borrow().textures.keys().cloned().collect();
+                self.0.state.borrow_mut().order.retain(|k| live.contains(k));
+            }
+            Event::Artwork { target, size, path } => {
+                let key = (target.clone(), *size);
+                if !self.0.state.borrow().waiting.contains_key(&key) {
+                    return;
+                }
+                match path {
+                    None => self.finish(key, None),
+                    Some(path) => {
+                        let this = self.clone();
+                        let file = gio::File::for_path(path);
+                        glib::spawn_future_local(async move {
+                            let tex = match file.load_bytes_future().await {
+                                Ok((bytes, _)) => gdk::Texture::from_bytes(&bytes).ok(),
+                                Err(e) => {
+                                    tracing::debug!("reading thumbnail failed: {e}");
+                                    None
+                                }
+                            };
+                            this.finish(key, tex);
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(&self, key: Key, tex: Option<gdk::Texture>) {
+        let waiting = {
+            let mut st = self.0.state.borrow_mut();
+            st.insert(key.clone(), tex.clone());
+            st.waiting.remove(&key).unwrap_or_default()
+        };
+        for cb in waiting {
+            cb(tex.clone());
+        }
+    }
+}
+
+/// A square cover or a placeholder icon. Reusable (grid cards are recycled): call [`show`] again
+/// and a late answer for the previous target is ignored.
+pub fn new_art(size: i32) -> gtk::Stack {
+    let stack = gtk::Stack::new();
+    stack.add_css_class("mel-artwork");
+    stack.set_size_request(size, size);
+    stack.set_halign(gtk::Align::Center);
+    stack.set_valign(gtk::Align::Start);
+    let picture = gtk::Picture::new();
+    picture.set_content_fit(gtk::ContentFit::Cover);
+    picture.set_can_shrink(true);
+    stack.add_named(&picture, Some("art"));
+    let none = gtk::Image::from_icon_name("media-optical-symbolic");
+    none.set_pixel_size(size / 3);
+    none.add_css_class("mel-dim");
+    stack.add_named(&none, Some("none"));
+    stack.set_visible_child_name("none");
+    stack.set_overflow(gtk::Overflow::Hidden);
+    stack
+}
+
+/// Show the art of `target` at thumbnail `size` (a `THUMB_SIZES` value) in `art`.
+pub fn show(cache: &ArtworkCache, art: &gtk::Stack, target: ArtworkTarget, size: u32) {
+    let ticket = format!("{target:?}@{size}");
+    art.set_widget_name(&ticket);
+    art.set_visible_child_name("none");
+    let weak = art.downgrade();
+    cache.get(target, size, move |tex| {
+        let Some(art) = weak.upgrade() else { return };
+        if art.widget_name() != ticket {
+            return; // the widget was recycled for another item meanwhile
+        }
+        if let (Some(tex), Some(picture)) = (tex, art.child_by_name("art").and_downcast::<gtk::Picture>()) {
+            picture.set_paintable(Some(&tex));
+            art.set_visible_child_name("art");
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use melatonin_core::model::AlbumId;
+
+    use super::*;
+
+    fn key(n: usize) -> Key {
+        (ArtworkTarget::Album(AlbumId(n.to_string())), 192)
+    }
+
+    #[test]
+    fn least_recently_used_entries_are_evicted() {
+        let mut st = State::default();
+        for n in 0..CAPACITY {
+            st.insert(key(n), None);
+        }
+        st.touch(&key(0)); // the oldest entry is used again: now the newest
+        st.insert(key(CAPACITY), None);
+        st.insert(key(CAPACITY + 1), None);
+        assert_eq!(st.textures.len(), CAPACITY);
+        assert!(st.textures.contains_key(&key(0)), "recently used entry survives");
+        assert!(!st.textures.contains_key(&key(1)) && !st.textures.contains_key(&key(2)));
+        assert_eq!(st.order.len(), CAPACITY, "order and map stay in step");
+    }
+}

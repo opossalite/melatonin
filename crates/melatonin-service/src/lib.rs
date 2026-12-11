@@ -165,6 +165,15 @@ impl ServiceHandle {
     pub fn lyrics(&self, cmd: LyricsCommand) {
         let _ = self.lyrics_tx.send(cmd);
     }
+    /// Remember UI state (see `melatonin_storage::state_keys`); written on the library thread.
+    pub fn save_ui_state<T: serde::Serialize>(&self, key: &str, value: &T) {
+        if let Ok(value) = serde_json::to_value(value) {
+            self.library(LibraryCommand::SetUiState {
+                key: key.to_string(),
+                value,
+            });
+        }
+    }
     /// Request thumbnails; the answers arrive as `Event::Artwork`.
     pub fn artwork(&self) -> &ArtworkClient {
         &self.artwork

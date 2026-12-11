@@ -10,17 +10,25 @@
 //! │ playbar: art title/artist │ ⏮ ⏯ ⏭  waveform seek │ ⏹ 🔀 🔁 out vol │
 //! └──────────────────────────────────────────────────────────────────┘
 //!
-//! STATUS: layout, panel toggles, the album list placeholder, the playbar and the
-//! spectrum are wired. Views (album grid, album detail, playlists, queue, now-playing,
-//! search, settings) are TODO. See docs/IMPLEMENTATION_PLAN.md, phase 7.
+//! STATUS: layout, panel toggles, navigation (history, back/forward, mouse buttons, restore),
+//! the album grid, a first album detail page, the playbar and the spectrum are wired. Views
+//! (playlists, queue, now-playing, search, settings) are TODO. See docs/IMPLEMENTATION_PLAN.md, phase 7.
 
 use adw::prelude::*;
-use melatonin_core::model::{AlbumSort, SortDirection};
 use melatonin_service::{ArtworkTarget, Event, ServiceHandle};
 
+use std::cell::Cell;
+use std::rc::Rc;
+
+use melatonin_storage::state_keys;
+
 use super::Shared;
+use super::ctx::Ctx;
+use super::nav::{Nav, Route};
 use super::playbar::Playbar;
+use super::router::Router;
 use super::spectrum::Spectrum;
+use super::views;
 
 pub fn build(
     app: &adw::Application,
@@ -84,21 +92,98 @@ pub fn build(
 
     let content = gtk::Stack::new();
     content.add_css_class("mel-content");
-    let albums_model = gtk::StringList::new(&[]);
-    let albums_view = album_list_view(&albums_model);
-    content.add_titled(&albums_view, Some("albums"), "Albums");
-    content.add_titled(&placeholder("Playlists"), Some("playlists"), "Playlists");
-    content.add_titled(&placeholder("Queue"), Some("queue"), "Queue");
+    content.set_transition_type(gtk::StackTransitionType::Crossfade);
+    content.set_transition_duration(120);
+
+    // ---- navigation (plan 7.1) ----
+    let ctx = Ctx::new(
+        handle.clone(),
+        state.clone(),
+        handle.open_reader().expect("reader connection"),
+    );
+    let saved: Option<Nav> = ctx.db.state(state_keys::NAV).ok().flatten();
+    let nav = saved
+        .map(|n| {
+            Nav::restore(n, |r| match r {
+                Route::Album(id) => ctx.db.album(id).ok().flatten().is_some(),
+                Route::Playlist(p) => p.is_file(),
+                Route::Playlists(Some(d)) => d.is_dir(),
+                _ => true,
+            })
+        })
+        .unwrap_or_default();
+    // True while the code (not the user) moves the sidebar selection.
+    let syncing = Rc::new(Cell::new(false));
+    let router = {
+        let build_ctx = ctx.clone();
+        let (back, fwd, sidebar, syncing, handle) = (
+            back.clone(),
+            fwd.clone(),
+            sidebar.clone(),
+            syncing.clone(),
+            handle.clone(),
+        );
+        Router::new(
+            nav,
+            content.clone(),
+            move |route| match route {
+                Route::Albums => views::albums::build(&build_ctx),
+                Route::Album(id) => views::album_detail::build(&build_ctx, id),
+                Route::Playlists(_) => views::placeholder("Playlists"),
+                Route::Playlist(_) => views::placeholder("Playlist"),
+                Route::Queue => views::placeholder("Queue"),
+                Route::Search(q) => views::placeholder(&format!("Search: {q}")),
+            },
+            move |nav| {
+                back.set_sensitive(nav.can_back());
+                fwd.set_sensitive(nav.can_forward());
+                syncing.set(true);
+                match nav.current().route.sidebar_row().and_then(|i| sidebar.row_at_index(i)) {
+                    Some(row) => sidebar.select_row(Some(&row)),
+                    None => sidebar.unselect_all(),
+                }
+                syncing.set(false);
+                handle.save_ui_state(state_keys::NAV, nav);
+            },
+        )
+    };
     {
-        let content = content.clone();
+        let router = router.clone();
+        ctx.set_navigator(move |r| router.go(r));
+    }
+    {
+        let (router, syncing) = (router.clone(), syncing.clone());
         sidebar.connect_row_selected(move |_, row| {
-            let page = match row.map(|r| r.index()) {
-                Some(1) => "playlists",
-                Some(2) => "queue",
-                _ => "albums",
-            };
-            content.set_visible_child_name(page);
+            if syncing.get() {
+                return;
+            }
+            router.go(match row.map(|r| r.index()) {
+                Some(1) => Route::Playlists(None),
+                Some(2) => Route::Queue,
+                _ => Route::Albums,
+            });
         });
+    }
+    {
+        let r = router.clone();
+        back.connect_clicked(move |_| r.back());
+        let r = router.clone();
+        fwd.connect_clicked(move |_| r.forward());
+        let r = router.clone();
+        search.connect_search_changed(move |e| r.search(e.text().as_str()));
+    }
+    // Mouse back/forward buttons.
+    {
+        let click = gtk::GestureClick::new();
+        click.set_button(0);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let router = router.clone();
+        click.connect_pressed(move |g, _, _, _| match g.current_button() {
+            8 => router.back(),
+            9 => router.forward(),
+            _ => {}
+        });
+        window.add_controller(click);
     }
 
     let nowplaying = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -151,12 +236,15 @@ pub fn build(
     {
         let handle = handle.clone();
         let search = search.clone();
+        let router = router.clone();
         keys.connect_key_pressed(move |_, key, _, mods| {
             use gtk::gdk::{Key, ModifierType};
             let ctrl = mods.contains(ModifierType::CONTROL_MASK);
             let in_text = search.has_focus() || search.focus_child().is_some();
             match (key, ctrl) {
                 (Key::space, false) if !in_text => handle.player(melatonin_service::PlayerCommand::TogglePlayPause),
+                (Key::Left, false) if mods.contains(ModifierType::ALT_MASK) => router.back(),
+                (Key::Right, false) if mods.contains(ModifierType::ALT_MASK) => router.forward(),
                 (Key::Left, true) => handle.player(melatonin_service::PlayerCommand::Previous),
                 (Key::Right, true) => handle.player(melatonin_service::PlayerCommand::Next),
                 (Key::f, true) => {
@@ -209,33 +297,13 @@ pub fn build(
     }
 
     // ---- event dispatch ----
-    let reader = handle.open_reader().ok();
-    let refresh_albums = move |model: &gtk::StringList| {
-        let Some(db) = &reader else { return };
-        let albums = db
-            .albums(AlbumSort::Artist, SortDirection::Ascending)
-            .unwrap_or_default();
-        let items: Vec<String> = albums
-            .iter()
-            .map(|a| {
-                format!(
-                    "{} — {}{}",
-                    a.title,
-                    a.artists.join(", "),
-                    a.year.map(|y| format!(" ({y})")).unwrap_or_default()
-                )
-            })
-            .collect();
-        let refs: Vec<&str> = items.iter().map(String::as_str).collect();
-        model.splice(0, model.n_items(), &refs);
-    };
-    refresh_albums(&albums_model);
     gtk::glib::spawn_future_local(async move {
         let artwork = handle.artwork().clone();
         let mut last_entry = None;
         let _volumes = volumes; // keeps the monitor (and its signal handlers) alive with the window
         while let Ok(ev) = events.recv().await {
             mpris.on_event(&ev);
+            ctx.dispatch(&ev);
             match ev {
                 Event::Player(snap) => {
                     // Cover for the desktop's media controls (and later the now-playing panel).
@@ -248,7 +316,6 @@ pub fn build(
                     }
                     playbar.update(&snap)
                 }
-                Event::LibraryChanged => refresh_albums(&albums_model),
                 Event::Toast(t) => toasts.add_toast(adw::Toast::new(&t)),
                 Event::ScanProgress { seen, .. } => tracing::debug!(seen, "scanning"),
                 _ => {}
@@ -263,32 +330,6 @@ fn placeholder(title: &str) -> gtk::Widget {
     adw::StatusPage::builder()
         .title(title)
         .description("Not implemented yet")
-        .build()
-        .upcast()
-}
-
-/// Temporary album list (virtualised ListView). Phase 7 replaces it with the GridView of covers.
-fn album_list_view(model: &gtk::StringList) -> gtk::Widget {
-    let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
-        let label = gtk::Label::builder().xalign(0.0).build();
-        label.add_css_class("mel-row");
-        item.downcast_ref::<gtk::ListItem>()
-            .expect("ListItem")
-            .set_child(Some(&label));
-    });
-    factory.connect_bind(|_, item| {
-        let item = item.downcast_ref::<gtk::ListItem>().expect("ListItem");
-        let s = item.item().and_downcast::<gtk::StringObject>().expect("StringObject");
-        item.child()
-            .and_downcast::<gtk::Label>()
-            .expect("Label")
-            .set_label(&s.string());
-    });
-    let view = gtk::ListView::new(Some(gtk::NoSelection::new(Some(model.clone()))), Some(factory));
-    gtk::ScrolledWindow::builder()
-        .child(&view)
-        .vexpand(true)
         .build()
         .upcast()
 }

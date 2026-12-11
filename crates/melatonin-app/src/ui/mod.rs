@@ -12,9 +12,14 @@
 //! * Every interactive widget gets an accessible label (`update_property(&[Property::Label(..)])`
 //!   or a tooltip).
 
+mod artwork;
+mod ctx;
 mod mpris;
+mod nav;
 mod playbar;
+mod router;
 mod spectrum;
+mod views;
 mod window;
 
 use std::cell::RefCell;

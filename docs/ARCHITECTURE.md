@@ -165,4 +165,6 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Grid scrolled quickly: hundreds of art requests | Newest first, duplicates dropped; stale thumbnails simply land in the cache |
 | Album regrouped between request and generation | The album no longer exists: the answer is `path: None` (placeholder), the UI re-requests on `LibraryChanged` |
 | Drive unplugged / plugged back in | `CheckAvailability` from the desktop's mount signals; tracks are kept while the root is away |
+| Album page for an album that disappeared (regroup, deleted folder) | A status page instead of an empty list; a saved history entry for it is dropped on restore (ui/nav.rs) |
+| Grid card recycled while its cover is loading | The late answer is ignored: the art widget's name holds the ticket of what it should show (ui/artwork.rs) |
 | Hostile online lyrics responses | Timeouts, typed errors, no HTML rendering (plain text only) |

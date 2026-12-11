@@ -1,0 +1,325 @@
+//! Album page (plan 7.3, first version): header with cover and actions, tracks grouped by disc.
+//!
+//! Done: header, play/shuffle, open folder, disc grouping, double-click to play, play next / add
+//! to queue, current-track highlight. TODO (needs other views): Add to playlist ▸, Set/Reset
+//! artwork, Split album, Merge with.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gtk::prelude::*;
+use melatonin_core::model::{Album, AlbumId, PlaybackSource, Track};
+use melatonin_service::{ArtworkTarget, Event, PlayerCommand};
+
+use crate::ui::artwork;
+use crate::ui::ctx::{Ctx, fmt_clock, fmt_total};
+use crate::ui::router::Page;
+
+const HEADER_ART: i32 = 384;
+
+pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
+    let album = ctx.db.album(id).ok().flatten();
+    let Some(album) = album else {
+        let w = adw::StatusPage::builder()
+            .icon_name("media-optical-symbolic")
+            .title("This album is no longer in your library")
+            .description("It may have been moved, deleted, or regrouped after a rescan.")
+            .build();
+        return Page {
+            widget: w.upcast(),
+            scroll: None,
+        };
+    };
+    let tracks = ctx.db.album_tracks(id).unwrap_or_default();
+    let sep = ctx.artist_separator();
+    let source = PlaybackSource::Album {
+        id: album.id.clone(),
+        title: album.title.clone(),
+    };
+    // What "play" queues: every available track, in album order.
+    let playable: Vec<&Track> = tracks.iter().filter(|t| t.available).collect();
+    let items: Rc<Vec<(PathBuf, PlaybackSource)>> =
+        Rc::new(playable.iter().map(|t| (t.path.clone(), source.clone())).collect());
+
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 16);
+    page.set_margin_top(24);
+    page.set_margin_bottom(24);
+    page.set_margin_start(24);
+    page.set_margin_end(24);
+    page.append(&header(ctx, &album, tracks.len(), &sep, items.clone()));
+
+    // ---- track list ----
+    let list = gtk::ListBox::new();
+    list.add_css_class("boxed-list");
+    list.set_selection_mode(gtk::SelectionMode::None);
+    list.set_activate_on_single_click(false);
+    // Row index → index into `items` (None for headers and unavailable tracks).
+    let mut row_target: Vec<Option<usize>> = Vec::new();
+    let rows: Rc<RefCell<Vec<(PathBuf, gtk::ListBoxRow)>>> = Rc::default();
+    let mut last_disc = None;
+    let mut play_index = 0usize;
+    for t in &tracks {
+        let disc = t.meta.disc_number.unwrap_or(1);
+        if album.disc_count > 1 && last_disc != Some(disc) {
+            last_disc = Some(disc);
+            let label = gtk::Label::new(Some(&format!("Disc {disc}")));
+            label.add_css_class("mel-subtitle");
+            label.set_xalign(0.0);
+            label.set_margin_top(12);
+            label.set_margin_start(12);
+            label.set_margin_bottom(4);
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&label));
+            row.set_activatable(false);
+            row.set_selectable(false);
+            list.append(&row);
+            row_target.push(None);
+        }
+        let row = track_row(t, &album, &sep);
+        list.append(&row);
+        if t.available {
+            row_target.push(Some(play_index));
+            play_index += 1;
+            attach_menu(&row, ctx, (t.path.clone(), source.clone()));
+        } else {
+            row_target.push(None);
+        }
+        rows.borrow_mut().push((t.path.clone(), row));
+    }
+    {
+        let (ctx, items) = (ctx.clone(), items.clone());
+        list.connect_row_activated(move |_, row| {
+            if let Some(Some(start)) = row_target.get(row.index() as usize) {
+                ctx.handle.player(PlayerCommand::Play {
+                    items: items.to_vec(),
+                    start: *start,
+                });
+            }
+        });
+    }
+    page.append(&list);
+
+    // ---- highlight the playing track ----
+    let mark = {
+        let rows = rows.clone();
+        move |current: Option<&PathBuf>| {
+            for (path, row) in rows.borrow().iter() {
+                if current == Some(path) {
+                    row.add_css_class("mel-row-playing");
+                } else {
+                    row.remove_css_class("mel-row-playing");
+                }
+            }
+        }
+    };
+    mark(ctx.now_playing.borrow().as_ref());
+    {
+        let weak = list.downgrade();
+        ctx.subscribe(move |ev| {
+            if weak.upgrade().is_none() {
+                return false;
+            }
+            if let Event::Player(snap) = ev {
+                mark(snap.current.as_ref().map(|e| &e.path));
+            }
+            true
+        });
+    }
+
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(&page)
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    Page {
+        widget: scroller.clone().upcast(),
+        scroll: Some(scroller.vadjustment()),
+    }
+}
+
+fn header(
+    ctx: &Ctx,
+    album: &Album,
+    track_count: usize,
+    sep: &str,
+    items: Rc<Vec<(PathBuf, PlaybackSource)>>,
+) -> gtk::Box {
+    let h = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+    let art = artwork::new_art(HEADER_ART);
+    artwork::show(
+        &ctx.art,
+        &art,
+        ArtworkTarget::Album(album.id.clone()),
+        HEADER_ART as u32,
+    );
+    h.append(&art);
+
+    let info = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    info.set_valign(gtk::Align::End);
+    info.set_hexpand(true);
+    let title = gtk::Label::new(Some(&album.title));
+    title.add_css_class("mel-title-xl");
+    title.set_xalign(0.0);
+    title.set_wrap(true);
+    title.set_selectable(true);
+    let artists = gtk::Label::new(Some(&album.artists.join(sep)));
+    artists.add_css_class("mel-title");
+    artists.set_xalign(0.0);
+    artists.set_wrap(true);
+    let mut facts = Vec::new();
+    if let Some(y) = album.year {
+        facts.push(y.to_string());
+    }
+    facts.push(if track_count == 1 {
+        "1 track".to_string()
+    } else {
+        format!("{track_count} tracks")
+    });
+    facts.push(fmt_total(album.duration_ms));
+    let sub = gtk::Label::new(Some(&facts.join(" · ")));
+    sub.add_css_class("mel-dim");
+    sub.set_xalign(0.0);
+    info.append(&title);
+    info.append(&artists);
+    info.append(&sub);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_margin_top(12);
+    let play = gtk::Button::from_icon_name("media-playback-start-symbolic");
+    play.add_css_class("mel-play-button");
+    play.add_css_class("circular");
+    play.set_tooltip_text(Some("Play album"));
+    let shuffle = gtk::Button::from_icon_name("media-playlist-shuffle-symbolic");
+    shuffle.add_css_class("circular");
+    shuffle.set_tooltip_text(Some("Shuffle album"));
+    let more = gtk::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .tooltip_text("More")
+        .build();
+    more.add_css_class("circular");
+    let open = gtk::Button::with_label("Open folder");
+    open.add_css_class("flat");
+    let pop = gtk::Popover::new();
+    pop.set_child(Some(&open));
+    more.set_popover(Some(&pop));
+    for b in [&play, &shuffle] {
+        actions.append(b);
+    }
+    actions.append(&more);
+    info.append(&actions);
+    h.append(&info);
+
+    play.set_sensitive(!items.is_empty());
+    shuffle.set_sensitive(!items.is_empty());
+    {
+        let (ctx, items) = (ctx.clone(), items.clone());
+        play.connect_clicked(move |_| {
+            ctx.handle.player(PlayerCommand::Play {
+                items: items.to_vec(),
+                start: 0,
+            });
+        });
+    }
+    {
+        let (ctx, items) = (ctx.clone(), items);
+        shuffle.connect_clicked(move |_| {
+            ctx.handle.player(PlayerCommand::SetShuffle(true));
+            ctx.handle.player(PlayerCommand::Play {
+                items: items.to_vec(),
+                start: 0,
+            });
+        });
+    }
+    {
+        let dir = album.directory.clone();
+        let pop = pop.clone();
+        open.connect_clicked(move |b| {
+            pop.popdown();
+            let launcher = gtk::FileLauncher::new(Some(&gtk::gio::File::for_path(&dir)));
+            let window = b.root().and_downcast::<gtk::Window>();
+            launcher.launch(window.as_ref(), gtk::gio::Cancellable::NONE, |r| {
+                if let Err(e) = r {
+                    tracing::warn!("opening the album folder failed: {e}");
+                }
+            });
+        });
+    }
+    h
+}
+
+fn track_row(t: &Track, album: &Album, sep: &str) -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::new();
+    row.add_css_class("mel-row");
+    if !t.available {
+        row.add_css_class("mel-row-unavailable");
+        row.set_activatable(false);
+    }
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    b.set_margin_top(6);
+    b.set_margin_bottom(6);
+    b.set_margin_start(12);
+    b.set_margin_end(12);
+    let num = gtk::Label::new(Some(&t.meta.track_number.map(|n| n.to_string()).unwrap_or_default()));
+    num.add_css_class("mel-dim");
+    num.set_width_chars(3);
+    num.set_xalign(1.0);
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    text.set_hexpand(true);
+    let title = gtk::Label::new(Some(&t.display_title()));
+    title.set_xalign(0.0);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    text.append(&title);
+    // Track artists only when they differ from the album's (compilations, features).
+    if !t.meta.artists.is_empty() && t.meta.artists != album.artists {
+        let a = gtk::Label::new(Some(&t.meta.artists.join(sep)));
+        a.add_css_class("mel-subtitle");
+        a.set_xalign(0.0);
+        a.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.append(&a);
+    }
+    let dur = gtk::Label::new(Some(&t.meta.audio.duration_ms.map(fmt_clock).unwrap_or_default()));
+    dur.add_css_class("mel-dim");
+    b.append(&num);
+    b.append(&text);
+    b.append(&dur);
+    row.set_child(Some(&b));
+    row
+}
+
+/// Right-click: Play next / Add to queue.
+fn attach_menu(row: &gtk::ListBoxRow, ctx: &Ctx, item: (PathBuf, PlaybackSource)) {
+    let click = gtk::GestureClick::new();
+    click.set_button(gtk::gdk::BUTTON_SECONDARY);
+    let (ctx, row_weak) = (ctx.clone(), row.downgrade());
+    click.connect_pressed(move |_, _, x, y| {
+        let Some(row) = row_weak.upgrade() else { return };
+        let pop = gtk::Popover::new();
+        pop.set_parent(&row);
+        pop.set_has_arrow(false);
+        pop.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        for (label, next) in [("Play next", true), ("Add to queue", false)] {
+            let b = gtk::Button::with_label(label);
+            b.add_css_class("flat");
+            let (ctx, item, pop) = (ctx.clone(), item.clone(), pop.clone());
+            b.connect_clicked(move |_| {
+                let items = vec![item.clone()];
+                ctx.handle.player(if next {
+                    PlayerCommand::PlayNext(items)
+                } else {
+                    PlayerCommand::AddToQueue(items)
+                });
+                pop.popdown();
+            });
+            col.append(&b);
+        }
+        pop.set_child(Some(&col));
+        pop.connect_closed(|p| {
+            let p = p.clone();
+            gtk::glib::idle_add_local_once(move || p.unparent());
+        });
+        pop.popup();
+    });
+    row.add_controller(click);
+}

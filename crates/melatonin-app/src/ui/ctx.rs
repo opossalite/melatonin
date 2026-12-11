@@ -1,0 +1,113 @@
+//! What every view needs, passed around as one cheap-to-clone value: the service handle, the
+//! texture cache, a read-only DB connection (small queries only), a tiny event bus, and the
+//! navigation function.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use melatonin_service::{Event, ServiceHandle};
+use melatonin_storage::Db;
+
+use super::Shared;
+use super::artwork::ArtworkCache;
+use super::nav::Route;
+
+/// Returns `false` to unsubscribe (its widget is gone).
+type Subscriber = Box<dyn FnMut(&Event) -> bool>;
+type Navigator = Rc<dyn Fn(Route)>;
+
+#[derive(Clone)]
+pub struct Ctx {
+    pub handle: ServiceHandle,
+    pub art: ArtworkCache,
+    pub state: Shared,
+    /// For queries on the UI thread (lists, one album's tracks). Never write through it.
+    pub db: Rc<Db>,
+    /// File of the track playing right now (for highlighting rows).
+    pub now_playing: Rc<RefCell<Option<std::path::PathBuf>>>,
+    subscribers: Rc<RefCell<Vec<Subscriber>>>,
+    navigate: Rc<RefCell<Option<Navigator>>>,
+}
+
+impl Ctx {
+    pub fn new(handle: ServiceHandle, state: Shared, db: Db) -> Self {
+        Ctx {
+            art: ArtworkCache::new(handle.artwork().clone()),
+            handle,
+            state,
+            db: Rc::new(db),
+            now_playing: Rc::default(),
+            subscribers: Rc::default(),
+            navigate: Rc::default(),
+        }
+    }
+
+    /// Observe service events for as long as `f` returns `true`.
+    pub fn subscribe(&self, f: impl FnMut(&Event) -> bool + 'static) {
+        self.subscribers.borrow_mut().push(Box::new(f));
+    }
+
+    /// Deliver an event to the cache and every live view.
+    pub fn dispatch(&self, ev: &Event) {
+        self.art.on_event(ev);
+        if let Event::Player(snap) = ev {
+            *self.now_playing.borrow_mut() = snap.current.as_ref().map(|e| e.path.clone());
+        }
+        // Subscribers may subscribe more (a view building a view): work on a snapshot.
+        let mut current = std::mem::take(&mut *self.subscribers.borrow_mut());
+        current.retain_mut(|f| f(ev));
+        let mut subs = self.subscribers.borrow_mut();
+        current.append(&mut subs);
+        *subs = current;
+    }
+
+    pub fn set_navigator(&self, f: impl Fn(Route) + 'static) {
+        *self.navigate.borrow_mut() = Some(Rc::new(f));
+    }
+
+    pub fn navigate(&self, route: Route) {
+        let f = self.navigate.borrow().clone();
+        if let Some(f) = f {
+            f(route);
+        }
+    }
+
+    pub fn artist_separator(&self) -> String {
+        self.state.borrow().config.interface.artist_separator.clone()
+    }
+}
+
+/// `3:07`, or `1:02:03` from an hour up.
+pub fn fmt_clock(ms: u64) -> String {
+    let s = ms / 1000;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// `45 min`, `1 h 12 min`: for album totals.
+pub fn fmt_total(ms: u64) -> String {
+    let min = (ms + 30_000) / 60_000;
+    if min >= 60 {
+        format!("{} h {} min", min / 60, min % 60)
+    } else {
+        format!("{} min", min.max(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_and_total_formats() {
+        assert_eq!(fmt_clock(0), "0:00");
+        assert_eq!(fmt_clock(187_000), "3:07");
+        assert_eq!(fmt_clock(3_723_000), "1:02:03");
+        assert_eq!(fmt_total(20_000), "1 min");
+        assert_eq!(fmt_total(45 * 60_000), "45 min");
+        assert_eq!(fmt_total(72 * 60_000), "1 h 12 min");
+    }
+}
