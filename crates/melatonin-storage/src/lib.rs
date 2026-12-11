@@ -572,6 +572,8 @@ pub mod state_keys {
     pub const ALBUM_SORT: &str = "ui.album_sort";
     pub const TIME_DISPLAY_REMAINING: &str = "ui.time_remaining";
     pub const LYRICS_SYNCED_VIEW: &str = "ui.lyrics_synced";
+    /// Playlist directories found inside library roots: `HashMap<root, Vec<dir>>`.
+    pub const PLAYLIST_LIBRARY_DIRS: &str = "playlists.library_dirs";
 }
 
 #[cfg(test)]

@@ -126,6 +126,11 @@ impl PlaylistManager {
         &self.managed_dir
     }
 
+    /// Originals that currently have an override (edited external playlists).
+    pub fn overridden_originals(&self) -> Vec<PathBuf> {
+        self.overrides.keys().cloned().collect()
+    }
+
     pub fn is_managed(&self, path: &Path) -> bool {
         path.starts_with(&self.managed_dir)
     }
@@ -443,6 +448,51 @@ impl PlaylistManager {
         self.create_playlist(folder, name, &pl.entries)
     }
 
+    /// Import an `.m3u`/`.m3u8`/`.pls` file chosen by the user as a NEW managed playlist in
+    /// `folder` (the source is only read). Relative entries resolve against the source's
+    /// directory. The name is the source's file stem, made unique with " (2)", " (3)" …
+    pub fn import(&self, source: &Path, folder: &Path) -> Result<PathBuf, PlaylistError> {
+        let is_pls = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pls"));
+        let doc = if is_pls {
+            let bytes = std::fs::read(source).map_err(|source_err| PlaylistError::Read {
+                path: source.to_path_buf(),
+                source: source_err,
+            })?;
+            crate::io::parse_pls(&crate::io::decode(&bytes, source))
+        } else {
+            read_m3u(source)
+                .map_err(|source_err| PlaylistError::Read {
+                    path: source.to_path_buf(),
+                    source: source_err,
+                })?
+                .0
+        };
+        let base_dir = source.parent().unwrap_or(Path::new("/"));
+        let entries: Vec<PlaylistEntry> = doc
+            .entries
+            .iter()
+            .map(|e| PlaylistEntry {
+                uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
+                path: resolve_location(&e.location, base_dir),
+                location: e.location.clone(),
+                extinf: e.extinf.clone(),
+                extra_lines: e.extra_lines.clone(),
+            })
+            .collect();
+        let stem = sanitize_name(&file_stem(source)).unwrap_or_else(|_| "Imported playlist".into());
+        for n in 1..=999 {
+            let name = if n == 1 { stem.clone() } else { format!("{stem} ({n})") };
+            match self.create_playlist(folder, &name, &entries) {
+                Err(PlaylistError::NameTaken(_)) => continue,
+                other => return other,
+            }
+        }
+        Err(PlaylistError::NameTaken(stem))
+    }
+
     /// Delete a managed playlist, or an EMPTY managed folder. External playlists cannot
     /// be deleted, only their override discarded.
     pub fn delete(&self, path: &Path) -> Result<(), PlaylistError> {
@@ -600,5 +650,37 @@ mod tests {
             Err(PlaylistError::NotManaged)
         ));
         assert!(orig.exists());
+    }
+
+    #[test]
+    fn import_m3u_and_pls_keeps_entries_and_uniquifies_names() {
+        let f = fx();
+        let src = f.music.join("Imported.m3u");
+        std::fs::write(
+            &src,
+            "#EXTM3U\n#EXTINF:100,A - One\nA/01.flac\nhttp://example.com/stream\n",
+        )
+        .unwrap();
+        let p1 = f.mgr.import(&src, &f.managed).unwrap();
+        let p2 = f.mgr.import(&src, &f.managed).unwrap();
+        assert_eq!(p1.file_name().unwrap(), "Imported.m3u8");
+        assert_eq!(p2.file_name().unwrap(), "Imported (2).m3u8");
+        let pl = f.mgr.load(&p1).unwrap();
+        assert_eq!(pl.entries.len(), 2);
+        assert_eq!(pl.entries[0].path.as_deref(), Some(f.music.join("A/01.flac").as_path()));
+        assert_eq!(pl.entries[0].extinf.as_ref().unwrap().title, "A - One");
+        assert!(pl.entries[1].path.is_none(), "remote stream stays a stream");
+
+        let pls = f.music.join("Old.pls");
+        std::fs::write(&pls, "[playlist]\nFile1=A/02.flac\nTitle1=Two\nNumberOfEntries=1\n").unwrap();
+        let p3 = f.mgr.import(&pls, &f.managed).unwrap();
+        assert_eq!(f.mgr.load(&p3).unwrap().entries.len(), 1);
+        // Sources are untouched.
+        assert!(std::fs::read_to_string(&src).unwrap().starts_with("#EXTM3U"));
+        // Imports only go to managed folders.
+        assert!(matches!(
+            f.mgr.import(&src, &f.music.join("Playlists")),
+            Err(PlaylistError::NotManaged)
+        ));
     }
 }

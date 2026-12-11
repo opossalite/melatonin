@@ -149,7 +149,8 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Corrupt tags or huge embedded images | lofty relaxed mode. Unreadable files are still indexed (folder fallback). Image decode limits |
 | Malformed playlists, legacy encodings, BOM, CRLF, `\` separators | Tolerant parser, Windows-1252 fallback for `.m3u` (tested) |
 | Partial writes and crashes | All writes are atomic (temp file + fsync + rename + dir fsync) |
-| Our own writes triggering the watcher | Hidden `.…melatonin-tmp-*` temp files are ignored. TODO phase 4: ignore events whose content hash equals the last write |
+| Our own writes triggering the watcher | Temp files ignored. Playlist writes are recorded as path → content signature and matching watcher events within 3 s are dropped (a real external edit changes the content, so it is never swallowed) |
+| Two shutdown consumers but one shutdown message | `ServiceHandle::shutdown` sends one message per service thread (`SERVICE_THREADS`) with `try_send`, so a repeated call never blocks |
 | Gapless race (queue edited while the next file is pre-rolled) | Controller reconciles on `TrackStarted` (player.rs) |
 | `about-to-finish` fires before the next file is registered (very short tracks) → engine hits EOS with entries left | `EndOfStream` handler continues with the next entry (a small gap, never silence). Tested (player.rs) |
 | Output device unplugged | Device monitor → fall back to the default output, keep the position, toast (engine.rs) |

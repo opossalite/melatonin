@@ -21,7 +21,7 @@ use melatonin_library::scanner::{ScanEvent, ScanOptions, rescan_paths, scan_root
 use melatonin_library::watch::{FsChange, FsWatcher, WatchError};
 use melatonin_storage::{Db, RootRow};
 
-use crate::{Event, EventSink, ServiceError};
+use crate::{Event, EventSink, PlaylistCommand, ServiceError};
 
 #[derive(Debug, Clone)]
 pub enum LibraryCommand {
@@ -45,6 +45,7 @@ pub fn spawn(
     config: Config,
     _fs: AppFs,
     sink: EventSink,
+    playlists: Sender<PlaylistCommand>,
     shutdown: Receiver<()>,
 ) -> Result<Sender<LibraryCommand>, ServiceError> {
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -52,7 +53,7 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("melatonin-library".into())
         .spawn(move || {
-            let mut w = Worker::new(db, config, sink);
+            let mut w = Worker::new(db, config, sink, playlists);
             w.run(&rx, &shutdown);
         })
         .map_err(|e| ServiceError::Other(e.to_string()))?;
@@ -64,6 +65,7 @@ struct Worker {
     db: Db,
     config: Config,
     sink: EventSink,
+    playlists: Sender<PlaylistCommand>,
     fs_rx: Receiver<FsChange>,
     watcher: Option<FsWatcher>,
     /// Roots that cannot use inotify (network, or the watch limit was reached).
@@ -74,7 +76,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(db: Db, config: Config, sink: EventSink) -> Self {
+    fn new(db: Db, config: Config, sink: EventSink, playlists: Sender<PlaylistCommand>) -> Self {
         let (fs_tx, fs_rx) = crossbeam_channel::unbounded();
         let watcher = FsWatcher::new(fs_tx, Duration::from_millis(700))
             .map_err(|e| tracing::warn!("filesystem watching unavailable: {e}"))
@@ -83,6 +85,7 @@ impl Worker {
             db,
             config,
             sink,
+            playlists,
             fs_rx,
             watcher,
             polled_roots: vec![],
@@ -220,13 +223,27 @@ impl Worker {
             ScanEvent::PlaylistDir(d) => playlist_dirs.push(d),
             ScanEvent::Warning(w) => tracing::warn!("{w}"),
         });
-        match res {
-            Ok(s) if s.changed() || !s.available => self.schedule_regroup(),
-            Ok(_) => {}
-            Err(e) => self.sink.send(Event::Toast(format!("Library scan failed: {e}"))),
-        }
-        if !playlist_dirs.is_empty() {
-            self.sink.send(Event::PlaylistDirsFound(playlist_dirs));
+        let scanned = match res {
+            Ok(s) => {
+                if s.changed() || !s.available {
+                    self.schedule_regroup();
+                }
+                s.available
+            }
+            Err(e) => {
+                self.sink.send(Event::Toast(format!("Library scan failed: {e}")));
+                false
+            }
+        };
+        // An unavailable root (drive unplugged) keeps the playlist dirs we already know.
+        if scanned {
+            if !playlist_dirs.is_empty() {
+                self.sink.send(Event::PlaylistDirsFound(playlist_dirs.clone()));
+            }
+            let _ = self.playlists.send(PlaylistCommand::SetLibraryDirs {
+                root: root.clone(),
+                dirs: playlist_dirs,
+            });
         }
     }
 

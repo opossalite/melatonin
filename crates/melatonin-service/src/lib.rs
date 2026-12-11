@@ -6,15 +6,17 @@
 //! Threads:
 //! * `melatonin-player`: queue + engine (+ own DB connection). Commands, engine events, 4 Hz tick.
 //! * `melatonin-library`: scanning, regrouping, watcher events (own DB connection).
+//! * `melatonin-playlists`: playlist tree, edits, overrides, conflicts, watcher (own DB connection).
 //! * GStreamer's own threads (engine bus thread, streaming threads).
 //!
-//! STATUS: player and library are implemented. Playlist, lyrics, config/theme hot
+//! STATUS: player, library and playlists are implemented. Lyrics, config/theme hot
 //! reload and the search index still need wiring here. See docs/IMPLEMENTATION_PLAN.md.
 
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod library;
 pub mod player;
+pub mod playlists;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,6 +34,7 @@ use melatonin_storage::{Db, state_keys};
 
 pub use library::LibraryCommand;
 pub use player::{PlayerCommand, PlayerSnapshot};
+pub use playlists::{PlaylistCommand, PlaylistView};
 
 /// Everything the UI needs to hear about.
 #[derive(Debug, Clone)]
@@ -53,6 +56,16 @@ pub enum Event {
     ScanFinished,
     /// External playlist directories found inside library roots.
     PlaylistDirsFound(Vec<PathBuf>),
+    /// The playlist tree (managed + external roots) was rebuilt.
+    PlaylistsTree(Vec<melatonin_playlists::PlaylistNode>),
+    /// Answer to `PlaylistCommand::Load`, and sent again after a playlist was changed by a command.
+    PlaylistLoaded(Box<PlaylistView>),
+    /// A new managed playlist was created (create, import, save-as). The UI may navigate to it.
+    PlaylistCreated(PathBuf),
+    /// A playlist file changed on disk behind our back (not one of our own writes).
+    PlaylistChanged(PathBuf),
+    /// The original of an edited external playlist changed: the user must resolve it.
+    PlaylistConflict(PathBuf),
     /// Short user-facing message.
     Toast(String),
 }
@@ -79,11 +92,15 @@ pub enum ServiceError {
     Other(String),
 }
 
+/// Threads that listen on the shutdown channel (player, library, playlists).
+const SERVICE_THREADS: usize = 3;
+
 /// Handle used by the UI. Cheap to clone.
 #[derive(Clone)]
 pub struct ServiceHandle {
     player_tx: Sender<PlayerCommand>,
     library_tx: Sender<LibraryCommand>,
+    playlists_tx: Sender<PlaylistCommand>,
     shutdown_tx: Sender<()>,
     /// For the spectrum widget (read on the UI thread every frame; lock-light).
     pub spectrum_tap: Arc<SpectrumTap>,
@@ -105,13 +122,19 @@ impl ServiceHandle {
     pub fn library(&self, cmd: LibraryCommand) {
         let _ = self.library_tx.send(cmd);
     }
+    pub fn playlists(&self, cmd: PlaylistCommand) {
+        let _ = self.playlists_tx.send(cmd);
+    }
     /// Open a read connection for UI queries (albums list, album tracks).
     /// Each caller keeps its own: connections are not shared between threads.
     pub fn open_reader(&self) -> Result<Db, melatonin_storage::DbError> {
         Db::open(&self.paths.database_file())
     }
+    /// Stop every service thread (each consumes one message from the shared channel).
     pub fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(());
+        for _ in 0..SERVICE_THREADS {
+            let _ = self.shutdown_tx.try_send(());
+        }
     }
 }
 
@@ -147,7 +170,7 @@ pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_ch
     let clock: Arc<dyn PlaybackClock> = engine.clone();
     let spectrum_tap = engine.spectrum_tap();
     let (player_tx, player_rx) = crossbeam_channel::unbounded::<PlayerCommand>();
-    let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(4);
+    let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(SERVICE_THREADS);
     let resume = config.playback.resume_on_launch;
     let restart_secs = config.playback.previous_restarts_after_secs;
     let player_sink = sink.clone();
@@ -165,12 +188,30 @@ pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_ch
         .map_err(|e| ServiceError::Other(e.to_string()))?;
 
     // ---- library thread ----
-    let library_tx = library::spawn(paths.clone(), config.clone(), fs.clone(), sink.clone(), shutdown_rx)?;
+    // ---- playlists thread ----
+    let playlists_tx = playlists::spawn(
+        paths.clone(),
+        config.clone(),
+        fs.clone(),
+        sink.clone(),
+        shutdown_rx.clone(),
+    )?;
+
+    // ---- library thread ----
+    let library_tx = library::spawn(
+        paths.clone(),
+        config.clone(),
+        fs.clone(),
+        sink.clone(),
+        playlists_tx.clone(),
+        shutdown_rx,
+    )?;
 
     Ok((
         ServiceHandle {
             player_tx,
             library_tx,
+            playlists_tx,
             shutdown_tx,
             spectrum_tap,
             clock,
