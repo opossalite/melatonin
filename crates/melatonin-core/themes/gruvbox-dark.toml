@@ -1,0 +1,38 @@
+# Built-in theme: Gruvbox-inspired orange/brown dark.
+[meta]
+name = "Gruvbox Dark"
+variant = "dark"
+
+[colors]
+window_bg = "#1d2021"
+sidebar_bg = "#282828"
+content_bg = "#282828"
+nowplaying_bg = "#282828"
+playbar_bg = "#1d2021"
+topbar_bg = "#1d2021"
+card_bg = "#32302f"
+card_hover_bg = "#3c3836"
+popover_bg = "#3c3836"
+text = "#ebdbb2"
+text_secondary = "#bdae93"
+text_disabled = "#7c6f64"
+accent = "#fe8019"
+accent_hover = "#fabd2f"
+on_accent = "#1d2021"
+border = "#ebdbb21a"
+hover = "#ebdbb214"
+selection = "#d65d0e55"
+playing = "#fe8019"
+error = "#fb4934"
+warning = "#fabd2f"
+success = "#b8bb26"
+
+[spectrum]
+background = "#1d2021"
+gradient = ["#d65d0e", "#fe8019", "#fabd2f", "#ebdbb2"]
+peak = "#ebdbb2"
+grid = "#ebdbb214"
+labels = "#a89984"
+waveform_played = "#fe8019"
+waveform_unplayed = "#504945"
+waveform_cursor = "#ebdbb2"

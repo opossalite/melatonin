@@ -1,0 +1,23 @@
+[package]
+name = "melatonin-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crossbeam-channel = "0.5.17"
+gstreamer = "0.25.4"
+gstreamer-app = "0.25.2"
+gstreamer-audio = "0.25.4"
+melatonin-core = { version = "0.1.0", path = "../melatonin-core" }
+parking_lot = "0.13.0"
+rustfft = "6.4.1"
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+tracing = "0.1.44"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

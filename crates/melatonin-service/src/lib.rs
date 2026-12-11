@@ -1,0 +1,201 @@
+//! Service layer: wires the subsystems together on background threads, independent of
+//! any UI toolkit. The GTK app (and MPRIS) talk to it only through [`ServiceHandle`]
+//! (commands in) and [`Event`]s (out, via an `async_channel` the UI awaits on its main
+//! loop).
+//!
+//! Threads:
+//! * `melatonin-player`: queue + engine (+ own DB connection). Commands, engine events, 4 Hz tick.
+//! * `melatonin-library`: scanning, regrouping, watcher events (own DB connection).
+//! * GStreamer's own threads (engine bus thread, streaming threads).
+//!
+//! STATUS: player and library are implemented. Playlist, lyrics, config/theme hot
+//! reload and the search index still need wiring here. See docs/IMPLEMENTATION_PLAN.md.
+
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
+pub mod library;
+pub mod player;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, Sender, select, tick};
+use melatonin_audio::devices::OutputDevice;
+use melatonin_audio::tap::SpectrumTap;
+use melatonin_audio::{Engine, EngineSettings};
+use melatonin_core::config::Config;
+use melatonin_core::fs_safety::AppFs;
+use melatonin_core::paths::AppPaths;
+use melatonin_core::queue::QueueEntry;
+use melatonin_storage::{Db, state_keys};
+
+pub use library::LibraryCommand;
+pub use player::{PlayerCommand, PlayerSnapshot};
+
+/// Everything the UI needs to hear about.
+#[derive(Debug, Clone)]
+pub enum Event {
+    Player(Box<PlayerSnapshot>),
+    Queue {
+        entries: Vec<QueueEntry>,
+        current: Option<usize>,
+    },
+    TrackChanged(QueueEntry),
+    Devices(Vec<OutputDevice>),
+    /// Albums or tracks changed. The UI re-queries the DB (cheap) and refreshes views.
+    LibraryChanged,
+    ScanProgress {
+        root: PathBuf,
+        seen: usize,
+        changed: usize,
+    },
+    ScanFinished,
+    /// External playlist directories found inside library roots.
+    PlaylistDirsFound(Vec<PathBuf>),
+    /// Short user-facing message.
+    Toast(String),
+}
+
+/// Cloneable event sender. Sending never blocks, and a closed UI is not an error.
+#[derive(Clone)]
+pub struct EventSink(async_channel::Sender<Event>);
+
+impl EventSink {
+    pub fn send(&self, ev: Event) {
+        let _ = self.0.try_send(ev);
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServiceError {
+    #[error(transparent)]
+    Db(#[from] melatonin_storage::DbError),
+    #[error(transparent)]
+    Audio(#[from] melatonin_audio::EngineError),
+    #[error(transparent)]
+    Fs(#[from] melatonin_core::fs_safety::SafetyError),
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Handle used by the UI. Cheap to clone.
+#[derive(Clone)]
+pub struct ServiceHandle {
+    player_tx: Sender<PlayerCommand>,
+    library_tx: Sender<LibraryCommand>,
+    shutdown_tx: Sender<()>,
+    /// For the spectrum widget (read on the UI thread every frame; lock-light).
+    pub spectrum_tap: Arc<SpectrumTap>,
+    /// Query position / audible running time without a round-trip through the player thread.
+    pub clock: Arc<dyn PlaybackClock>,
+    pub paths: AppPaths,
+}
+
+/// Lock-free-ish reads the UI does every frame.
+pub trait PlaybackClock: Send + Sync {
+    fn position_ms(&self) -> Option<u64>;
+    fn audible_running_time(&self) -> Option<u64>;
+}
+
+impl ServiceHandle {
+    pub fn player(&self, cmd: PlayerCommand) {
+        let _ = self.player_tx.send(cmd);
+    }
+    pub fn library(&self, cmd: LibraryCommand) {
+        let _ = self.library_tx.send(cmd);
+    }
+    /// Open a read connection for UI queries (albums list, album tracks).
+    /// Each caller keeps its own: connections are not shared between threads.
+    pub fn open_reader(&self) -> Result<Db, melatonin_storage::DbError> {
+        Db::open(&self.paths.database_file())
+    }
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(());
+    }
+}
+
+/// GStreamer queries are thread-safe, so the UI reads the engine directly.
+impl PlaybackClock for Engine {
+    fn position_ms(&self) -> Option<u64> {
+        Engine::position_ms(self)
+    }
+    fn audible_running_time(&self) -> Option<u64> {
+        Engine::audible_running_time(self)
+    }
+}
+
+/// Start all background services. Returns the handle and the event stream.
+pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_channel::Receiver<Event>), ServiceError> {
+    let fs = AppFs::new(&paths);
+    fs.create_dir_all(&paths.data_dir)?;
+    fs.create_dir_all(&paths.cache_dir)?;
+    let managed = config.managed_playlists_dir(&paths);
+    fs.create_dir_all(&managed)?;
+    fs.set_managed_playlist_dirs(std::slice::from_ref(&managed));
+
+    let (ev_tx, ev_rx) = async_channel::unbounded();
+    let sink = EventSink(ev_tx);
+
+    // ---- player thread ----
+    let player_db = Db::open(&paths.database_file())?;
+    let device: String = player_db
+        .state(state_keys::OUTPUT_DEVICE)?
+        .unwrap_or_else(|| melatonin_audio::devices::DEFAULT_DEVICE_ID.to_string());
+    let (eng_tx, eng_rx) = crossbeam_channel::unbounded();
+    let engine = Arc::new(Engine::new(EngineSettings::from(&config.playback), &device, eng_tx)?);
+    let clock: Arc<dyn PlaybackClock> = engine.clone();
+    let spectrum_tap = engine.spectrum_tap();
+    let (player_tx, player_rx) = crossbeam_channel::unbounded::<PlayerCommand>();
+    let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(4);
+    let resume = config.playback.resume_on_launch;
+    let restart_secs = config.playback.previous_restarts_after_secs;
+    let player_sink = sink.clone();
+    let player_shutdown = shutdown_rx.clone();
+    std::thread::Builder::new()
+        .name("melatonin-player".into())
+        .spawn(move || {
+            let mut player = player::Player::new(engine, player_db, player_sink, restart_secs);
+            if resume {
+                player.resume_on_launch();
+            }
+            player_loop(&mut player, &player_rx, &eng_rx, &player_shutdown);
+            player.shutdown();
+        })
+        .map_err(|e| ServiceError::Other(e.to_string()))?;
+
+    // ---- library thread ----
+    let library_tx = library::spawn(paths.clone(), config.clone(), fs.clone(), sink.clone(), shutdown_rx)?;
+
+    Ok((
+        ServiceHandle {
+            player_tx,
+            library_tx,
+            shutdown_tx,
+            spectrum_tap,
+            clock,
+            paths,
+        },
+        ev_rx,
+    ))
+}
+
+fn player_loop(
+    player: &mut player::Player,
+    cmds: &Receiver<PlayerCommand>,
+    engine_events: &Receiver<melatonin_audio::EngineEvent>,
+    shutdown: &Receiver<()>,
+) {
+    let ticker = tick(Duration::from_millis(250));
+    loop {
+        select! {
+            recv(cmds) -> c => match c {
+                Ok(c) => player.handle(c),
+                Err(_) => return,
+            },
+            recv(engine_events) -> e => if let Ok(e) = e { player.handle_engine(e) },
+            recv(ticker) -> _ => player.tick(),
+            recv(shutdown) -> _ => return,
+        }
+    }
+}

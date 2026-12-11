@@ -1,0 +1,20 @@
+[package]
+name = "melatonin-lyrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lofty = "0.26.0"
+melatonin-core = { version = "0.1.0", path = "../melatonin-core" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+ureq = "3.6.0"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

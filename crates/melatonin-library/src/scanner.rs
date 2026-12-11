@@ -1,0 +1,466 @@
+//! Incremental library scanning (spec §5 "Library scanning").
+//!
+//! Safety rules (enforced here, covered by tests):
+//! * An unavailable root (missing, unmounted, empty while the DB has tracks) is marked
+//!   unavailable. Its tracks are never deleted.
+//! * Tracks under a directory that could not be read during the walk are kept, so a
+//!   transient I/O or permission error never deletes library entries.
+//! * Files are only ever opened for reading.
+//! * Directories named like playlist dirs are not scanned for albums but reported, so
+//!   the playlist subsystem can register them as external playlist roots.
+
+use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use melatonin_storage::{Db, DbError, RootRow, ScannedTrack};
+use walkdir::WalkDir;
+
+use crate::metadata::{is_audio_file, read_track_meta};
+
+const BATCH: usize = 256;
+
+#[derive(Debug, Clone, Default)]
+pub struct ScanOptions {
+    pub exclude_names: Vec<String>,
+    pub exclude_paths: Vec<PathBuf>,
+    pub exclude_hidden: bool,
+    pub playlist_dir_names: Vec<String>,
+    pub split_separators: Vec<String>,
+    /// Other configured roots. Nested roots are skipped so each file belongs to exactly one root.
+    pub other_roots: Vec<PathBuf>,
+}
+
+impl ScanOptions {
+    pub fn from_config(cfg: &melatonin_core::config::LibraryConfig, this_root: &Path) -> Self {
+        Self {
+            exclude_names: cfg.exclude_names.clone(),
+            exclude_paths: cfg
+                .exclude_paths
+                .iter()
+                .map(|p| melatonin_core::config::expand_tilde(p))
+                .collect(),
+            exclude_hidden: cfg.exclude_hidden,
+            playlist_dir_names: cfg.playlist_dir_names.clone(),
+            split_separators: cfg.artist_split_separators.clone(),
+            other_roots: cfg
+                .roots
+                .iter()
+                .map(|p| melatonin_core::config::expand_tilde(p))
+                .filter(|p| p != this_root)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScanEvent {
+    Progress { root: PathBuf, seen: usize, changed: usize },
+    PlaylistDir(PathBuf),
+    Warning(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanSummary {
+    pub available: bool,
+    pub added_or_updated: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+    pub cancelled: bool,
+}
+
+impl ScanSummary {
+    pub fn changed(&self) -> bool {
+        self.added_or_updated > 0 || self.removed > 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootStatus {
+    pub available: bool,
+    pub device_id: Option<u64>,
+    pub is_network: bool,
+}
+
+/// Decide whether a root is usable right now. `recorded_device` is the `st_dev` from the
+/// last time it was available, and `has_tracks` says whether the DB holds tracks for it.
+///
+/// May block on a hung network mount: call only from a worker thread.
+pub fn check_root(path: &Path, recorded_device: Option<u64>, has_tracks: bool) -> RootStatus {
+    let unavailable = RootStatus {
+        available: false,
+        device_id: None,
+        is_network: false,
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return unavailable;
+    };
+    if !meta.is_dir() {
+        return unavailable;
+    }
+    let dev = meta.dev();
+    let parent_dev = path.parent().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.dev());
+    // A mount point whose drive is not mounted shows the parent's device.
+    if let Some(rec) = recorded_device
+        && rec != dev
+        && Some(dev) == parent_dev
+    {
+        return unavailable;
+    }
+    let empty = std::fs::read_dir(path).map(|mut d| d.next().is_none()).unwrap_or(true);
+    if empty && has_tracks {
+        return unavailable;
+    }
+    RootStatus {
+        available: true,
+        device_id: Some(dev),
+        is_network: is_network_fs(path),
+    }
+}
+
+/// Network/FUSE filesystems: inotify does not see remote changes, so they are polled.
+pub fn is_network_fs(path: &Path) -> bool {
+    use rustix::fs::{NFS_SUPER_MAGIC, statfs};
+    const SMB: i64 = 0x517B;
+    const SMB2: i64 = 0xFE53_4D42;
+    const CIFS: i64 = 0xFF53_4D42;
+    const FUSE: i64 = 0x6573_5546;
+    const CEPH: i64 = 0x00C3_6400;
+    const V9FS: i64 = 0x0102_1997;
+    const AFS: i64 = 0x5346_414F;
+    match statfs(path) {
+        Ok(s) => {
+            let t = s.f_type as i64;
+            t == NFS_SUPER_MAGIC as i64 || [SMB, SMB2, CIFS, FUSE, CEPH, V9FS, AFS].contains(&t)
+        }
+        Err(_) => false,
+    }
+}
+
+fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
+    meta.mtime()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(meta.mtime_nsec())
+}
+
+fn is_excluded_dir(path: &Path, name: &str, opts: &ScanOptions) -> bool {
+    (opts.exclude_hidden && name.starts_with('.'))
+        || opts.exclude_names.iter().any(|n| n == name)
+        || opts.exclude_paths.iter().any(|p| path.starts_with(p))
+        || opts.other_roots.iter().any(|r| r == path)
+}
+
+/// Full incremental scan of one root. Returns quickly when nothing changed (stat only).
+pub fn scan_root(
+    db: &mut Db,
+    root: &RootRow,
+    opts: &ScanOptions,
+    cancel: &AtomicBool,
+    mut on_event: impl FnMut(ScanEvent),
+) -> Result<ScanSummary, DbError> {
+    let stamps = db.scan_stamps(root.id)?;
+    let status = check_root(&root.path, root.device_id, !stamps.is_empty());
+    db.set_root_available(root.id, status.available, status.device_id, status.is_network)?;
+    if !status.available {
+        on_event(ScanEvent::Warning(format!(
+            "library folder {} is unavailable",
+            root.path.display()
+        )));
+        return Ok(ScanSummary::default());
+    }
+
+    let mut summary = ScanSummary {
+        available: true,
+        ..Default::default()
+    };
+    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(stamps.len());
+    let mut failed_dirs: Vec<PathBuf> = Vec::new();
+    let mut batch: Vec<ScannedTrack> = Vec::with_capacity(BATCH);
+    let mut visited = 0usize;
+
+    let walker = WalkDir::new(&root.path)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 || !e.file_type().is_dir() {
+                if e.depth() > 0 && opts.exclude_hidden && e.file_name().as_encoded_bytes().starts_with(b".") {
+                    return false;
+                }
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            !is_excluded_dir(e.path(), &name, opts) && !opts.playlist_dir_names.iter().any(|n| n == name.as_ref())
+        });
+
+    // Playlist directories are pruned by filter_entry; find them with a cheap separate pass
+    // at the end, so the main walk stays simple.
+    for entry in walker {
+        if cancel.load(Ordering::Relaxed) {
+            summary.cancelled = true;
+            break;
+        }
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                // Unreadable dir or symlink loop: keep everything below it.
+                if let Some(p) = e.path() {
+                    failed_dirs.push(p.to_path_buf());
+                }
+                on_event(ScanEvent::Warning(e.to_string()));
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() || !is_audio_file(entry.path()) {
+            continue;
+        }
+        visited += 1;
+        let path = entry.path().to_path_buf();
+        let Ok(meta) = entry.metadata() else {
+            failed_dirs.push(path.clone());
+            continue;
+        };
+        let (size, mtime) = (meta.len(), mtime_ns(&meta));
+        seen.insert(path.clone());
+        if let Some(s) = stamps.get(&path)
+            && s.size == size
+            && s.mtime_ns == mtime
+        {
+            summary.unchanged += 1;
+            continue;
+        }
+        let track_meta = match read_track_meta(&path, &opts.split_separators) {
+            Ok(m) => m,
+            Err(e) => {
+                // Still index it: it may be playable, and the folder fallback names it.
+                on_event(ScanEvent::Warning(e.to_string()));
+                Default::default()
+            }
+        };
+        batch.push(ScannedTrack {
+            root_id: root.id,
+            path,
+            size,
+            mtime_ns: mtime,
+            meta: track_meta,
+        });
+        if batch.len() >= BATCH {
+            summary.added_or_updated += batch.len();
+            db.upsert_tracks(&batch)?;
+            batch.clear();
+            on_event(ScanEvent::Progress {
+                root: root.path.clone(),
+                seen: visited,
+                changed: summary.added_or_updated,
+            });
+        }
+    }
+    if !batch.is_empty() {
+        summary.added_or_updated += batch.len();
+        db.upsert_tracks(&batch)?;
+    }
+
+    for dir in find_playlist_dirs(&root.path, opts) {
+        on_event(ScanEvent::PlaylistDir(dir));
+    }
+
+    if !summary.cancelled {
+        let removed: Vec<i64> = stamps
+            .iter()
+            .filter(|(p, _)| !seen.contains(*p) && !failed_dirs.iter().any(|d| p.starts_with(d)))
+            .map(|(_, s)| s.id)
+            .collect();
+        summary.removed = removed.len();
+        db.delete_tracks(&removed)?;
+        db.mark_root_scanned(root.id)?;
+    }
+    Ok(summary)
+}
+
+/// Directories named like playlist dirs anywhere below the root (not inside excluded dirs).
+pub fn find_playlist_dirs(root: &Path, opts: &ScanOptions) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let walker = WalkDir::new(root).follow_links(true).into_iter().filter_entry(|e| {
+        e.depth() == 0 || (e.file_type().is_dir() && !is_excluded_dir(e.path(), &e.file_name().to_string_lossy(), opts))
+    });
+    for e in walker.flatten() {
+        if e.depth() > 0
+            && opts
+                .playlist_dir_names
+                .iter()
+                .any(|n| e.file_name().to_str() == Some(n.as_str()))
+        {
+            out.push(e.path().to_path_buf());
+        }
+    }
+    out
+}
+
+/// Apply watcher events: re-read changed files, drop deleted ones. Directory deletions
+/// remove every track below them. Paths outside `root` are ignored.
+pub fn rescan_paths(
+    db: &mut Db,
+    root: &RootRow,
+    paths: &[PathBuf],
+    opts: &ScanOptions,
+) -> Result<ScanSummary, DbError> {
+    let mut summary = ScanSummary {
+        available: true,
+        ..Default::default()
+    };
+    let mut batch = Vec::new();
+    let mut removed = Vec::new();
+    let stamps = db.scan_stamps(root.id)?;
+    for p in paths.iter().filter(|p| p.starts_with(&root.path)) {
+        let rel_parts_excluded = p
+            .strip_prefix(&root.path)
+            .map(|rel| {
+                rel.components().any(|c| {
+                    let n = c.as_os_str().to_string_lossy();
+                    (opts.exclude_hidden && n.starts_with('.'))
+                        || opts.exclude_names.iter().any(|x| *x == n)
+                        || opts.playlist_dir_names.iter().any(|x| *x == n)
+                })
+            })
+            .unwrap_or(true);
+        if rel_parts_excluded || opts.exclude_paths.iter().any(|x| p.starts_with(x)) {
+            continue;
+        }
+        match std::fs::metadata(p) {
+            Ok(m) if m.is_file() && is_audio_file(p) => {
+                let mtime = mtime_ns(&m);
+                if stamps.get(p).is_some_and(|s| s.size == m.len() && s.mtime_ns == mtime) {
+                    continue;
+                }
+                let meta = read_track_meta(p, &opts.split_separators).unwrap_or_default();
+                batch.push(ScannedTrack {
+                    root_id: root.id,
+                    path: p.clone(),
+                    size: m.len(),
+                    mtime_ns: mtime,
+                    meta,
+                });
+            }
+            Ok(m) if m.is_dir() => {
+                // A directory appeared (moved in): walk just that subtree.
+                for e in WalkDir::new(p).follow_links(true).into_iter().flatten() {
+                    if e.file_type().is_file() && is_audio_file(e.path()) {
+                        let Ok(md) = e.metadata() else { continue };
+                        batch.push(ScannedTrack {
+                            root_id: root.id,
+                            path: e.path().to_path_buf(),
+                            size: md.len(),
+                            mtime_ns: mtime_ns(&md),
+                            meta: read_track_meta(e.path(), &opts.split_separators).unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // File or directory gone. Only trust this if the root itself is still there.
+                if root.path.exists() {
+                    removed.extend(stamps.iter().filter(|(sp, _)| sp.starts_with(p)).map(|(_, s)| s.id));
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    summary.added_or_updated = batch.len();
+    summary.removed = removed.len();
+    db.upsert_tracks(&batch)?;
+    db.delete_tracks(&removed)?;
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts() -> ScanOptions {
+        ScanOptions {
+            exclude_hidden: true,
+            exclude_names: vec!["lost+found".into()],
+            playlist_dir_names: vec!["Playlists".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scan_add_update_remove_and_playlist_dirs() {
+        let t = tempfile::tempdir().unwrap();
+        let root_path = t.path().join("music");
+        std::fs::create_dir_all(root_path.join("A")).unwrap();
+        std::fs::create_dir_all(root_path.join(".hidden")).unwrap();
+        std::fs::create_dir_all(root_path.join("Playlists")).unwrap();
+        // Not real audio: metadata reading fails, the file is still indexed.
+        std::fs::write(root_path.join("A/01.flac"), b"not really flac").unwrap();
+        std::fs::write(root_path.join("A/cover.jpg"), b"img").unwrap();
+        std::fs::write(root_path.join(".hidden/x.mp3"), b"x").unwrap();
+        std::fs::write(root_path.join("Playlists/p.mp3"), b"x").unwrap();
+
+        let mut db = Db::open_in_memory().unwrap();
+        db.upsert_root(&root_path).unwrap();
+        let root = db.roots().unwrap().remove(0);
+        let cancel = AtomicBool::new(false);
+        let mut events = vec![];
+        let s = scan_root(&mut db, &root, &opts(), &cancel, |e| events.push(e)).unwrap();
+        assert_eq!(s.added_or_updated, 1);
+        assert!(events.contains(&ScanEvent::PlaylistDir(root_path.join("Playlists"))));
+
+        // Unchanged rescan.
+        let root = db.roots().unwrap().remove(0);
+        let s = scan_root(&mut db, &root, &opts(), &cancel, |_| {}).unwrap();
+        assert_eq!((s.added_or_updated, s.unchanged, s.removed), (0, 1, 0));
+
+        // Removal.
+        std::fs::remove_file(root_path.join("A/01.flac")).unwrap();
+        std::fs::write(root_path.join("A/keep.mp3"), b"y").unwrap();
+        let s = scan_root(&mut db, &root, &opts(), &cancel, |_| {}).unwrap();
+        assert_eq!((s.added_or_updated, s.removed), (1, 1));
+    }
+
+    #[test]
+    fn missing_or_emptied_root_keeps_tracks() {
+        let t = tempfile::tempdir().unwrap();
+        let root_path = t.path().join("usb");
+        std::fs::create_dir_all(&root_path).unwrap();
+        std::fs::write(root_path.join("a.mp3"), b"x").unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+        db.upsert_root(&root_path).unwrap();
+        let cancel = AtomicBool::new(false);
+        let root = db.roots().unwrap().remove(0);
+        scan_root(&mut db, &root, &opts(), &cancel, |_| {}).unwrap();
+
+        // Drive "unmounted": mount point exists but is empty.
+        std::fs::remove_file(root_path.join("a.mp3")).unwrap();
+        let root = db.roots().unwrap().remove(0);
+        let s = scan_root(&mut db, &root, &opts(), &cancel, |_| {}).unwrap();
+        assert!(!s.available);
+        let tracks = db.all_tracks().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert!(!tracks[0].available);
+
+        // Root gone entirely.
+        std::fs::remove_dir(&root_path).unwrap();
+        let s = scan_root(&mut db, &root, &opts(), &cancel, |_| {}).unwrap();
+        assert!(!s.available);
+        assert_eq!(db.all_tracks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rescan_paths_handles_create_and_delete() {
+        let t = tempfile::tempdir().unwrap();
+        let root_path = t.path().join("m");
+        std::fs::create_dir_all(root_path.join("B")).unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+        db.upsert_root(&root_path).unwrap();
+        let root = db.roots().unwrap().remove(0);
+        std::fs::write(root_path.join("B/1.mp3"), b"x").unwrap();
+        let s = rescan_paths(&mut db, &root, &[root_path.join("B")], &opts()).unwrap();
+        assert_eq!(s.added_or_updated, 1);
+        std::fs::remove_dir_all(root_path.join("B")).unwrap();
+        let s = rescan_paths(&mut db, &root, &[root_path.join("B")], &opts()).unwrap();
+        assert_eq!(s.removed, 1);
+    }
+}

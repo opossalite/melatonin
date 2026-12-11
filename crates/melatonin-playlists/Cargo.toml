@@ -1,0 +1,18 @@
+[package]
+name = "melatonin-playlists"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+encoding_rs = "0.8.44"
+melatonin-core = { version = "0.1.0", path = "../melatonin-core" }
+melatonin-storage = { version = "0.1.0", path = "../melatonin-storage" }
+thiserror = "2.0.21"
+tracing = "0.1.44"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

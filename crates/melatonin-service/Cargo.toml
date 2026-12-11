@@ -1,0 +1,22 @@
+[package]
+name = "melatonin-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-channel = "2.5.0"
+crossbeam-channel = "0.5.17"
+melatonin-audio = { version = "0.1.0", path = "../melatonin-audio" }
+melatonin-core = { version = "0.1.0", path = "../melatonin-core" }
+melatonin-library = { version = "0.1.0", path = "../melatonin-library" }
+melatonin-lyrics = { version = "0.1.0", path = "../melatonin-lyrics" }
+melatonin-playlists = { version = "0.1.0", path = "../melatonin-playlists" }
+melatonin-storage = { version = "0.1.0", path = "../melatonin-storage" }
+parking_lot = "0.13"
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+
+[lints]
+workspace = true

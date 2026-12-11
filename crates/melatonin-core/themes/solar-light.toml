@@ -1,0 +1,33 @@
+# Built-in theme: warm Solarized-inspired light.
+[meta]
+name = "Solar Light"
+variant = "light"
+inherits = "paper-light"
+
+[colors]
+window_bg = "#eee8d5"
+sidebar_bg = "#fdf6e3"
+content_bg = "#fdf6e3"
+nowplaying_bg = "#fdf6e3"
+playbar_bg = "#eee8d5"
+topbar_bg = "#eee8d5"
+card_bg = "#f5efdc"
+card_hover_bg = "#eae3cc"
+popover_bg = "#fdf6e3"
+text = "#073642"
+text_secondary = "#586e75"
+text_disabled = "#93a1a1"
+accent = "#cb4b16"
+accent_hover = "#dc5f2a"
+on_accent = "#fdf6e3"
+selection = "#cb4b1633"
+playing = "#cb4b16"
+
+[spectrum]
+background = "#eee8d5"
+gradient = ["#268bd2", "#2aa198", "#b58900", "#cb4b16"]
+peak = "#073642"
+labels = "#586e75"
+waveform_played = "#cb4b16"
+waveform_unplayed = "#d6cfb8"
+waveform_cursor = "#073642"

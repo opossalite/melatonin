@@ -1,0 +1,158 @@
+# Melatonin architecture
+
+This is the authoritative design. `Specification.md` says *what*. This file says *how*, and records every decision the spec delegated (§22).
+
+## 1. Technology decisions
+
+| Area | Choice | Why (and what was rejected) |
+|---|---|---|
+| Language | Rust 2024 edition | Spec preference. Memory safety for a long-running daemon-like app. |
+| UI | GTK 4 (≥ 4.16) + libadwaita (≥ 1.6), **plain gtk4-rs** (no Relm4) | Native Linux integration, accessibility (AT-SPI), virtualised list and grid views for 100k-track libraries, and CSS that can be generated from theme TOML and hot-reloaded. libadwaita ≥ 1.6 exposes its colours as CSS custom properties, so themes recolour the whole stack. Rejected: Relm4 (macro-heavy, churn), iced and Slint (weak list virtualisation and a11y), Electron (forbidden). |
+| Audio | GStreamer 1.x via gstreamer-rs (`playbin`) | The only mature option that covers WavPack + FLAC + MP3 + M4A + WAV + everything else, gapless (`about-to-finish`), ReplayGain (`rgvolume`/`rglimiter`), PipeWire, ALSA and Pulse sinks, and device enumeration including Bluetooth and USB (`GstDeviceMonitor`). Rejected: symphonia + cpal (no WavPack, weak device and Bluetooth enumeration, gapless and RG all hand-written), Tauon's PHAzOR (C, Python-bound, FFmpeg subprocess fallback), mpv/libmpv (playlist-centric, awkward sample tap). Details in `AUDIO.md`. |
+| Tags | `lofty` (read-only) | Pure Rust, multi-value aware, all priority formats. Write APIs are never called. |
+| DB | SQLite via `rusqlite` (bundled) + `rusqlite_migration`, WAL | Spec requirement. Bundled build means no system dependency. |
+| FS watching | `notify` + `notify-debouncer-full` (inotify) | Standard. Polling fallback for network mounts and when the watch limit is hit. |
+| Images | `image` crate (decode + resize thumbnails off the UI thread) | Decode limits guard against hostile embedded art. |
+| FFT | `rustfft` | Pure Rust, replaces FFTW used by ddb_musical_spectrum. |
+| HTTP | `ureq` (blocking, on worker threads) | No async runtime needed (no tokio). |
+| MPRIS | `mpris-server` (zbus) | Ready-made MPRIS2 implementation. |
+| Config | `toml` + `toml_edit` (comment-preserving override writes) | Spec requirement. |
+| Concurrency | std threads + `crossbeam-channel`; UI receives `async_channel` events on the GLib main loop | No async runtime. Every thread has one clear owner. |
+| License | **GPL-3.0-or-later** | ddb_musical_spectrum is GPL-2.0-*or-later* (verified: notice in `utils.c`/`config.c` headers and `plugin.copyright`), so it is compatible with GPLv3. Tauon is GPLv3. The opossalite fork also states GPL-2.0-or-later. All Rust deps are MIT/Apache/BSD/Zlib-compatible. |
+
+Packaging: native first (cargo, then AUR and RPM). Flatpak later. It needs `--filesystem=host` and has to deal with XDG remapping, which conflicts with the spec's fixed paths.
+
+## 2. Crate map (workspace `crates/`)
+
+```
+melatonin-core        pure logic, no GTK/GStreamer/SQLite/network
+  ├─ paths            XDG resolution (§17)
+  ├─ config           layered TOML, override writer, embedded documented defaults
+  ├─ fs_safety        AppFs: the ONLY filesystem mutation gate (§18)
+  ├─ model            Track/Album/PlaybackSource/… types
+  ├─ text             fold() normalisation, artist splitting
+  ├─ grouping         deterministic album grouping (§5)
+  ├─ artwork          cover-file precedence rules (§6)
+  ├─ m3u              M3U/M3U8 parse/serialise/resolve (§7)
+  ├─ queue            queue semantics (§8)
+  ├─ lyrics           LRC parsing, active-line lookup (§10)
+  ├─ search           in-memory ranked search (§14)
+  └─ theme            theme TOML → Theme → CSS (§16)
+melatonin-storage     SQLite schema + repository methods
+melatonin-library     lofty metadata, scanner, watcher, regroup, artwork thumbnails
+melatonin-playlists   discovery tree, managed edits, overrides, conflicts, PLS import
+melatonin-lyrics      local/embedded/online resolution, cache, providers (LRCLIB …)
+melatonin-audio       GStreamer engine, devices, spectrum DSP, sample tap, waveform
+melatonin-mpris       MPRIS2 bridge (stub)
+melatonin-service     background threads wiring everything. UI-toolkit-agnostic API
+melatonin-app         binary `melatonin`: CLI + GTK UI only
+```
+
+Dependency direction: `app → service → {library, playlists, lyrics, audio, storage} → core`. The UI never touches GStreamer, the scanner or the filesystem directly.
+
+## 3. Threads and data flow
+
+```
+GTK main thread ──PlayerCommand──► melatonin-player thread (Queue + Engine + DB conn)
+      ▲          ──LibraryCommand─► melatonin-library thread (scanner, watcher, regroup, DB conn)
+      │                              GStreamer bus thread ──EngineEvent──► player thread
+      └──────── async_channel<Event> ◄── all service threads
+UI reads directly (thread-safe, per frame): Engine position / running time (PlaybackClock),
+SpectrumTap. The UI opens its own read-only DB connection for view queries.
+```
+
+Rules:
+- One SQLite connection per thread. WAL lets readers run during scans.
+- The UI thread never does file I/O beyond small DB reads. Thumbnails, waveforms and lyrics are produced on workers and delivered as file paths.
+- Scanning runs on the library thread and never touches the audio pipeline. GStreamer's streaming threads are independent. TODO: idle I/O priority for the library thread.
+
+## 4. File safety (§18): enforced, not promised
+
+1. `melatonin_core::fs_safety::AppFs` is the only code allowed to write, rename, delete or create directories. `clippy.toml` bans the raw `std::fs` mutators everywhere else, and `cargo clippy` fails on violations (verified).
+2. AppFs only allows targets under app-owned roots: data dir, cache dir (unrestricted), and managed playlist dirs (playlist files and folders only, so a managed dir inside the music library can never touch audio or images). Paths are canonicalised (symlink escapes refused), `..` is refused, and symlink targets are never written or deleted.
+3. External playlists are written only through `overwrite_external_playlist`, which needs a `UserAuthorization` token. Only the "Copy changes to original" action creates one. It only overwrites existing playlist files.
+4. The config dir is never an allowed root, so the program cannot write there even by mistake.
+5. lofty is only used to read. Regression tests: `fs_safety` tests, `thumbnail_generation_writes_only_to_cache`, and `external_edits_go_to_override_and_original_is_untouched`. Phase 9 adds a whole-library before/after hash test.
+
+## 5. Album grouping (deterministic rules; spec §5, §22)
+
+Implemented in `core/src/grouping.rs` (14 tests). Order:
+
+0. **Manual corrections** (`album_assignments` table, keyed by track path) override everything. Merge = assign all tracks of the albums to one new group id. Split = assign the selected tracks to a new id.
+1. **Album directory** = parent dir. Disc folders (`CD1`, `Disc 2`, `disk-3`, `DVD1`, `Disc 1 - Bonus`) collapse into their parent.
+2. **Title** = ALBUM tag. Missing or blank → **folder fallback**: album = directory, keyed by path, never merged with anything.
+3. **Album artists** = ALBUMARTIST (multi-value). If missing: COMPILATION=1 → compilation artist. Else adopt siblings' (same dir and title) album artist if they agree. Else, if the siblings' *primary* artists differ ("A feat. B" → "A"), it is a compilation. Else the primary artist. Compared as an order-insensitive folded set.
+4. **Candidate** = (folded title, artist set). Never title alone.
+5. **MusicBrainz split**: more than one distinct `MUSICBRAINZ_ALBUMID` in a candidate → split by id. Tracks without an id join the partition sharing their directory, else the largest.
+6. **Collision split**: a candidate spanning several directories where two directories hold the same (disc, track) slot is several copies or editions → split by directory. Otherwise merge (an album spread over folders).
+
+- **Year never splits** (singles released earlier keep their own year). Album year = most common year.
+- **Editions**: distinguished when the metadata distinguishes them: a different title ("(Deluxe)") separates naturally, as does a different MB release id or colliding copies in different folders. Two editions with identical tags in one folder cannot be told apart: the user splits them manually.
+- **Folder vs metadata precedence**: tags win whenever ALBUM is present. Folders are used only for the fallback (2), for disc-folder collapsing (1), for attaching id-less tracks (5) and for collision splitting (6).
+- **Display values** (title, artist list, year, directory) = most common value. Ties go to the smallest value.
+- **Album id** = xxh3-128 of the grouping key. Split discriminators (`mb:`, `d:`) are appended only when a split happened, so a lone album's id survives tagging changes. Queue entries also store an album title snapshot, so a vanished id degrades gracefully.
+
+## 6. Artwork (§6, §22)
+
+- Album: override → cover file in album dir (then disc dirs) → embedded art of the first track (album order) that has any → placeholder.
+- Now playing: track's embedded art → album art → placeholder.
+- **Cover file precedence**: name rank (`cover` < `folder` < `front` < `album`), then extension rank (`jpg` < `jpeg` < `png` < `webp` < `avif` < `gif` < `bmp`), then exact-case before other casing, then byte order. So `cover.jpg` beats `cover.png`. Both lists are configurable.
+- Thumbnails (64/192/384/768 px squares) are cached as PNG under `~/.cache/melatonin/artwork/`. The key includes the source path, size and mtime.
+- Playlist art = 2×2 mosaic of the first four *distinct* album covers in custom order, or a single cover if there are fewer than four. It regenerates when the order changes, because its key is the list of the four sources.
+
+## 7. Playlists (§7)
+
+- Identity = path of the original file. Display name = file stem (or `#PLAYLIST:` in an override after an external rename).
+- **Managed** (under the managed dir): edited in place via atomic writes. Paths are relative to the playlist dir, absolute when only `/` is shared. Non-UTF-8 paths are written as `file://` percent-encoded URIs.
+- **External** (library `Playlists/` dirs and `playlists.extra_roots`): never written automatically. The first edit creates an override `playlist-overrides/<stem>-<hash12>.m3u8` with absolute paths and the header directives `#MELATONIN-ORIGIN:<path>` and `#MELATONIN-BASE:<xxh3 of original bytes>`. The DB mirrors this (`playlist_overrides`). **These two directives are the only custom M3U8 directives (§22). They appear only in override files.**
+- **Conflict** = current hash of the original ≠ base. Resolutions: *Keep mine* (rebase), *Take theirs* (discard override), *Save mine as new managed playlist*. Copy-back is refused while conflicted. Copy-back keeps the original's relative or absolute style.
+- Missing tracks stay in the list, marked unavailable (resolved path does not exist). Remote URLs are kept and never played.
+- Sorting is a view projection. Saving always writes the custom order. Drag-and-drop is disabled while a non-custom sort is active.
+- Identical names are never merged: nodes are keyed by path, and duplicates at one level get `duplicate_name = true` plus a location subtitle.
+- Deleting: managed playlists, and managed folders only when empty. External playlists can only have their override discarded.
+
+## 8. Queue & playback (§8)
+
+Pure semantics in `core/src/queue.rs` (9 tests). The controller is `service/src/player.rs`.
+
+- Entries have unique ids (duplicates allowed). Each stores `PlaybackSource` (album id plus title snapshot, or original playlist path plus name). Search results use the track's album.
+- Gapless: the controller always registers `peek_next(Automatic)` with the engine. On `TrackStarted` it advances to that entry. Race handling is documented in `player.rs`.
+- Repeat Track applies only to automatic advance. Previous restarts the track after 3 s (configurable).
+- Five consecutive unplayable tracks → stop (prevents a skip storm when a drive disappears).
+- Persisted after every change (`state` table, JSON) and the position every 5 s and on pause. At launch the queue is restored, but the device is not opened until Play (unless `resume_on_launch`).
+
+## 9. Search (§14, §22)
+
+In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChanged` and patched on playlist changes.
+- Fold: case, diacritics, full-width and typographic punctuation insensitive (`Björk` = `bjork`, `’` = `'`).
+- All query tokens must match (AND). Whole word 1.0 > word prefix 0.75 > substring 0.35, times field weight: title 1.0, artist 0.8, album artist 0.7, album 0.6, genre/composer 0.4, file/dir name 0.15. Bonus when the whole query equals or prefixes a field.
+- Sections: Albums, Tracks, Playlists (+ folders). Default 8/50/8 results. Ties go to the shorter field, then insertion order.
+
+## 10. Configuration & themes (§16, §17)
+
+- Layers: embedded `default_config.toml` < `~/.config/melatonin/config.toml` < `~/.local/share/melatonin/overrides/config.toml`. Tables deep-merge and lists replace. Unknown keys produce warnings, not errors. A malformed file keeps the last good config and shows a toast.
+- The GUI writes only the override file, via `toml_edit`, preserving comments. "Copy to config" shows the override file as a diff for the user to paste. The program never writes `~/.config`.
+- Themes: `~/.config/melatonin/themes/*.toml` > `~/.local/share/melatonin/themes/*.toml` > built-ins (spotify-dark, gruvbox-dark, purple-dark, paper-light, solar-light). Partial themes inherit (`meta.inherits`, default spotify-dark). CSS goes onto libadwaita variables plus `mel-*` classes. Custom drawing reads `Theme` directly.
+- Hot reload: the watcher on the config dir, overrides dir and theme dirs (plus the parent dir of a symlinked config.toml's target) reloads, re-applies CSS and pushes `ConfigChanged` to services. Only audio-backend changes (none in v1) would need a restart.
+
+## 11. Edge cases and mitigations (checklist)
+
+| Risk | Mitigation (where) |
+|---|---|
+| Unplugged drive or unmounted mount point looks like an empty dir → mass delete | `check_root`: device id differs from the recorded one and equals the parent's device, or the dir is empty while the DB has tracks → *unavailable*, nothing deleted (scanner.rs, tested) |
+| Transient I/O or permission error mid-walk | Tracks under failed dirs are kept (scanner.rs) |
+| Symlink loops in library | walkdir loop detection, playlist discovery depth cap of 32 |
+| Nested library roots | Other roots are skipped during a walk, so each file has exactly one root |
+| inotify watch limit | `WatchError::LimitReached` → polling plus a toast suggesting a sysctl |
+| NFS/SMB/sshfs (no remote inotify, may hang) | statfs magic → polled every `network_rescan_minutes`. All stat calls happen on the library thread |
+| Non-UTF-8 file names | Paths are stored as byte BLOBs. M3U8 gets `file://` URIs (tested) |
+| Corrupt tags or huge embedded images | lofty relaxed mode. Unreadable files are still indexed (folder fallback). Image decode limits |
+| Malformed playlists, legacy encodings, BOM, CRLF, `\` separators | Tolerant parser, Windows-1252 fallback for `.m3u` (tested) |
+| Partial writes and crashes | All writes are atomic (temp file + fsync + rename + dir fsync) |
+| Our own writes triggering the watcher | Hidden `.…melatonin-tmp-*` temp files are ignored. TODO phase 4: ignore events whose content hash equals the last write |
+| Gapless race (queue edited while the next file is pre-rolled) | Controller reconciles on `TrackStarted` (player.rs) |
+| Output device unplugged | Device monitor → fall back to the default output, keep the position, toast (engine.rs) |
+| Exclusive mode while PipeWire holds the card | Fails with a message. TODO phase 5: `org.freedesktop.ReserveDevice1` |
+| Config typo | Last good config kept, toast with file and line |
+| Hostile theme name (`../`) | Names containing `/` or a leading `.` are rejected |
+| Hostile online lyrics responses | Timeouts, typed errors, no HTML rendering (plain text only) |

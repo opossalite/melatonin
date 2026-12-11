@@ -1,0 +1,58 @@
+# Built-in theme: Spotify-inspired dark. This is the complete base theme: every other
+# theme inherits from it unless it sets [meta] inherits.
+[meta]
+name = "Spotify Dark"
+variant = "dark"
+
+[colors]
+window_bg = "#000000"
+sidebar_bg = "#121212"
+content_bg = "#121212"
+nowplaying_bg = "#121212"
+playbar_bg = "#000000"
+topbar_bg = "#000000"
+card_bg = "#181818"
+card_hover_bg = "#282828"
+popover_bg = "#282828"
+text = "#ffffff"
+text_secondary = "#b3b3b3"
+text_disabled = "#6a6a6a"
+accent = "#1ed760"
+accent_hover = "#3be477"
+on_accent = "#000000"
+border = "#ffffff1a"
+hover = "#ffffff1a"
+selection = "#ffffff33"
+playing = "#1ed760"
+error = "#f15e6c"
+warning = "#ffa42b"
+success = "#1ed760"
+
+[spectrum]
+background = "#000000"
+gradient = ["#1db954", "#1ed760", "#b9f2c9", "#ffffff"]
+peak = "#ffffff"
+grid = "#ffffff14"
+labels = "#b3b3b3"
+waveform_played = "#1ed760"
+waveform_unplayed = "#4d4d4d"
+waveform_cursor = "#ffffff"
+
+[typography]
+font_family = "\"Inter\", \"Cantarell\", sans-serif"
+base_size_pt = 10.5
+small_scale = 0.9
+title_scale = 1.15
+title_xl_scale = 4.0
+lyrics_scale = 1.6
+bold_weight = 700
+
+[shape]
+radius_small = 4.0
+radius_medium = 6.0
+radius_large = 8.0
+artwork_radius = 4.0
+button_radius = 999.0
+
+[spacing]
+unit = 8.0

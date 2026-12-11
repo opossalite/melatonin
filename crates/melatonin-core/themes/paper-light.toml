@@ -1,0 +1,38 @@
+# Built-in theme: neutral light.
+[meta]
+name = "Paper Light"
+variant = "light"
+
+[colors]
+window_bg = "#ececec"
+sidebar_bg = "#ffffff"
+content_bg = "#ffffff"
+nowplaying_bg = "#ffffff"
+playbar_bg = "#f6f6f6"
+topbar_bg = "#ececec"
+card_bg = "#f6f6f6"
+card_hover_bg = "#e8e8e8"
+popover_bg = "#ffffff"
+text = "#1a1a1a"
+text_secondary = "#5c5c5c"
+text_disabled = "#a0a0a0"
+accent = "#1a8f4a"
+accent_hover = "#14a050"
+on_accent = "#ffffff"
+border = "#0000001a"
+hover = "#0000000d"
+selection = "#1a8f4a33"
+playing = "#1a8f4a"
+error = "#c62f3e"
+warning = "#b86e00"
+success = "#1a8f4a"
+
+[spectrum]
+background = "#f6f6f6"
+gradient = ["#1a8f4a", "#45b06f", "#8fd1a8", "#1a1a1a"]
+peak = "#1a1a1a"
+grid = "#00000014"
+labels = "#5c5c5c"
+waveform_played = "#1a8f4a"
+waveform_unplayed = "#c8c8c8"
+waveform_cursor = "#1a1a1a"

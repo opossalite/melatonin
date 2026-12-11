@@ -1,0 +1,38 @@
+# Built-in theme: purple dark.
+[meta]
+name = "Purple Dark"
+variant = "dark"
+
+[colors]
+window_bg = "#0e0b16"
+sidebar_bg = "#16121f"
+content_bg = "#16121f"
+nowplaying_bg = "#16121f"
+playbar_bg = "#0e0b16"
+topbar_bg = "#0e0b16"
+card_bg = "#1e1829"
+card_hover_bg = "#2a2238"
+popover_bg = "#2a2238"
+text = "#f2ecff"
+text_secondary = "#b5a8d0"
+text_disabled = "#6c6084"
+accent = "#a970ff"
+accent_hover = "#c29bff"
+on_accent = "#0e0b16"
+border = "#f2ecff1a"
+hover = "#f2ecff14"
+selection = "#a970ff44"
+playing = "#c29bff"
+error = "#ff6b8b"
+warning = "#ffc46b"
+success = "#7ee0a1"
+
+[spectrum]
+background = "#0e0b16"
+gradient = ["#5b2a9e", "#a970ff", "#e0c8ff", "#ffffff"]
+peak = "#f2ecff"
+grid = "#f2ecff14"
+labels = "#b5a8d0"
+waveform_played = "#a970ff"
+waveform_unplayed = "#3a3150"
+waveform_cursor = "#ffffff"

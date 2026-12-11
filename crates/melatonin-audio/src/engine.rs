@@ -1,0 +1,671 @@
+//! GStreamer playback engine (spec §12). Decision record: docs/AUDIO.md.
+//!
+//! Pipeline: `playbin` (video/text/vis disabled) with
+//! * `audio-filter` = [rgvolume ! rglimiter !] tee ─┬─► (to playsink / audio-sink)
+//!                                                  └─► queue(leaky) ! audioconvert ! F32 ! appsink → SpectrumTap
+//! * `audio-sink`   = element created from the chosen `GstDevice` (pipewiresink,
+//!   alsasink hw:… for exclusive, …) or the default sink.
+//!
+//! Gapless: the controller keeps the NEXT file registered with [`Engine::set_next`]. On
+//! playbin's `about-to-finish` (streaming thread) the engine sets it as the new `uri`.
+//! When the new stream actually starts (`STREAM_START`), [`EngineEvent::TrackStarted`]
+//! is emitted and the controller advances its queue. If nothing is registered, playback
+//! ends with [`EngineEvent::EndOfStream`].
+//!
+//! Bit-perfect mode: no rgvolume/rglimiter, `native-audio` flag (no audioconvert or
+//! audioresample inside playsink), no soft volume, volume locked at 100%.
+//!
+//! Threading: all methods may be called from any thread. Bus messages are handled on
+//! the engine's own thread and forwarded as [`EngineEvent`]s over a channel.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Sender;
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use gstreamer_audio as gst_audio;
+use melatonin_core::config::{PlaybackConfig, ReplayGainMode};
+use parking_lot::Mutex;
+
+use crate::devices::{self, DEFAULT_DEVICE_ID, DeviceWatcher, OutputDevice};
+use crate::tap::SpectrumTap;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineSettings {
+    pub replaygain: ReplayGainMode,
+    pub preamp_db: f64,
+    pub fallback_db: f64,
+    pub clipping_prevention: bool,
+    pub bit_perfect: bool,
+    pub exclusive: bool,
+}
+
+impl From<&PlaybackConfig> for EngineSettings {
+    fn from(c: &PlaybackConfig) -> Self {
+        Self {
+            replaygain: c.replaygain,
+            preamp_db: c.replaygain_preamp_db,
+            fallback_db: c.replaygain_fallback_db,
+            clipping_prevention: c.clipping_prevention,
+            // Exclusive implies bit-perfect: there is nothing to gain from DSP on a hw device we own.
+            bit_perfect: c.bit_perfect || c.exclusive,
+            exclusive: c.exclusive,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayState {
+    Stopped,
+    Paused,
+    Playing,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EngineEvent {
+    StateChanged(PlayState),
+    /// A file started playing: after `load` or after a gapless transition.
+    TrackStarted(PathBuf),
+    /// The last file ended and no next file was registered.
+    EndOfStream,
+    Error {
+        path: Option<PathBuf>,
+        message: String,
+    },
+    DurationChanged(Option<u64>),
+    DevicesChanged(Vec<OutputDevice>),
+    /// The selected device vanished or failed. Playback moved to the default output.
+    DeviceFallback {
+        requested: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error("GStreamer initialisation failed: {0}")]
+    Init(String),
+    #[error("missing GStreamer element `{0}`. Install the matching gst-plugins package")]
+    MissingElement(&'static str),
+    #[error("{0}")]
+    Gst(String),
+}
+
+struct Inner {
+    playbin: gst::Element,
+    tap: Arc<SpectrumTap>,
+    next: Mutex<Option<PathBuf>>,
+    /// Set in about-to-finish, consumed at STREAM_START.
+    queued: Mutex<Option<PathBuf>>,
+    current: Mutex<Option<PathBuf>>,
+    settings: Mutex<EngineSettings>,
+    device_id: Mutex<String>,
+    watcher: Mutex<Option<DeviceWatcher>>,
+    latency_ns: AtomicU64,
+    /// Linear volume the user chose (re-applied when leaving bit-perfect mode).
+    user_volume: Mutex<f64>,
+    events: Sender<EngineEvent>,
+    shutdown: AtomicBool,
+    sink_override: Option<String>,
+}
+
+pub struct Engine {
+    inner: Arc<Inner>,
+    bus_thread: Option<JoinHandle<()>>,
+}
+
+fn make(name: &'static str) -> Result<gst::Element, EngineError> {
+    gst::ElementFactory::make(name)
+        .build()
+        .map_err(|_| EngineError::MissingElement(name))
+}
+
+impl Engine {
+    /// Honours `MELATONIN_AUDIO_SINK=<element>` (debugging: e.g. `fakesink`).
+    pub fn new(settings: EngineSettings, device_id: &str, events: Sender<EngineEvent>) -> Result<Self, EngineError> {
+        Self::with_sink_override(settings, device_id, events, std::env::var("MELATONIN_AUDIO_SINK").ok())
+    }
+
+    /// Like [`Engine::new`], but always uses the named sink element (tests).
+    pub fn with_sink_override(
+        settings: EngineSettings,
+        device_id: &str,
+        events: Sender<EngineEvent>,
+        sink_override: Option<String>,
+    ) -> Result<Self, EngineError> {
+        gst::init().map_err(|e| EngineError::Init(e.to_string()))?;
+        let playbin = make("playbin")?;
+        let tap = Arc::new(SpectrumTap::new());
+        let inner = Arc::new(Inner {
+            playbin,
+            tap,
+            next: Mutex::new(None),
+            queued: Mutex::new(None),
+            current: Mutex::new(None),
+            settings: Mutex::new(settings),
+            device_id: Mutex::new(device_id.to_string()),
+            watcher: Mutex::new(DeviceWatcher::start()),
+            latency_ns: AtomicU64::new(0),
+            user_volume: Mutex::new(1.0),
+            events,
+            shutdown: AtomicBool::new(false),
+            sink_override,
+        });
+        inner.configure_pipeline()?;
+
+        let weak: Weak<Inner> = Arc::downgrade(&inner);
+        inner.playbin.connect("about-to-finish", false, move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.on_about_to_finish();
+            }
+            None
+        });
+
+        let thread_inner = Arc::clone(&inner);
+        let bus_thread = std::thread::Builder::new()
+            .name("melatonin-audio-bus".into())
+            .spawn(move || thread_inner.bus_loop())
+            .map_err(|e| EngineError::Gst(e.to_string()))?;
+
+        Ok(Self {
+            inner,
+            bus_thread: Some(bus_thread),
+        })
+    }
+
+    pub fn spectrum_tap(&self) -> Arc<SpectrumTap> {
+        Arc::clone(&self.inner.tap)
+    }
+
+    /// Load and (optionally) start a file, replacing whatever plays.
+    pub fn load(&self, path: &Path, play: bool, start_ms: u64) -> Result<(), EngineError> {
+        let i = &self.inner;
+        *i.next.lock() = None;
+        *i.queued.lock() = None;
+        *i.current.lock() = Some(path.to_path_buf());
+        i.tap.clear();
+        let uri = path_to_uri(path)?;
+        i.playbin
+            .set_state(gst::State::Ready)
+            .map_err(|e| EngineError::Gst(e.to_string()))?;
+        i.playbin.set_property("uri", &uri);
+        i.playbin
+            .set_state(gst::State::Paused)
+            .map_err(|e| EngineError::Gst(e.to_string()))?;
+        if start_ms > 0 {
+            // Wait for preroll so the seek lands.
+            let _ = i.playbin.state(gst::ClockTime::from_seconds(5));
+            self.seek(start_ms);
+        }
+        if play {
+            i.playbin
+                .set_state(gst::State::Playing)
+                .map_err(|e| EngineError::Gst(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Register (or clear) the file to continue with gaplessly.
+    pub fn set_next(&self, path: Option<PathBuf>) {
+        *self.inner.next.lock() = path;
+    }
+
+    pub fn play(&self) {
+        if self.inner.current.lock().is_some() {
+            let _ = self.inner.playbin.set_state(gst::State::Playing);
+        }
+    }
+
+    pub fn pause(&self) {
+        let _ = self.inner.playbin.set_state(gst::State::Paused);
+    }
+
+    pub fn stop(&self) {
+        let i = &self.inner;
+        *i.next.lock() = None;
+        *i.queued.lock() = None;
+        let _ = i.playbin.set_state(gst::State::Ready);
+        i.tap.clear();
+        let _ = i.events.send(EngineEvent::StateChanged(PlayState::Stopped));
+    }
+
+    pub fn seek(&self, ms: u64) {
+        let _ = self.inner.playbin.seek_simple(
+            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+            gst::ClockTime::from_mseconds(ms),
+        );
+    }
+
+    pub fn position_ms(&self) -> Option<u64> {
+        self.inner
+            .playbin
+            .query_position::<gst::ClockTime>()
+            .map(|t| t.mseconds())
+    }
+
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.inner
+            .playbin
+            .query_duration::<gst::ClockTime>()
+            .map(|t| t.mseconds())
+    }
+
+    pub fn state(&self) -> PlayState {
+        map_state(self.inner.playbin.current_state())
+    }
+
+    /// Running time (ns) of the audio currently coming out of the speakers.
+    pub fn audible_running_time(&self) -> Option<u64> {
+        let rt = self.inner.playbin.current_running_time()?.nseconds();
+        Some(rt.saturating_sub(self.inner.latency_ns.load(Ordering::Relaxed)))
+    }
+
+    /// Volume on a perceptual (cubic) 0..=1 scale, as volume sliders expect.
+    /// Ignored in bit-perfect mode.
+    pub fn set_volume(&self, cubic: f64) {
+        let linear = gst_audio::StreamVolume::convert_volume(
+            gst_audio::StreamVolumeFormat::Cubic,
+            gst_audio::StreamVolumeFormat::Linear,
+            cubic.clamp(0.0, 1.0),
+        );
+        *self.inner.user_volume.lock() = linear;
+        if !self.inner.settings.lock().bit_perfect {
+            self.inner.playbin.set_property("volume", linear);
+        }
+    }
+
+    pub fn volume(&self) -> f64 {
+        let linear: f64 = *self.inner.user_volume.lock();
+        gst_audio::StreamVolume::convert_volume(
+            gst_audio::StreamVolumeFormat::Linear,
+            gst_audio::StreamVolumeFormat::Cubic,
+            linear,
+        )
+    }
+
+    pub fn volume_locked(&self) -> bool {
+        self.inner.settings.lock().bit_perfect
+    }
+
+    /// Apply new ReplayGain/bit-perfect/exclusive settings. Rebuilds the pipeline tail
+    /// and resumes at the same position.
+    pub fn set_settings(&self, settings: EngineSettings) -> Result<(), EngineError> {
+        if *self.inner.settings.lock() == settings {
+            return Ok(());
+        }
+        *self.inner.settings.lock() = settings;
+        self.inner.reconfigure_preserving_position()
+    }
+
+    pub fn devices(&self) -> Vec<OutputDevice> {
+        self.inner.list_devices()
+    }
+
+    pub fn current_device(&self) -> String {
+        self.inner.device_id.lock().clone()
+    }
+
+    pub fn set_device(&self, id: &str) -> Result<(), EngineError> {
+        *self.inner.device_id.lock() = id.to_string();
+        self.inner.reconfigure_preserving_position()
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.inner.shutdown.store(true, Ordering::Relaxed);
+        let _ = self.inner.playbin.set_state(gst::State::Null);
+        if let Some(t) = self.bus_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn path_to_uri(path: &Path) -> Result<String, EngineError> {
+    gst::glib::filename_to_uri(path, None)
+        .map(|u| u.to_string())
+        .map_err(|e| EngineError::Gst(format!("{}: {e}", path.display())))
+}
+
+fn map_state(s: gst::State) -> PlayState {
+    match s {
+        gst::State::Playing => PlayState::Playing,
+        gst::State::Paused => PlayState::Paused,
+        _ => PlayState::Stopped,
+    }
+}
+
+impl Inner {
+    fn on_about_to_finish(&self) {
+        // Called on a streaming thread: no blocking work here.
+        let Some(next) = self.next.lock().take() else { return };
+        match path_to_uri(&next) {
+            Ok(uri) => {
+                self.playbin.set_property("uri", &uri);
+                *self.queued.lock() = Some(next);
+            }
+            Err(e) => {
+                let _ = self.events.send(EngineEvent::Error {
+                    path: Some(next),
+                    message: e.to_string(),
+                });
+            }
+        }
+    }
+
+    /// (Re)build flags, audio-filter and audio-sink. Pipeline must be in NULL/READY.
+    fn configure_pipeline(&self) -> Result<(), EngineError> {
+        let s = self.settings.lock().clone();
+        let flags = if s.bit_perfect {
+            "audio+native-audio"
+        } else {
+            "audio+soft-volume"
+        };
+        self.playbin.set_property_from_str("flags", flags);
+        self.playbin.set_property("audio-filter", &self.build_filter(&s)?);
+        let sink = self.build_sink(&s)?;
+        self.playbin.set_property("audio-sink", &sink);
+        let vol = if s.bit_perfect { 1.0 } else { *self.user_volume.lock() };
+        self.playbin.set_property("volume", vol);
+        Ok(())
+    }
+
+    fn build_filter(&self, s: &EngineSettings) -> Result<gst::Element, EngineError> {
+        let bin = gst::Bin::with_name("melatonin-filter");
+        let mut chain: Vec<gst::Element> = Vec::new();
+        if !s.bit_perfect && s.replaygain != ReplayGainMode::Off {
+            match (make("rgvolume"), make("rglimiter")) {
+                (Ok(rg), Ok(limiter)) => {
+                    rg.set_property("album-mode", s.replaygain == ReplayGainMode::Album);
+                    rg.set_property("pre-amp", s.preamp_db);
+                    rg.set_property("fallback-gain", s.fallback_db);
+                    // headroom 0 → rgvolume lowers the gain so the tagged peak never exceeds 0 dBFS.
+                    rg.set_property("headroom", if s.clipping_prevention { 0.0 } else { 60.0 });
+                    limiter.set_property("enabled", s.clipping_prevention);
+                    chain.push(rg);
+                    chain.push(limiter);
+                }
+                _ => tracing::warn!("rgvolume/rglimiter unavailable (gst-plugins-good): ReplayGain disabled"),
+            }
+        }
+        let tee = make("tee")?;
+        chain.push(tee.clone());
+        let refs: Vec<&gst::Element> = chain.iter().collect();
+        bin.add_many(&refs).map_err(|e| EngineError::Gst(e.to_string()))?;
+        gst::Element::link_many(&refs).map_err(|e| EngineError::Gst(e.to_string()))?;
+
+        // Analysis branch (never blocks playback: leaky queue, unsynced appsink).
+        let queue = gst::ElementFactory::make("queue")
+            .property_from_str("leaky", "downstream")
+            .property("max-size-buffers", 0u32)
+            .property("max-size-bytes", 0u32)
+            .property("max-size-time", 300_000_000u64)
+            .build()
+            .map_err(|_| EngineError::MissingElement("queue"))?;
+        let convert = make("audioconvert")?;
+        let caps = gst_audio::AudioCapsBuilder::new_interleaved()
+            .format(gst_audio::AUDIO_FORMAT_F32)
+            .build();
+        let appsink = gst_app::AppSink::builder()
+            .caps(&caps)
+            .sync(false)
+            .max_buffers(16)
+            .drop(true)
+            .build();
+        appsink.set_property("async", false);
+        let tap = Arc::clone(&self.tap);
+        appsink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    push_to_tap(&tap, &sample);
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        bin.add_many([&queue, &convert, appsink.upcast_ref()])
+            .map_err(|e| EngineError::Gst(e.to_string()))?;
+        gst::Element::link_many([&queue, &convert, appsink.upcast_ref()])
+            .map_err(|e| EngineError::Gst(e.to_string()))?;
+        let tee_analysis = tee
+            .request_pad_simple("src_%u")
+            .ok_or_else(|| EngineError::Gst("tee pad".into()))?;
+        tee_analysis
+            .link(&queue.static_pad("sink").expect("queue sink"))
+            .map_err(|e| EngineError::Gst(e.to_string()))?;
+
+        let first_sink = chain[0].static_pad("sink").expect("filter sink pad");
+        let tee_out = tee
+            .request_pad_simple("src_%u")
+            .ok_or_else(|| EngineError::Gst("tee pad".into()))?;
+        // playsink links the filter by pad NAME: they must be called "sink" and "src".
+        let ghost_sink = gst::GhostPad::builder_with_target(&first_sink)
+            .map_err(|e| EngineError::Gst(e.to_string()))?
+            .name("sink")
+            .build();
+        let ghost_src = gst::GhostPad::builder_with_target(&tee_out)
+            .map_err(|e| EngineError::Gst(e.to_string()))?
+            .name("src")
+            .build();
+        bin.add_pad(&ghost_sink).map_err(|e| EngineError::Gst(e.to_string()))?;
+        bin.add_pad(&ghost_src).map_err(|e| EngineError::Gst(e.to_string()))?;
+        Ok(bin.upcast())
+    }
+
+    fn build_sink(&self, s: &EngineSettings) -> Result<gst::Element, EngineError> {
+        if let Some(name) = &self.sink_override {
+            let sink = gst::ElementFactory::make(name)
+                .build()
+                .map_err(|_| EngineError::Gst(format!("MELATONIN_AUDIO_SINK: no element `{name}`")))?;
+            if sink.find_property("sync").is_some() {
+                sink.set_property("sync", true);
+            }
+            return Ok(sink);
+        }
+        let wanted = self.device_id.lock().clone();
+        if wanted != DEFAULT_DEVICE_ID {
+            let candidates = if s.exclusive {
+                devices::alsa_hw_devices()
+            } else {
+                self.watcher.lock().as_ref().map(|w| w.devices()).unwrap_or_default()
+            };
+            if let Some((_, dev)) = candidates.iter().find(|(d, _)| d.id == wanted) {
+                match dev.create_element(None) {
+                    Ok(e) => {
+                        tune_sink(&e);
+                        return Ok(e);
+                    }
+                    Err(e) => self.fallback(&wanted, &e.to_string()),
+                }
+            } else {
+                self.fallback(&wanted, "device not found");
+            }
+        } else if s.exclusive {
+            tracing::warn!("exclusive mode needs a specific hardware device; using the default output");
+        }
+        let sink = make("pipewiresink")
+            .or_else(|_| make("pulsesink"))
+            .or_else(|_| make("autoaudiosink"))?;
+        tune_sink(&sink);
+        Ok(sink)
+    }
+
+    fn fallback(&self, requested: &str, reason: &str) {
+        tracing::warn!(requested, reason, "output device unavailable, falling back to default");
+        *self.device_id.lock() = DEFAULT_DEVICE_ID.to_string();
+        let _ = self.events.send(EngineEvent::DeviceFallback {
+            requested: requested.to_string(),
+            reason: reason.to_string(),
+        });
+    }
+
+    fn list_devices(&self) -> Vec<OutputDevice> {
+        let mut out = vec![devices::default_device()];
+        if let Some(w) = self.watcher.lock().as_ref() {
+            out.extend(w.devices().into_iter().map(|(d, _)| d));
+        }
+        out.extend(devices::alsa_hw_devices().into_iter().map(|(d, _)| d));
+        out
+    }
+
+    fn reconfigure_preserving_position(&self) -> Result<(), EngineError> {
+        let (_, state, _) = self.playbin.state(gst::ClockTime::ZERO);
+        let pos = self.playbin.query_position::<gst::ClockTime>();
+        self.playbin
+            .set_state(gst::State::Ready)
+            .map_err(|e| EngineError::Gst(e.to_string()))?;
+        self.configure_pipeline()?;
+        if self.current.lock().is_some() && matches!(state, gst::State::Playing | gst::State::Paused) {
+            self.playbin
+                .set_state(gst::State::Paused)
+                .map_err(|e| EngineError::Gst(e.to_string()))?;
+            let _ = self.playbin.state(gst::ClockTime::from_seconds(5));
+            if let Some(p) = pos {
+                let _ = self
+                    .playbin
+                    .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, p);
+            }
+            if state == gst::State::Playing {
+                self.playbin
+                    .set_state(gst::State::Playing)
+                    .map_err(|e| EngineError::Gst(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bus_loop(&self) {
+        let Some(bus) = self.playbin.bus() else { return };
+        let mut last_device_poll = Instant::now();
+        while !self.shutdown.load(Ordering::Relaxed) {
+            if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
+                self.handle_message(&msg);
+            }
+            if last_device_poll.elapsed() > Duration::from_secs(1) {
+                last_device_poll = Instant::now();
+                self.poll_devices();
+            }
+        }
+    }
+
+    fn poll_devices(&self) {
+        let changed = self.watcher.lock().as_ref().is_some_and(|w| w.poll_changes());
+        if !changed {
+            return;
+        }
+        let list = self.list_devices();
+        let current = self.device_id.lock().clone();
+        let _ = self.events.send(EngineEvent::DevicesChanged(list.clone()));
+        if current != DEFAULT_DEVICE_ID && !list.iter().any(|d| d.id == current) {
+            // Device unplugged while in use: move to the default output, keep position.
+            self.fallback(&current, "device disconnected");
+            if let Err(e) = self.reconfigure_preserving_position() {
+                let _ = self.events.send(EngineEvent::Error {
+                    path: None,
+                    message: e.to_string(),
+                });
+            }
+        }
+    }
+
+    fn handle_message(&self, msg: &gst::Message) {
+        use gst::MessageView;
+        match msg.view() {
+            MessageView::Eos(_) => {
+                let _ = self.playbin.set_state(gst::State::Ready);
+                self.tap.clear();
+                let _ = self.events.send(EngineEvent::EndOfStream);
+                let _ = self.events.send(EngineEvent::StateChanged(PlayState::Stopped));
+            }
+            MessageView::Error(e) => {
+                let path = self.queued.lock().take().or_else(|| self.current.lock().clone());
+                let message = format!(
+                    "{} ({})",
+                    e.error(),
+                    e.debug().map(|d| d.to_string()).unwrap_or_default()
+                );
+                tracing::error!(?path, %message, "playback error");
+                let _ = self.playbin.set_state(gst::State::Ready);
+                let _ = self.events.send(EngineEvent::Error { path, message });
+                let _ = self.events.send(EngineEvent::StateChanged(PlayState::Stopped));
+            }
+            MessageView::Warning(w) => tracing::warn!("gstreamer: {}", w.error()),
+            MessageView::StateChanged(sc) => {
+                if msg.src().is_some_and(|s| s == self.playbin.upcast_ref::<gst::Object>()) && sc.current() != sc.old()
+                {
+                    let _ = self.events.send(EngineEvent::StateChanged(map_state(sc.current())));
+                }
+            }
+            MessageView::StreamStart(_) => {
+                let started = match self.queued.lock().take() {
+                    Some(q) => {
+                        *self.current.lock() = Some(q.clone());
+                        Some(q)
+                    }
+                    None => self.current.lock().clone(),
+                };
+                if let Some(p) = started {
+                    let _ = self.events.send(EngineEvent::TrackStarted(p));
+                }
+                let _ = self.events.send(EngineEvent::DurationChanged(
+                    self.playbin.query_duration::<gst::ClockTime>().map(|d| d.mseconds()),
+                ));
+            }
+            MessageView::DurationChanged(_) => {
+                let _ = self.events.send(EngineEvent::DurationChanged(
+                    self.playbin.query_duration::<gst::ClockTime>().map(|d| d.mseconds()),
+                ));
+            }
+            MessageView::Latency(_) => {
+                if let Some(bin) = self.playbin.downcast_ref::<gst::Bin>() {
+                    let _ = bin.recalculate_latency();
+                }
+                let mut q = gst::query::Latency::new();
+                if self.playbin.query(&mut q) {
+                    let (_, min, _) = q.result();
+                    self.latency_ns.store(min.nseconds(), Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Nice-to-have properties, set only if this sink has them.
+fn tune_sink(sink: &gst::Element) {
+    if sink.find_property("client-name").is_some() {
+        sink.set_property("client-name", "Melatonin");
+    }
+    if sink.find_property("stream-properties").is_some()
+        && let Ok(s) = "props,media.role=Music,application.name=Melatonin".parse::<gst::Structure>()
+    {
+        sink.set_property("stream-properties", &s);
+    }
+}
+
+fn push_to_tap(tap: &SpectrumTap, sample: &gst::Sample) {
+    let (Some(buffer), Some(caps)) = (sample.buffer(), sample.caps()) else {
+        return;
+    };
+    let Ok(info) = gst_audio::AudioInfo::from_caps(caps) else {
+        return;
+    };
+    let Some(pts) = buffer.pts() else { return };
+    let running = sample
+        .segment()
+        .and_then(|s| s.downcast_ref::<gst::ClockTime>())
+        .and_then(|s| s.to_running_time(pts))
+        .unwrap_or(pts);
+    let Ok(map) = buffer.map_readable() else { return };
+    let floats: Vec<f32> = map
+        .as_slice()
+        .chunks_exact(4)
+        .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    tap.push(&floats, info.channels() as usize, info.rate(), running.nseconds());
+}

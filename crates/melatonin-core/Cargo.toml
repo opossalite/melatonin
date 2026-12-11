@@ -1,0 +1,20 @@
+[package]
+name = "melatonin-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+toml = "1.2.3"
+toml_edit = "0.25.21"
+tracing = "0.1.44"
+unicode-normalization = "0.1.26"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

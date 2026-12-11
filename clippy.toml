@@ -1,0 +1,19 @@
+# FILE SAFETY (spec §18): every filesystem mutation must go through
+# `melatonin_core::fs_safety`, which refuses to touch anything that is not
+# application-owned. These lints make bypassing it a compile-time (clippy) error.
+disallowed-methods = [
+  { path = "std::fs::write", reason = "use melatonin_core::fs_safety::AppFs" },
+  { path = "std::fs::remove_file", reason = "use melatonin_core::fs_safety::AppFs" },
+  { path = "std::fs::remove_dir", reason = "use melatonin_core::fs_safety::AppFs" },
+  { path = "std::fs::remove_dir_all", reason = "use melatonin_core::fs_safety::AppFs" },
+  { path = "std::fs::rename", reason = "use melatonin_core::fs_safety::AppFs" },
+  { path = "std::fs::copy", reason = "use melatonin_core::fs_safety::AppFs" },
+  { path = "std::fs::create_dir", reason = "use melatonin_core::fs_safety::AppFs" },
+  { path = "std::fs::create_dir_all", reason = "use melatonin_core::fs_safety::AppFs" },
+  { path = "std::fs::set_permissions", reason = "use melatonin_core::fs_safety::AppFs" },
+  { path = "std::fs::File::create", reason = "use melatonin_core::fs_safety::AppFs" },
+  { path = "std::fs::File::create_new", reason = "use melatonin_core::fs_safety::AppFs" },
+  { path = "std::fs::OpenOptions::write", reason = "use melatonin_core::fs_safety::AppFs" },
+  { path = "std::fs::OpenOptions::append", reason = "use melatonin_core::fs_safety::AppFs" },
+  { path = "std::fs::OpenOptions::truncate", reason = "use melatonin_core::fs_safety::AppFs" },
+]

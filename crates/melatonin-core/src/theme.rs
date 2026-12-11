@@ -1,0 +1,629 @@
+//! Themes (spec §16): TOML files → a validated [`Theme`] → GTK CSS.
+//!
+//! Resolution of a theme name, first match wins:
+//!   1. `~/.config/melatonin/themes/<name>.toml` (hand-written, read-only for us)
+//!   2. `~/.local/share/melatonin/themes/<name>.toml` (duplicated through the GUI)
+//!   3. built-in themes (embedded, never editable)
+//!
+//! A theme file may be partial. It is deep-merged onto `meta.inherits` (default:
+//! `spotify-dark`), so users only write what they change. `inherits` chains are
+//! followed up to 8 levels, and cycles are rejected.
+//!
+//! The UI never hardcodes colours. Widgets use the CSS classes listed in
+//! [`CSS_CLASSES`]. Custom-drawn widgets (spectrum, waveform) read [`Theme`] directly.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::config::deep_merge;
+
+pub const DEFAULT_THEME: &str = "spotify-dark";
+
+pub const BUILTIN_THEMES: &[(&str, &str)] = &[
+    ("spotify-dark", include_str!("../themes/spotify-dark.toml")),
+    ("gruvbox-dark", include_str!("../themes/gruvbox-dark.toml")),
+    ("purple-dark", include_str!("../themes/purple-dark.toml")),
+    ("paper-light", include_str!("../themes/paper-light.toml")),
+    ("solar-light", include_str!("../themes/solar-light.toml")),
+];
+
+/// CSS classes the generated stylesheet styles. The UI must use these, not inline colours.
+pub const CSS_CLASSES: &[&str] = &[
+    "mel-topbar",
+    "mel-sidebar",
+    "mel-content",
+    "mel-nowplaying",
+    "mel-playbar",
+    "mel-spectrum",
+    "mel-card",
+    "mel-row",
+    "mel-row-playing",
+    "mel-row-unavailable",
+    "mel-title-xl",
+    "mel-title",
+    "mel-subtitle",
+    "mel-dim",
+    "mel-play-button",
+    "mel-artwork",
+    "mel-lyrics-line",
+    "mel-lyrics-active",
+    "mel-badge",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let h = s
+            .trim()
+            .strip_prefix('#')
+            .ok_or_else(|| format!("colour `{s}` must start with #"))?;
+        let byte = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| format!("bad colour `{s}`"));
+        let nib = |i: usize| {
+            u8::from_str_radix(&h[i..i + 1], 16)
+                .map(|v| v * 17)
+                .map_err(|_| format!("bad colour `{s}`"))
+        };
+        if !h.is_ascii() {
+            return Err(format!("bad colour `{s}`"));
+        }
+        match h.len() {
+            3 => Ok(Color {
+                r: nib(0)?,
+                g: nib(1)?,
+                b: nib(2)?,
+                a: 255,
+            }),
+            6 => Ok(Color {
+                r: byte(0)?,
+                g: byte(2)?,
+                b: byte(4)?,
+                a: 255,
+            }),
+            8 => Ok(Color {
+                r: byte(0)?,
+                g: byte(2)?,
+                b: byte(4)?,
+                a: byte(6)?,
+            }),
+            _ => Err(format!("colour `{s}` must be #rgb, #rrggbb or #rrggbbaa")),
+        }
+    }
+    pub fn to_css(self) -> String {
+        if self.a == 255 {
+            format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+        } else {
+            format!("rgba({},{},{},{:.3})", self.r, self.g, self.b, self.a as f64 / 255.0)
+        }
+    }
+    /// For cairo / custom drawing.
+    pub fn to_f64(self) -> (f64, f64, f64, f64) {
+        (
+            self.r as f64 / 255.0,
+            self.g as f64 / 255.0,
+            self.b as f64 / 255.0,
+            self.a as f64 / 255.0,
+        )
+    }
+}
+
+impl Serialize for Color {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let hex = if self.a == 255 {
+            format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+        } else {
+            format!("#{:02x}{:02x}{:02x}{:02x}", self.r, self.g, self.b, self.a)
+        };
+        s.serialize_str(&hex)
+    }
+}
+impl<'de> Deserialize<'de> for Color {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Color::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Variant {
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Theme {
+    pub meta: ThemeMeta,
+    pub colors: ThemeColors,
+    pub spectrum: SpectrumColors,
+    pub typography: Typography,
+    pub shape: Shape,
+    pub spacing: Spacing,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThemeMeta {
+    pub name: String,
+    pub variant: Variant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherits: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThemeColors {
+    pub window_bg: Color,
+    pub sidebar_bg: Color,
+    pub content_bg: Color,
+    pub nowplaying_bg: Color,
+    pub playbar_bg: Color,
+    pub topbar_bg: Color,
+    pub card_bg: Color,
+    pub card_hover_bg: Color,
+    pub popover_bg: Color,
+    pub text: Color,
+    pub text_secondary: Color,
+    pub text_disabled: Color,
+    pub accent: Color,
+    pub accent_hover: Color,
+    pub on_accent: Color,
+    pub border: Color,
+    pub hover: Color,
+    pub selection: Color,
+    pub playing: Color,
+    pub error: Color,
+    pub warning: Color,
+    pub success: Color,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpectrumColors {
+    pub background: Color,
+    /// Bottom → top gradient stops for bars.
+    pub gradient: Vec<Color>,
+    pub peak: Color,
+    pub grid: Color,
+    pub labels: Color,
+    pub waveform_played: Color,
+    pub waveform_unplayed: Color,
+    pub waveform_cursor: Color,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Typography {
+    pub font_family: String,
+    pub base_size_pt: f32,
+    pub small_scale: f32,
+    pub title_scale: f32,
+    pub title_xl_scale: f32,
+    pub lyrics_scale: f32,
+    pub bold_weight: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shape {
+    pub radius_small: f32,
+    pub radius_medium: f32,
+    pub radius_large: f32,
+    pub artwork_radius: f32,
+    /// Use a large value (e.g. 999) for pill-shaped buttons.
+    pub button_radius: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spacing {
+    /// Base unit in px. Paddings are multiples of it.
+    pub unit: f32,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ThemeError {
+    #[error("theme `{0}` not found")]
+    NotFound(String),
+    #[error("theme `{name}` ({path}): {message}")]
+    Invalid {
+        name: String,
+        path: String,
+        message: String,
+    },
+    #[error("theme inheritance cycle or depth > 8 at `{0}`")]
+    Cycle(String),
+}
+
+/// Where themes are looked up.
+#[derive(Debug, Clone)]
+pub struct ThemeDirs {
+    pub user: PathBuf,
+    pub duplicated: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeOrigin {
+    BuiltIn,
+    Duplicated(PathBuf),
+    User(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct ThemeListing {
+    pub name: String,
+    pub display_name: String,
+    pub origin: ThemeOrigin,
+}
+
+fn source_for(dirs: &ThemeDirs, name: &str) -> Option<(String, ThemeOrigin)> {
+    if name.contains('/') || name.starts_with('.') {
+        return None;
+    }
+    for (dir, user) in [(&dirs.user, true), (&dirs.duplicated, false)] {
+        let p = dir.join(format!("{name}.toml"));
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            let origin = if user {
+                ThemeOrigin::User(p)
+            } else {
+                ThemeOrigin::Duplicated(p)
+            };
+            return Some((text, origin));
+        }
+    }
+    BUILTIN_THEMES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, t)| (t.to_string(), ThemeOrigin::BuiltIn))
+}
+
+/// Load a theme by name, applying inheritance.
+pub fn load_theme(dirs: &ThemeDirs, name: &str) -> Result<Theme, ThemeError> {
+    let table = resolve_table(dirs, name, 0, &mut Vec::new())?;
+    toml::Value::Table(table)
+        .try_into()
+        .map_err(|e: toml::de::Error| ThemeError::Invalid {
+            name: name.into(),
+            path: name.into(),
+            message: e.to_string(),
+        })
+}
+
+fn resolve_table(
+    dirs: &ThemeDirs,
+    name: &str,
+    depth: usize,
+    chain: &mut Vec<String>,
+) -> Result<toml::Table, ThemeError> {
+    if depth > 8 || chain.iter().any(|c| c == name) {
+        return Err(ThemeError::Cycle(name.into()));
+    }
+    chain.push(name.into());
+    let (text, origin) = source_for(dirs, name).ok_or_else(|| ThemeError::NotFound(name.into()))?;
+    let path = match &origin {
+        ThemeOrigin::BuiltIn => format!("built-in {name}"),
+        ThemeOrigin::User(p) | ThemeOrigin::Duplicated(p) => p.display().to_string(),
+    };
+    let mut table: toml::Table = toml::from_str(&text).map_err(|e| ThemeError::Invalid {
+        name: name.into(),
+        path: path.clone(),
+        message: e.to_string(),
+    })?;
+    let parent = table
+        .get("meta")
+        .and_then(|m| m.get("inherits"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| (origin != ThemeOrigin::BuiltIn || name != DEFAULT_THEME).then(|| DEFAULT_THEME.to_string()))
+        .filter(|p| p != name);
+    // `inherits` describes this file only; do not let it leak into the merged result.
+    if let Some(toml::Value::Table(meta)) = table.get_mut("meta") {
+        meta.remove("inherits");
+        meta.entry("name").or_insert_with(|| toml::Value::String(name.into()));
+    }
+    match parent {
+        Some(p) => {
+            let mut base = resolve_table(dirs, &p, depth + 1, chain)?;
+            deep_merge(&mut base, table);
+            Ok(base)
+        }
+        None => Ok(table),
+    }
+}
+
+/// All themes available, for the settings UI. Shadowed names appear once.
+pub fn list_themes(dirs: &ThemeDirs) -> Vec<ThemeListing> {
+    let mut by_name: BTreeMap<String, ThemeListing> = BTreeMap::new();
+    for (n, text) in BUILTIN_THEMES {
+        by_name.insert(n.to_string(), listing(n, text, ThemeOrigin::BuiltIn));
+    }
+    for (dir, user) in [(&dirs.duplicated, false), (&dirs.user, true)] {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("toml") {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            let origin = if user {
+                ThemeOrigin::User(p.clone())
+            } else {
+                ThemeOrigin::Duplicated(p.clone())
+            };
+            by_name.insert(stem.to_string(), listing(stem, &text, origin));
+        }
+    }
+    by_name.into_values().collect()
+}
+
+fn listing(name: &str, text: &str, origin: ThemeOrigin) -> ThemeListing {
+    let display_name = toml::from_str::<toml::Table>(text)
+        .ok()
+        .and_then(|t| t.get("meta")?.get("name")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| name.to_string());
+    ThemeListing {
+        name: name.into(),
+        display_name,
+        origin,
+    }
+}
+
+/// The fully-resolved TOML of a theme, to write as an editable duplicate.
+pub fn duplicate_theme_toml(theme: &Theme, new_display_name: &str) -> String {
+    let mut t = theme.clone();
+    t.meta.name = new_display_name.to_string();
+    t.meta.inherits = None;
+    format!(
+        "# Duplicated from a Melatonin theme. Edit freely: changes apply immediately.\n{}",
+        toml::to_string_pretty(&t).expect("theme serialises")
+    )
+}
+
+/// Generate the application stylesheet.
+pub fn to_css(t: &Theme) -> String {
+    let c = &t.colors;
+    let ty = &t.typography;
+    let sh = &t.shape;
+    let u = t.spacing.unit;
+    let mut css = String::new();
+    // libadwaita ≥ 1.6 named colours (CSS custom properties).
+    css.push_str(":root {\n");
+    for (var, col) in [
+        ("window-bg-color", c.window_bg),
+        ("window-fg-color", c.text),
+        ("view-bg-color", c.content_bg),
+        ("view-fg-color", c.text),
+        ("headerbar-bg-color", c.topbar_bg),
+        ("headerbar-fg-color", c.text),
+        ("headerbar-backdrop-color", c.topbar_bg),
+        ("sidebar-bg-color", c.sidebar_bg),
+        ("sidebar-fg-color", c.text),
+        ("card-bg-color", c.card_bg),
+        ("card-fg-color", c.text),
+        ("popover-bg-color", c.popover_bg),
+        ("popover-fg-color", c.text),
+        ("dialog-bg-color", c.popover_bg),
+        ("dialog-fg-color", c.text),
+        ("accent-bg-color", c.accent),
+        ("accent-fg-color", c.on_accent),
+        ("accent-color", c.accent),
+        ("destructive-bg-color", c.error),
+        ("destructive-color", c.error),
+        ("error-color", c.error),
+        ("warning-color", c.warning),
+        ("success-color", c.success),
+        ("border-color", c.border),
+    ] {
+        css.push_str(&format!("  --{var}: {};\n", col.to_css()));
+    }
+    css.push_str("}\n");
+
+    let r = |s: &str| s.to_string();
+    let rules: Vec<String> = vec![
+        format!(
+            "window {{ font-family: {}; font-size: {}pt; }}",
+            ty.font_family, ty.base_size_pt
+        ),
+        format!(
+            ".mel-topbar {{ background-color: {}; padding: {}px {}px; }}",
+            c.topbar_bg.to_css(),
+            u,
+            u * 2.0
+        ),
+        format!(
+            ".mel-sidebar {{ background-color: {}; border-radius: {}px; padding: {}px; }}",
+            c.sidebar_bg.to_css(),
+            sh.radius_large,
+            u
+        ),
+        format!(
+            ".mel-content {{ background-color: {}; border-radius: {}px; }}",
+            c.content_bg.to_css(),
+            sh.radius_large
+        ),
+        format!(
+            ".mel-nowplaying {{ background-color: {}; border-radius: {}px; padding: {}px; }}",
+            c.nowplaying_bg.to_css(),
+            sh.radius_large,
+            u * 2.0
+        ),
+        format!(
+            ".mel-playbar {{ background-color: {}; padding: {}px {}px; }}",
+            c.playbar_bg.to_css(),
+            u,
+            u * 2.0
+        ),
+        format!(
+            ".mel-spectrum {{ background-color: {}; }}",
+            t.spectrum.background.to_css()
+        ),
+        format!(
+            ".mel-card {{ background-color: transparent; border-radius: {}px; padding: {}px; transition: background-color 150ms ease; }}",
+            sh.radius_medium,
+            u * 1.5
+        ),
+        format!(".mel-card:hover {{ background-color: {}; }}", c.card_hover_bg.to_css()),
+        format!(
+            ".mel-row {{ border-radius: {}px; padding: {}px {}px; }}",
+            sh.radius_small,
+            u * 0.5,
+            u
+        ),
+        format!(".mel-row:hover {{ background-color: {}; }}", c.hover.to_css()),
+        format!(".mel-row:selected {{ background-color: {}; }}", c.selection.to_css()),
+        format!(
+            ".mel-row-playing .mel-title, .mel-row-playing {{ color: {}; }}",
+            c.playing.to_css()
+        ),
+        format!(".mel-row-unavailable {{ color: {}; }}", c.text_disabled.to_css()),
+        format!(
+            ".mel-title-xl {{ font-size: {}pt; font-weight: 900; }}",
+            ty.base_size_pt * ty.title_xl_scale
+        ),
+        format!(
+            ".mel-title {{ font-size: {}pt; font-weight: {}; }}",
+            ty.base_size_pt * ty.title_scale,
+            ty.bold_weight
+        ),
+        format!(
+            ".mel-subtitle {{ color: {}; font-size: {}pt; }}",
+            c.text_secondary.to_css(),
+            ty.base_size_pt * ty.small_scale
+        ),
+        format!(".mel-dim {{ color: {}; }}", c.text_secondary.to_css()),
+        format!(
+            ".mel-play-button {{ background-color: {}; color: {}; border-radius: {}px; min-width: {}px; min-height: {}px; }}",
+            c.accent.to_css(),
+            c.on_accent.to_css(),
+            sh.button_radius,
+            u * 6.0,
+            u * 6.0
+        ),
+        format!(
+            ".mel-play-button:hover {{ background-color: {}; }}",
+            c.accent_hover.to_css()
+        ),
+        format!(".mel-artwork {{ border-radius: {}px; }}", sh.artwork_radius),
+        format!(
+            ".mel-lyrics-line {{ color: {}; font-size: {}pt; font-weight: {}; transition: color 200ms ease; }}",
+            c.text_secondary.to_css(),
+            ty.base_size_pt * ty.lyrics_scale,
+            ty.bold_weight
+        ),
+        format!(".mel-lyrics-active {{ color: {}; }}", c.text.to_css()),
+        format!(
+            ".mel-badge {{ background-color: {}; color: {}; border-radius: {}px; padding: 0 {}px; }}",
+            c.accent.to_css(),
+            c.on_accent.to_css(),
+            sh.button_radius,
+            u * 0.75
+        ),
+        format!(
+            "paned > separator {{ background-color: transparent; min-width: {}px; }}",
+            u * 0.5
+        ),
+        r("scale.mel-seek trough, scale.mel-volume trough { min-height: 4px; }"),
+        format!(
+            "scale.mel-volume highlight {{ background-color: {}; }}",
+            c.text.to_css()
+        ),
+        format!(
+            "scale.mel-volume:hover highlight {{ background-color: {}; }}",
+            c.accent.to_css()
+        ),
+    ];
+    for rule in rules {
+        css.push_str(&rule);
+        css.push('\n');
+    }
+    css
+}
+
+/// Every theme file directory that should be watched for hot reload.
+pub fn watch_dirs(dirs: &ThemeDirs) -> [&Path; 2] {
+    [&dirs.user, &dirs.duplicated]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dirs(t: &tempfile::TempDir) -> ThemeDirs {
+        ThemeDirs {
+            user: t.path().join("user"),
+            duplicated: t.path().join("dup"),
+        }
+    }
+
+    #[test]
+    fn all_builtins_load_and_generate_css() {
+        let t = tempfile::tempdir().unwrap();
+        for (name, _) in BUILTIN_THEMES {
+            let th = load_theme(&dirs(&t), name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!th.spectrum.gradient.is_empty());
+            assert!(to_css(&th).contains("--accent-bg-color"));
+        }
+    }
+
+    #[test]
+    fn partial_user_theme_inherits() {
+        let t = tempfile::tempdir().unwrap();
+        let d = dirs(&t);
+        std::fs::create_dir_all(&d.user).unwrap();
+        std::fs::write(
+            d.user.join("mine.toml"),
+            "[meta]\ninherits = \"gruvbox-dark\"\n[colors]\naccent = \"#ff0000\"\n",
+        )
+        .unwrap();
+        let th = load_theme(&d, "mine").unwrap();
+        assert_eq!(th.colors.accent, Color::parse("#ff0000").unwrap());
+        let gruv = load_theme(&d, "gruvbox-dark").unwrap();
+        assert_eq!(th.colors.window_bg, gruv.colors.window_bg);
+        assert_eq!(th.meta.name, "mine");
+    }
+
+    #[test]
+    fn user_theme_shadows_builtin_and_cycles_fail() {
+        let t = tempfile::tempdir().unwrap();
+        let d = dirs(&t);
+        std::fs::create_dir_all(&d.user).unwrap();
+        std::fs::write(d.user.join("a.toml"), "[meta]\ninherits = \"b\"\n").unwrap();
+        std::fs::write(d.user.join("b.toml"), "[meta]\ninherits = \"a\"\n").unwrap();
+        assert!(matches!(load_theme(&d, "a"), Err(ThemeError::Cycle(_))));
+        assert!(load_theme(&d, "../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn invalid_colour_is_reported() {
+        let t = tempfile::tempdir().unwrap();
+        let d = dirs(&t);
+        std::fs::create_dir_all(&d.user).unwrap();
+        std::fs::write(d.user.join("bad.toml"), "[colors]\naccent = \"red\"\n").unwrap();
+        assert!(matches!(load_theme(&d, "bad"), Err(ThemeError::Invalid { .. })));
+    }
+
+    #[test]
+    fn duplicate_round_trips() {
+        let t = tempfile::tempdir().unwrap();
+        let d = dirs(&t);
+        let th = load_theme(&d, "purple-dark").unwrap();
+        let text = duplicate_theme_toml(&th, "My Purple");
+        std::fs::create_dir_all(&d.duplicated).unwrap();
+        std::fs::write(d.duplicated.join("my-purple.toml"), text).unwrap();
+        let again = load_theme(&d, "my-purple").unwrap();
+        assert_eq!(again.colors, th.colors);
+        assert_eq!(again.meta.name, "My Purple");
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "melatonin-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+melatonin-core = { version = "0.1.0", path = "../melatonin-core" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite_migration = "2.9.0"
+serde = "1.0.230"
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

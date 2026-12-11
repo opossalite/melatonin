@@ -1,0 +1,20 @@
+//! Melatonin core: platform-independent, I/O-light logic shared by every subsystem.
+//!
+//! Nothing in this crate depends on GTK, GStreamer, SQLite or the network.
+//! Filesystem MUTATION is only allowed through [`fs_safety::AppFs`] (spec §18).
+
+// Test fixtures may create files freely.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
+pub mod artwork;
+pub mod config;
+pub mod fs_safety;
+pub mod grouping;
+pub mod lyrics;
+pub mod m3u;
+pub mod model;
+pub mod paths;
+pub mod queue;
+pub mod search;
+pub mod text;
+pub mod theme;

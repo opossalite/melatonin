@@ -1,0 +1,133 @@
+# Melatonin default configuration
+# ===============================
+#
+# Copy any part of this file to ~/.config/melatonin/config.toml and change it there.
+# You only need to include the keys you want to change. Everything else keeps its default.
+#
+# Melatonin NEVER writes to ~/.config/melatonin/. Settings changed in the GUI are stored in
+# ~/.local/share/melatonin/overrides/config.toml, which uses the same keys and wins
+# over this file. Use "Settings → Copy to config" to see them as a diff you can paste here.
+#
+# Precedence: built-in defaults < config.toml < overrides/config.toml
+# Tables merge key by key. Lists are replaced whole, not appended.
+# Paths may start with "~/".
+#
+# Run `melatonin --paths` to see every location in use.
+
+[library]
+# Directories scanned for music. Each one is monitored for changes.
+roots = []
+# Directory NAMES skipped anywhere in a library (exact, case-sensitive match).
+exclude_names = ["lost+found", "@eaDir", "$RECYCLE.BIN"]
+# Absolute directory PATHS skipped, together with everything below them.
+exclude_paths = []
+# Skip files and directories whose names start with ".".
+exclude_hidden = true
+# Directories with these names are not scanned for albums. Their playlists are
+# picked up as external playlists.
+playlist_dir_names = ["playlist", "playlists", "Playlist", "Playlists"]
+# Monitor library roots for changes (inotify). Network mounts are always polled instead.
+watch = true
+# How often to rescan network mounts (NFS, SMB, sshfs, ...) in minutes. 0 = never.
+network_rescan_minutes = 30
+# Extra separators used to split single-string ARTIST / ALBUMARTIST values into several
+# artists, e.g. ["; "]. Native multi-value tags are always split. "/" is not a default
+# because it breaks names such as "AC/DC".
+artist_split_separators = []
+# Album-artist name used for compilations that have no album-artist tag.
+compilation_artist = "Various Artists"
+# Album cover file names (without extension), in order of preference. Case-insensitive.
+cover_names = ["cover", "folder", "front", "album"]
+# Image extensions, in order of preference. With the defaults, cover.jpg beats cover.png.
+cover_extensions = ["jpg", "jpeg", "png", "webp", "avif", "gif", "bmp"]
+
+[playlists]
+# Where Melatonin keeps its own playlists. "" = ~/.local/share/melatonin/playlists
+managed_dir = ""
+# Additional directories of playlists, shown together with managed playlists.
+# They are treated as external: edits are kept as overrides until you copy them back.
+extra_roots = []
+# Write track paths relative to the playlist file when possible.
+prefer_relative_paths = true
+
+[playback]
+# Resume playback automatically at launch. The queue and position are always restored.
+resume_on_launch = false
+# ReplayGain mode: "off", "track", or "album".
+replaygain = "album"
+# Preamp in dB applied on top of ReplayGain.
+replaygain_preamp_db = 0.0
+# Gain in dB for files without ReplayGain tags.
+replaygain_fallback_db = 0.0
+# Lower the gain when needed so the peak tags never clip.
+clipping_prevention = true
+# Bit-perfect output: no ReplayGain, no software volume, no resampling or conversion
+# inside Melatonin. The audio server may still resample unless it is configured for the
+# track's sample rate. See docs/AUDIO.md.
+bit_perfect = false
+# Exclusive output: open the ALSA hardware device directly. This blocks every other
+# application from using that device while Melatonin plays. Implies bit_perfect.
+exclusive = false
+# "Previous" restarts the current track if more than this many seconds have played.
+previous_restarts_after_secs = 3.0
+
+[interface]
+# Theme name: a built-in theme, or a file name (without .toml) in ~/.config/melatonin/themes
+# or ~/.local/share/melatonin/themes.
+theme = "spotify-dark"
+# Placed between multiple artists when displaying them.
+artist_separator = ", "
+# Closing the window keeps playback running. Use Quit (Ctrl+Q) to exit.
+close_to_background = true
+# Show a tray icon (StatusNotifierItem) where the desktop supports one.
+tray_icon = false
+# Desktop notification on track change.
+notifications = false
+# Show the musical spectrum above the playback bar.
+show_spectrum = true
+# Spectrum height in pixels.
+spectrum_height = 96
+
+[lyrics]
+enabled = true
+# Search online when there are no embedded lyrics and no .lrc file.
+online = true
+# Online providers in order of preference. Known: "lrclib", "lrcmux", "lyrics.ovh".
+# lrcmux already aggregates several sources (Genius among them), so it covers Genius.
+providers = ["lrclib", "lrcmux", "lyrics.ovh"]
+# Prefer time-synchronized lyrics when available.
+prefer_synced = true
+# Network timeout per provider, in seconds.
+timeout_secs = 8
+
+[spectrum]
+# These follow DeaDBeeF Musical Spectrum (ddb_musical_spectrum).
+# FFT size, a power of two from 512 to 32768.
+fft_size = 8192
+# Window function: "hann", "blackmanharris", or "none".
+window = "hann"
+# "musical" draws one bar per semitone. "solid" draws a continuous curve.
+style = "musical"
+# Note range as semitone indices from C0. 0 = C0, 57 = A4, 125 = F10.
+note_min = 0
+note_max = 125
+# Tuning reference and transposition in semitones.
+pitch_hz = 440.0
+transpose = 0
+# Displayed amplitude range in dBFS.
+amp_min_db = -60.0
+amp_max_db = 0.0
+# Hermite interpolation for low bands that share an FFT bin.
+interpolate = false
+# Redraw interval in ms. 25 ms = 40 fps.
+refresh_ms = 25
+# Peak markers and their gravity. A falloff of -1 disables it.
+peaks = true
+peak_falloff = 50.0
+peak_delay_ms = 500
+bar_falloff = 100.0
+bar_delay_ms = 100
+# Leave a 1 px gap between bars.
+gaps = true
+# Clear the bars and stop redrawing after this much silence, in ms.
+silence_timeout_ms = 3000

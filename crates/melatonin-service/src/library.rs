@@ -1,0 +1,293 @@
+//! Library worker thread: initial scan, watcher-driven incremental updates, periodic
+//! availability checks and polling of network roots, and regrouping (debounced).
+//!
+//! Scanning runs here, never on the player or UI thread, so it cannot interrupt playback
+//! (spec §5). TODO(phase 3): lower this thread's I/O priority to "idle" (ioprio_set
+//! via the `ioprio` crate) so a scan on the same HDD never starves the decoder.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, Sender, select, tick};
+use melatonin_core::config::{Config, expand_tilde};
+use melatonin_core::fs_safety::AppFs;
+use melatonin_core::grouping::GroupingOptions;
+use melatonin_core::paths::AppPaths;
+use melatonin_library::regroup::regroup_library;
+use melatonin_library::scanner::{ScanEvent, ScanOptions, rescan_paths, scan_root};
+use melatonin_library::watch::{FsChange, FsWatcher, WatchError};
+use melatonin_storage::{Db, RootRow};
+
+use crate::{Event, EventSink, ServiceError};
+
+#[derive(Debug, Clone)]
+pub enum LibraryCommand {
+    /// Full incremental rescan of every root.
+    RescanAll,
+    /// Config changed (roots, exclusions …).
+    ConfigChanged(Box<Config>),
+    /// Manual album corrections.
+    MergeAlbums {
+        track_paths: Vec<PathBuf>,
+        group_id: String,
+    },
+    ClearCorrections {
+        track_paths: Vec<PathBuf>,
+    },
+}
+
+const REGROUP_DEBOUNCE: Duration = Duration::from_millis(800);
+const AVAILABILITY_CHECK: Duration = Duration::from_secs(30);
+
+pub fn spawn(
+    paths: AppPaths,
+    config: Config,
+    _fs: AppFs,
+    sink: EventSink,
+    shutdown: Receiver<()>,
+) -> Result<Sender<LibraryCommand>, ServiceError> {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let db = Db::open(&paths.database_file())?;
+    std::thread::Builder::new()
+        .name("melatonin-library".into())
+        .spawn(move || {
+            let mut w = Worker::new(db, config, sink);
+            w.run(&rx, &shutdown);
+        })
+        .map_err(|e| ServiceError::Other(e.to_string()))?;
+    let _ = tx.send(LibraryCommand::RescanAll);
+    Ok(tx)
+}
+
+struct Worker {
+    db: Db,
+    config: Config,
+    sink: EventSink,
+    fs_rx: Receiver<FsChange>,
+    watcher: Option<FsWatcher>,
+    /// Roots that cannot use inotify (network, or the watch limit was reached).
+    polled_roots: Vec<PathBuf>,
+    regroup_due: Option<Instant>,
+    last_network_poll: Instant,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Worker {
+    fn new(db: Db, config: Config, sink: EventSink) -> Self {
+        let (fs_tx, fs_rx) = crossbeam_channel::unbounded();
+        let watcher = FsWatcher::new(fs_tx, Duration::from_millis(700))
+            .map_err(|e| tracing::warn!("filesystem watching unavailable: {e}"))
+            .ok();
+        Self {
+            db,
+            config,
+            sink,
+            fs_rx,
+            watcher,
+            polled_roots: vec![],
+            regroup_due: None,
+            last_network_poll: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn configured_roots(&self) -> Vec<PathBuf> {
+        self.config.library.roots.iter().map(|p| expand_tilde(p)).collect()
+    }
+
+    fn run(&mut self, rx: &Receiver<LibraryCommand>, shutdown: &Receiver<()>) {
+        let ticker = tick(Duration::from_millis(250));
+        let mut last_availability = Instant::now();
+        loop {
+            select! {
+                recv(rx) -> c => match c {
+                    Ok(c) => self.handle(c),
+                    Err(_) => return,
+                },
+                recv(self.fs_rx.clone()) -> ev => if let Ok(ev) = ev { self.on_fs(ev) },
+                recv(ticker) -> _ => {
+                    if self.regroup_due.is_some_and(|t| Instant::now() >= t) {
+                        self.regroup();
+                    }
+                    if last_availability.elapsed() >= AVAILABILITY_CHECK {
+                        last_availability = Instant::now();
+                        self.check_availability();
+                    }
+                    let minutes = self.config.library.network_rescan_minutes;
+                    if minutes > 0 && self.last_network_poll.elapsed() >= Duration::from_secs(minutes as u64 * 60) {
+                        self.last_network_poll = Instant::now();
+                        for r in self.polled_roots.clone() {
+                            self.scan_one(&r);
+                        }
+                    }
+                },
+                recv(shutdown) -> _ => {
+                    self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                },
+            }
+        }
+    }
+
+    fn handle(&mut self, cmd: LibraryCommand) {
+        match cmd {
+            LibraryCommand::RescanAll => {
+                self.sync_roots();
+                for r in self.configured_roots() {
+                    self.scan_one(&r);
+                }
+                self.regroup();
+                self.sink.send(Event::ScanFinished);
+            }
+            LibraryCommand::ConfigChanged(cfg) => {
+                let roots_changed = cfg.library != self.config.library;
+                self.config = *cfg;
+                if roots_changed {
+                    self.handle(LibraryCommand::RescanAll);
+                }
+            }
+            LibraryCommand::MergeAlbums { track_paths, group_id } => {
+                if let Err(e) = self.db.assign_manual_group(&track_paths, &group_id) {
+                    self.sink
+                        .send(Event::Toast(format!("Could not save album correction: {e}")));
+                }
+                self.regroup();
+            }
+            LibraryCommand::ClearCorrections { track_paths } => {
+                if let Err(e) = self.db.clear_manual_groups(&track_paths) {
+                    self.sink
+                        .send(Event::Toast(format!("Could not reset album correction: {e}")));
+                }
+                self.regroup();
+            }
+        }
+    }
+
+    /// Register configured roots in the DB, drop removed ones, (re)establish watches.
+    fn sync_roots(&mut self) {
+        let wanted = self.configured_roots();
+        for r in &wanted {
+            if let Err(e) = self.db.upsert_root(r) {
+                tracing::error!("registering root {}: {e}", r.display());
+            }
+        }
+        for row in self.db.roots().unwrap_or_default() {
+            if !wanted.contains(&row.path) {
+                let _ = self.db.remove_root(row.id);
+                if let Some(w) = &mut self.watcher {
+                    w.unwatch(&row.path);
+                }
+            }
+        }
+        self.polled_roots.clear();
+        for r in wanted {
+            let network = melatonin_library::scanner::is_network_fs(&r);
+            if network || !self.config.library.watch || self.watcher.is_none() {
+                self.polled_roots.push(r);
+                continue;
+            }
+            if let Some(w) = &mut self.watcher
+                && let Err(e) = w.watch(&r, true)
+            {
+                if let WatchError::LimitReached(_) = e {
+                    self.sink.send(Event::Toast(
+                        "Too many folders to monitor. Changes will be picked up by periodic rescans. Raise fs.inotify.max_user_watches to fix this.".into(),
+                    ));
+                }
+                tracing::warn!("{e}");
+                self.polled_roots.push(r);
+            }
+        }
+    }
+
+    fn root_row(&self, path: &PathBuf) -> Option<RootRow> {
+        self.db.roots().ok()?.into_iter().find(|r| &r.path == path)
+    }
+
+    fn scan_one(&mut self, root: &PathBuf) {
+        let Some(row) = self.root_row(root) else { return };
+        let opts = ScanOptions::from_config(&self.config.library, root);
+        let sink = self.sink.clone();
+        let mut playlist_dirs = Vec::new();
+        let res = scan_root(&mut self.db, &row, &opts, &self.cancel, |ev| match ev {
+            ScanEvent::Progress { root, seen, changed } => sink.send(Event::ScanProgress { root, seen, changed }),
+            ScanEvent::PlaylistDir(d) => playlist_dirs.push(d),
+            ScanEvent::Warning(w) => tracing::warn!("{w}"),
+        });
+        match res {
+            Ok(s) if s.changed() || !s.available => self.schedule_regroup(),
+            Ok(_) => {}
+            Err(e) => self.sink.send(Event::Toast(format!("Library scan failed: {e}"))),
+        }
+        if !playlist_dirs.is_empty() {
+            self.sink.send(Event::PlaylistDirsFound(playlist_dirs));
+        }
+    }
+
+    fn on_fs(&mut self, ev: FsChange) {
+        match ev {
+            FsChange::Changed(paths) => {
+                for row in self.db.roots().unwrap_or_default() {
+                    let mine: Vec<PathBuf> = paths.iter().filter(|p| p.starts_with(&row.path)).cloned().collect();
+                    if mine.is_empty() {
+                        continue;
+                    }
+                    let opts = ScanOptions::from_config(&self.config.library, &row.path);
+                    match rescan_paths(&mut self.db, &row, &mine, &opts) {
+                        Ok(s) if s.changed() => self.schedule_regroup(),
+                        Ok(_) => {}
+                        Err(e) => tracing::error!("incremental update failed: {e}"),
+                    }
+                }
+            }
+            FsChange::Rescan(p) => {
+                if let Some(root) = self.configured_roots().into_iter().find(|r| p.starts_with(r)) {
+                    self.scan_one(&root);
+                }
+            }
+            FsChange::Error(e) => tracing::warn!("watcher: {e}"),
+        }
+    }
+
+    /// Detect drives coming and going. A root that came back is rescanned.
+    fn check_availability(&mut self) {
+        for row in self.db.roots().unwrap_or_default() {
+            let has_tracks = self.db.scan_stamps(row.id).map(|s| !s.is_empty()).unwrap_or(false);
+            let status = melatonin_library::scanner::check_root(&row.path, row.device_id, has_tracks);
+            if status.available != row.available {
+                tracing::info!(root = %row.path.display(), available = status.available, "library root availability changed");
+                if status.available {
+                    self.scan_one(&row.path.clone());
+                    if let Some(w) = &mut self.watcher
+                        && !status.is_network
+                    {
+                        let _ = w.watch(&row.path, true);
+                    }
+                } else {
+                    let _ = self.db.set_root_available(row.id, false, None, row.is_network);
+                    self.schedule_regroup();
+                }
+            }
+        }
+    }
+
+    fn schedule_regroup(&mut self) {
+        self.regroup_due = Some(Instant::now() + REGROUP_DEBOUNCE);
+    }
+
+    fn regroup(&mut self) {
+        self.regroup_due = None;
+        let opts = GroupingOptions {
+            compilation_artist: self.config.library.compilation_artist.clone(),
+        };
+        match regroup_library(&mut self.db, &opts) {
+            Ok(n) => {
+                tracing::info!(albums = n, "library regrouped");
+                self.sink.send(Event::LibraryChanged);
+            }
+            Err(e) => self.sink.send(Event::Toast(format!("Grouping albums failed: {e}"))),
+        }
+    }
+}
