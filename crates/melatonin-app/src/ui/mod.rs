@@ -12,6 +12,7 @@
 //! * Every interactive widget gets an accessible label (`update_property(&[Property::Label(..)])`
 //!   or a tooltip).
 
+mod mpris;
 mod playbar;
 mod spectrum;
 mod window;

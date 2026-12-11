@@ -5,7 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-channel = "2.5.0"
+melatonin-audio = { version = "0.1.0", path = "../melatonin-audio" }
+melatonin-core = { version = "0.1.0", path = "../melatonin-core" }
+melatonin-service = { version = "0.1.0", path = "../melatonin-service" }
 mpris-server = "0.11.0"
+tracing = "0.1.44"
+
+[dev-dependencies]
+async-io = "2"
+futures-util = "0.3"
 
 [lints]
 workspace = true

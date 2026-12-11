@@ -170,16 +170,19 @@ pub fn build(
     }
     window.add_controller(keys);
 
+    let hold: super::mpris::BackgroundHold = Default::default();
     // Closing hides the window when close_to_background is set (playback continues).
     {
         let state = state.clone();
         let app = app.clone();
         let handle = handle.clone();
+        let hold = hold.clone();
         window.connect_close_request(move |w| {
             if state.borrow().config.interface.close_to_background {
                 w.set_visible(false);
-                // Keep the application alive with no visible window.
-                std::mem::forget(app.hold());
+                // Keep the application alive with no visible window (one guard, however
+                // often the window is closed).
+                hold.borrow_mut().get_or_insert_with(|| app.hold());
                 gtk::glib::Propagation::Stop
             } else {
                 handle.shutdown();
@@ -191,6 +194,9 @@ pub fn build(
     for t in initial_toasts {
         toasts.add_toast(adw::Toast::new(&t));
     }
+
+    // ---- MPRIS (media keys, desktop media controls) ----
+    let mpris = super::mpris::start(app, &window, &handle, &hold);
 
     // ---- event dispatch ----
     let reader = handle.open_reader().ok();
@@ -216,6 +222,7 @@ pub fn build(
     refresh_albums(&albums_model);
     gtk::glib::spawn_future_local(async move {
         while let Ok(ev) = events.recv().await {
+            mpris.on_event(&ev);
             match ev {
                 Event::Player(snap) => playbar.update(&snap),
                 Event::LibraryChanged => refresh_albums(&albums_model),

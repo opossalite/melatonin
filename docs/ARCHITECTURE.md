@@ -159,4 +159,6 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Hostile theme name (`../`) | Names containing `/` or a leading `.` are rejected |
 | Skipping through the queue starts a lookup per track | One online thread handles requests in order and skips any whose generation is no longer current. Late results for a previous track are dropped (lyrics.rs) |
 | Skipping tracks queues up waveform decoding | `WaveformClient::prepare` cancels the in-flight decode at once if its track is no longer current or next (waveform.rs) |
+| Desktop "Raise"/"Quit" while the window is hidden | MPRIS `Raise` presents the window, `Quit` stops the services and releases the single background hold (app/ui/mpris.rs) |
+| No D-Bus session (containers, minimal setups) | MPRIS fails softly with a log line, the app runs without media keys |
 | Hostile online lyrics responses | Timeouts, typed errors, no HTML rendering (plain text only) |

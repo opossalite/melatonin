@@ -54,6 +54,9 @@ pub enum PlayerCommand {
     Clear,
     SetOutputDevice(String),
     SetPreviousRestartSecs(f64),
+    /// Playback settings changed (ReplayGain, bit-perfect, exclusive, restart threshold).
+    /// Applied live: the engine rebuilds its chain and resumes at the same position.
+    ConfigChanged(Box<melatonin_core::config::PlaybackConfig>),
 }
 
 /// Snapshot sent to the UI and MPRIS after every change.
@@ -183,6 +186,16 @@ impl Player {
         }
     }
 
+    /// Duration of the current entry according to the library (scan-time metadata).
+    fn library_duration(&self) -> Option<u64> {
+        let path = &self.queue.current()?.path;
+        self.db
+            .track_by_path(path)
+            .ok()
+            .flatten()
+            .and_then(|t| t.meta.audio.duration_ms)
+    }
+
     fn sync_next(&mut self) {
         let next = self
             .queue
@@ -205,6 +218,7 @@ impl Player {
             return;
         };
         self.awaiting_load = Some(entry.path.clone());
+        self.duration_ms = self.library_duration();
         match self.engine.load(&entry.path, play, position_ms) {
             Ok(()) => self.loaded = true,
             Err(e) => {
@@ -347,6 +361,13 @@ impl Player {
                 self.emit_player();
             }
             SetPreviousRestartSecs(s) => self.previous_restart_secs = s,
+            ConfigChanged(cfg) => {
+                self.previous_restart_secs = cfg.previous_restarts_after_secs;
+                if let Err(e) = self.engine.set_settings(melatonin_audio::EngineSettings::from(&*cfg)) {
+                    self.events
+                        .send(Event::Toast(format!("Could not apply the playback settings: {e}")));
+                }
+            }
         }
         self.emit_player();
     }
@@ -379,7 +400,8 @@ impl Player {
             }
             EngineEvent::Error { path, message } => self.on_error(path, message),
             EngineEvent::DurationChanged(d) => {
-                self.duration_ms = d;
+                // Some files (VBR MP3 without a Xing header …) have no duration for GStreamer.
+                self.duration_ms = d.or_else(|| self.library_duration());
                 self.emit_player();
             }
             EngineEvent::DevicesChanged(list) => self.events.send(Event::Devices(list)),
@@ -424,6 +446,8 @@ impl Player {
                     }
                 }
             }
+            // Until the engine reports the new track's duration, show the library's.
+            self.duration_ms = self.library_duration();
             self.emit_queue();
         }
         self.sync_next();
@@ -673,6 +697,64 @@ mod tests {
             assert!(Instant::now() < deadline, "next track's waveform was not prepared");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn library_duration_fills_in_when_the_engine_has_none() {
+        use melatonin_core::model::TrackMeta;
+        use melatonin_storage::ScannedTrack;
+
+        let mut h = Harness::new();
+        let item = h.track("a", 2.0);
+        // Index the file with a (different) duration, through a second connection.
+        let mut other = Db::open(&h.dir.path().join("t.sqlite3")).unwrap();
+        let root = other.upsert_root(h.dir.path()).unwrap();
+        let mut meta = TrackMeta::default();
+        meta.audio.duration_ms = Some(123_000);
+        other
+            .upsert_tracks(&[ScannedTrack {
+                root_id: root,
+                path: item.0.clone(),
+                size: 1,
+                mtime_ns: 1,
+                meta,
+            }])
+            .unwrap();
+
+        h.player.handle(PlayerCommand::Play {
+            items: vec![item],
+            start: 0,
+        });
+        assert_eq!(
+            h.player.snapshot().duration_ms,
+            Some(123_000),
+            "shown before the engine knows"
+        );
+        h.player.handle_engine(EngineEvent::DurationChanged(None));
+        assert_eq!(h.player.snapshot().duration_ms, Some(123_000));
+        // The engine's own answer wins when it has one.
+        h.player.handle_engine(EngineEvent::DurationChanged(Some(2_000)));
+        assert_eq!(h.player.snapshot().duration_ms, Some(2_000));
+    }
+
+    #[test]
+    fn playback_settings_apply_live() {
+        let mut h = Harness::new();
+        let items = vec![h.track("a", 2.0)];
+        h.player.handle(PlayerCommand::Play { items, start: 0 });
+        assert!(!h.player.snapshot().volume_locked);
+
+        let cfg = PlaybackConfig {
+            bit_perfect: true,
+            previous_restarts_after_secs: 9.0,
+            ..Default::default()
+        };
+        h.player.handle(PlayerCommand::ConfigChanged(Box::new(cfg)));
+        assert!(h.player.snapshot().volume_locked, "bit-perfect locks the volume");
+        assert_eq!(h.player.previous_restart_secs, 9.0);
+
+        h.player.handle(PlayerCommand::ConfigChanged(Box::default()));
+        assert!(!h.player.snapshot().volume_locked);
     }
 
     #[test]

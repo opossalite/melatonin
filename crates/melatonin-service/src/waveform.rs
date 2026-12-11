@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn a_wanted_job_is_not_cancelled_when_next_becomes_current() {
-        let mut f = fx(fake(Arc::new(AtomicUsize::new(0))));
+        let f = fx(fake(Arc::new(AtomicUsize::new(0))));
         let (a, b) = (file(&f, "a.flac"), file(&f, "b.flac"));
         let cancel = Arc::new(AtomicBool::new(false));
         *f.client.shared.running.lock() = Some((b.clone(), cancel.clone()));

@@ -152,6 +152,15 @@ impl ServiceHandle {
     pub fn lyrics(&self, cmd: LyricsCommand) {
         let _ = self.lyrics_tx.send(cmd);
     }
+    /// Tell every service about a new configuration (after a reload or a settings change).
+    /// Each one applies what concerns it and ignores the rest. Theme and interface settings
+    /// are UI business and are not handled here.
+    pub fn config_changed(&self, config: &Config) {
+        self.player(PlayerCommand::ConfigChanged(Box::new(config.playback.clone())));
+        self.library(LibraryCommand::ConfigChanged(Box::new(config.clone())));
+        self.playlists(PlaylistCommand::ConfigChanged(Box::new(config.clone())));
+        self.lyrics(LyricsCommand::ConfigChanged(Box::new(config.clone())));
+    }
     /// Open a read connection for UI queries (albums list, album tracks).
     /// Each caller keeps its own: connections are not shared between threads.
     pub fn open_reader(&self) -> Result<Db, melatonin_storage::DbError> {
