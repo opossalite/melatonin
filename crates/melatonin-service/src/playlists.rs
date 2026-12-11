@@ -68,6 +68,11 @@ pub enum PlaylistCommand {
         original: PathBuf,
         keep_mine: bool,
     },
+    /// Add files to the end of a playlist (managed: in place; external: into its override).
+    Append {
+        original: PathBuf,
+        paths: Vec<PathBuf>,
+    },
     /// Save the (edited) entries as a new managed playlist.
     SaveAsManaged {
         original: PathBuf,
@@ -382,6 +387,14 @@ impl Worker {
                     Err(e) => self.toast_err("saving playlist", &e),
                 }
             }
+            Append { original, paths } => match self.manager.load(&original) {
+                Ok(pl) => {
+                    let mut entries = pl.entries.clone();
+                    entries.extend(paths.into_iter().map(PlaylistEntry::from_path));
+                    self.handle(Save { original, entries });
+                }
+                Err(e) => self.toast_err("adding to the playlist", &e),
+            },
             Create { folder, name, entries } => match self.manager.create_playlist(&folder, &name, &entries) {
                 Ok(path) => self.created(path),
                 Err(e) => self.toast_err("creating playlist", &e),
@@ -399,6 +412,12 @@ impl Worker {
                     self.record_write(&path);
                     self.record_write(&new_path);
                     self.refresh(false);
+                    if new_path != path {
+                        self.sink.send(Event::PlaylistRenamed {
+                            old: path,
+                            new: new_path,
+                        });
+                    }
                 }
                 Err(e) => self.toast_err("renaming", &e),
             },
@@ -407,6 +426,10 @@ impl Worker {
                     self.record_write(&path);
                     self.record_write(&new_path);
                     self.refresh(false);
+                    self.sink.send(Event::PlaylistRenamed {
+                        old: path,
+                        new: new_path,
+                    });
                 }
                 Err(e) => self.toast_err("moving", &e),
             },
@@ -536,6 +559,49 @@ mod tests {
             music,
             managed,
         }
+    }
+
+    #[test]
+    fn append_adds_to_the_end_and_rename_reports_the_new_path() {
+        let mut f = fx();
+        let a = f.music.join("a.flac");
+        f.w.handle(PlaylistCommand::Create {
+            folder: f.managed.clone(),
+            name: "Mix".into(),
+            entries: vec![entry(a.clone())],
+        });
+        let path = drain(&f.rx)
+            .into_iter()
+            .find_map(|e| match e {
+                Event::PlaylistCreated(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        f.w.handle(PlaylistCommand::Append {
+            original: path.clone(),
+            paths: vec![a.clone(), a.clone()],
+        });
+        let loaded = drain(&f.rx)
+            .into_iter()
+            .find_map(|e| match e {
+                Event::PlaylistLoaded(v) => Some(v),
+                _ => None,
+            })
+            .expect("the playlist is sent again after the change");
+        assert_eq!(loaded.playlist.entries.len(), 3);
+
+        f.w.handle(PlaylistCommand::Rename {
+            path: path.clone(),
+            name: "Better Mix".into(),
+        });
+        let renamed = drain(&f.rx).into_iter().find_map(|e| match e {
+            Event::PlaylistRenamed { old, new } => Some((old, new)),
+            _ => None,
+        });
+        let (old, new) = renamed.expect("rename is announced");
+        assert_eq!(old, path);
+        assert!(new.ends_with("Better Mix.m3u8"), "{new:?}");
+        assert!(new.is_file() && !old.exists());
     }
 
     fn drain(rx: &async_channel::Receiver<Event>) -> Vec<Event> {

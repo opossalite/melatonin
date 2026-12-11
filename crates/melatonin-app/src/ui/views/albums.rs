@@ -173,7 +173,7 @@ fn fingerprint(albums: &[Album], sort: AlbumSort, dir: SortDirection) -> u64 {
 }
 
 /// art / title / artists / year. Children are looked up by position in `bind_card`.
-fn card() -> gtk::Box {
+pub fn card() -> gtk::Box {
     let b = gtk::Box::new(gtk::Orientation::Vertical, 4);
     b.add_css_class("mel-card");
     b.set_margin_top(8);
@@ -198,7 +198,7 @@ fn card() -> gtk::Box {
     b
 }
 
-fn bind_card(card: &gtk::Box, album: &Album, sep: &str, ctx: &Ctx) {
+pub fn bind_card(card: &gtk::Box, album: &Album, sep: &str, ctx: &Ctx) {
     let art = card.first_child().and_downcast::<gtk::Stack>().unwrap();
     let title = art.next_sibling().and_downcast::<gtk::Label>().unwrap();
     let artists = title.next_sibling().and_downcast::<gtk::Label>().unwrap();

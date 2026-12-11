@@ -1,8 +1,8 @@
 //! Album page (plan 7.3, first version): header with cover and actions, tracks grouped by disc.
 //!
 //! Done: header, play/shuffle, open folder, disc grouping, double-click to play, play next / add
-//! to queue, current-track highlight. TODO (needs other views): Add to playlist ▸, Set/Reset
-//! artwork, Split album, Merge with.
+//! to queue / add to playlist, current-track highlight. TODO: Set/Reset artwork, Split album,
+//! Merge with.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -14,6 +14,7 @@ use melatonin_service::{ArtworkTarget, Event, PlayerCommand};
 
 use crate::ui::artwork;
 use crate::ui::ctx::{Ctx, fmt_clock, fmt_total};
+use crate::ui::dialogs;
 use crate::ui::router::Page;
 
 const HEADER_ART: i32 = 384;
@@ -200,8 +201,13 @@ fn header(
     more.add_css_class("circular");
     let open = gtk::Button::with_label("Open folder");
     open.add_css_class("flat");
+    let add_all = gtk::Button::with_label("Add album to playlist…");
+    add_all.add_css_class("flat");
+    let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    menu.append(&open);
+    menu.append(&add_all);
     let pop = gtk::Popover::new();
-    pop.set_child(Some(&open));
+    pop.set_child(Some(&menu));
     more.set_popover(Some(&pop));
     for b in [&play, &shuffle] {
         actions.append(b);
@@ -222,13 +228,20 @@ fn header(
         });
     }
     {
-        let (ctx, items) = (ctx.clone(), items);
+        let (ctx, items) = (ctx.clone(), items.clone());
         shuffle.connect_clicked(move |_| {
             ctx.handle.player(PlayerCommand::SetShuffle(true));
             ctx.handle.player(PlayerCommand::Play {
                 items: items.to_vec(),
                 start: 0,
             });
+        });
+    }
+    {
+        let (ctx, items, pop) = (ctx.clone(), items.clone(), pop.clone());
+        add_all.connect_clicked(move |b| {
+            pop.popdown();
+            dialogs::pick_playlist(&ctx, b, items.iter().map(|(p, _)| p.clone()).collect());
         });
     }
     {
@@ -314,6 +327,16 @@ fn attach_menu(row: &gtk::ListBoxRow, ctx: &Ctx, item: (PathBuf, PlaybackSource)
             });
             col.append(&b);
         }
+        let add = gtk::Button::with_label("Add to playlist…");
+        add.add_css_class("flat");
+        {
+            let (ctx, path, pop, row) = (ctx.clone(), item.0.clone(), pop.clone(), row.clone());
+            add.connect_clicked(move |_| {
+                pop.popdown();
+                dialogs::pick_playlist(&ctx, &row, vec![path.clone()]);
+            });
+        }
+        col.append(&add);
         pop.set_child(Some(&col));
         pop.connect_closed(|p| {
             let p = p.clone();

@@ -139,6 +139,25 @@ impl Nav {
         true
     }
 
+    /// A playlist or folder was renamed or moved: follow it in every entry. Returns `true` if
+    /// anything changed.
+    pub fn rewrite_paths(&mut self, old: &std::path::Path, new: &std::path::Path) -> bool {
+        let fix = |p: &PathBuf| -> Option<PathBuf> { p.strip_prefix(old).ok().map(|rest| new.join(rest)) };
+        let mut changed = false;
+        for e in &mut self.entries {
+            let replacement = match &e.route {
+                Route::Playlist(p) => fix(p).map(Route::Playlist),
+                Route::Playlists(Some(p)) => fix(p).map(|p| Route::Playlists(Some(p))),
+                _ => None,
+            };
+            if let Some(r) = replacement {
+                e.route = r;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn back(&mut self) -> bool {
         if self.can_back() {
             self.index -= 1;
@@ -301,6 +320,26 @@ mod tests {
         let r = Nav::restore(n, |_| true);
         assert_eq!(r.current().route, album("a"));
         assert!(r.entries.iter().all(|e| !matches!(e.route, Route::Search(_))));
+    }
+
+    #[test]
+    fn renamed_playlists_and_folders_are_followed() {
+        let mut n = Nav::default();
+        n.push(Route::Playlists(Some("/m/Rock".into())));
+        n.push(Route::Playlist("/m/Rock/Classic.m3u8".into()));
+        n.push(Route::Playlist("/m/Other.m3u8".into()));
+        assert!(n.rewrite_paths("/m/Rock".as_ref(), "/m/Metal".as_ref()));
+        assert_eq!(n.entry(1).unwrap().route, Route::Playlists(Some("/m/Metal".into())));
+        assert_eq!(
+            n.entry(2).unwrap().route,
+            Route::Playlist("/m/Metal/Classic.m3u8".into())
+        );
+        assert_eq!(
+            n.entry(3).unwrap().route,
+            Route::Playlist("/m/Other.m3u8".into()),
+            "unrelated entries stay"
+        );
+        assert!(!n.rewrite_paths("/nope".as_ref(), "/x".as_ref()));
     }
 
     #[test]

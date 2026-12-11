@@ -5,12 +5,15 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use melatonin_core::queue::QueueEntry;
+use melatonin_playlists::PlaylistNode;
 use melatonin_service::{Event, ServiceHandle};
 use melatonin_storage::Db;
 
 use super::Shared;
 use super::artwork::ArtworkCache;
 use super::nav::Route;
+use super::search::SearchModel;
 
 /// Returns `false` to unsubscribe (its widget is gone).
 type Subscriber = Box<dyn FnMut(&Event) -> bool>;
@@ -25,6 +28,12 @@ pub struct Ctx {
     pub db: Rc<Db>,
     /// File of the track playing right now (for highlighting rows).
     pub now_playing: Rc<RefCell<Option<std::path::PathBuf>>>,
+    /// The play queue as last announced, and the index of the current entry.
+    pub queue: Rc<RefCell<(Vec<QueueEntry>, Option<usize>)>>,
+    /// The playlist tree (managed + external roots) as last announced.
+    pub tree: Rc<RefCell<Vec<PlaylistNode>>>,
+    /// Search index, rebuilt in the background when something it covers changes.
+    pub search: SearchModel,
     subscribers: Rc<RefCell<Vec<Subscriber>>>,
     navigate: Rc<RefCell<Option<Navigator>>>,
 }
@@ -37,6 +46,9 @@ impl Ctx {
             state,
             db: Rc::new(db),
             now_playing: Rc::default(),
+            queue: Rc::default(),
+            tree: Rc::default(),
+            search: SearchModel::default(),
             subscribers: Rc::default(),
             navigate: Rc::default(),
         }
@@ -50,8 +62,17 @@ impl Ctx {
     /// Deliver an event to the cache and every live view.
     pub fn dispatch(&self, ev: &Event) {
         self.art.on_event(ev);
-        if let Event::Player(snap) = ev {
-            *self.now_playing.borrow_mut() = snap.current.as_ref().map(|e| e.path.clone());
+        match ev {
+            Event::Player(snap) => {
+                *self.now_playing.borrow_mut() = snap.current.as_ref().map(|e| e.path.clone());
+            }
+            Event::Queue { entries, current } => *self.queue.borrow_mut() = (entries.clone(), *current),
+            Event::PlaylistsTree(tree) => {
+                *self.tree.borrow_mut() = tree.clone();
+                self.search.mark_stale();
+            }
+            Event::LibraryChanged => self.search.mark_stale(),
+            _ => {}
         }
         // Subscribers may subscribe more (a view building a view): work on a snapshot.
         let mut current = std::mem::take(&mut *self.subscribers.borrow_mut());
@@ -70,6 +91,12 @@ impl Ctx {
         if let Some(f) = f {
             f(route);
         }
+    }
+
+    /// Folder where new playlists are created.
+    pub fn managed_dir(&self) -> std::path::PathBuf {
+        let st = self.state.borrow();
+        st.config.managed_playlists_dir(&st.paths)
     }
 
     pub fn artist_separator(&self) -> String {

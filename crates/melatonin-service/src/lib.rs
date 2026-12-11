@@ -74,6 +74,11 @@ pub enum Event {
     PlaylistLoaded(Box<PlaylistView>),
     /// A new managed playlist was created (create, import, save-as). The UI may navigate to it.
     PlaylistCreated(PathBuf),
+    /// A managed playlist or folder was renamed or moved: views showing `old` must follow it.
+    PlaylistRenamed {
+        old: PathBuf,
+        new: PathBuf,
+    },
     /// A playlist file changed on disk behind our back (not one of our own writes).
     PlaylistChanged(PathBuf),
     /// The original of an edited external playlist changed: the user must resolve it.

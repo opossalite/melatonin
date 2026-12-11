@@ -12,7 +12,9 @@ clap = { version = "4.6.10", features = ["derive"] }
 gtk = { version = "0.11", package = "gtk4", features = ["v4_16"] }
 melatonin-audio = { version = "0.1.0", path = "../melatonin-audio" }
 melatonin-core = { version = "0.1.0", path = "../melatonin-core" }
+melatonin-library = { version = "0.1.0", path = "../melatonin-library" }
 melatonin-mpris = { version = "0.1.0", path = "../melatonin-mpris" }
+melatonin-playlists = { version = "0.1.0", path = "../melatonin-playlists" }
 melatonin-service = { version = "0.1.0", path = "../melatonin-service" }
 melatonin-storage = { version = "0.1.0", path = "../melatonin-storage" }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -27,3 +29,7 @@ workspace = true
 [[bin]]
 name = "melatonin"
 path = "src/main.rs"
+
+[dev-dependencies]
+melatonin-testkit = { path = "../melatonin-testkit" }
+tempfile = "3.27.0"

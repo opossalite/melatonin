@@ -56,6 +56,28 @@ impl Router {
     pub fn forward(&self) {
         self.apply(Nav::forward);
     }
+    /// A playlist or folder moved: follow it in the history and rebuild what showed it.
+    pub fn follow_rename(&self, old: &std::path::Path, new: &std::path::Path) {
+        let changed = self.0.nav.borrow_mut().rewrite_paths(old, new);
+        if !changed {
+            return;
+        }
+        let stale: Vec<Route> = self
+            .0
+            .pages
+            .borrow()
+            .keys()
+            .filter(|r| matches!(r, Route::Playlist(p) | Route::Playlists(Some(p)) if p.starts_with(old)))
+            .cloned()
+            .collect();
+        for route in stale {
+            if let Some((_, page)) = self.0.pages.borrow_mut().remove(&route) {
+                self.0.stack.remove(&page.widget);
+            }
+        }
+        self.apply(|_| true);
+    }
+
     /// The search box changed (an empty query leaves the search page).
     pub fn search(&self, query: &str) {
         if query.is_empty() {

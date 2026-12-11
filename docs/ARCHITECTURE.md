@@ -167,4 +167,8 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Drive unplugged / plugged back in | `CheckAvailability` from the desktop's mount signals; tracks are kept while the root is away |
 | Album page for an album that disappeared (regroup, deleted folder) | A status page instead of an empty list; a saved history entry for it is dropped on restore (ui/nav.rs) |
 | Grid card recycled while its cover is loading | The late answer is ignored: the art widget's name holds the ticket of what it should show (ui/artwork.rs) |
+| Playlist renamed or moved while a page or history entry shows it | `Event::PlaylistRenamed` rewrites the history and rebuilds the page (nav.rs `rewrite_paths`) |
+| Drag-and-drop reorder while a filter or sort is active | Dragging is refused: the visible order is not the playlist order (playlist_detail.rs `can_reorder`) |
+| Tracks in a playlist that the library does not know | Shown with the playlist's own text (EXTINF or file name); they still play if the file exists |
+| Search while the index is still building (first search, huge library) | A "indexing" message, the page fills in when the index arrives; a stale index is used until the new one is ready |
 | Hostile online lyrics responses | Timeouts, typed errors, no HTML rendering (plain text only) |

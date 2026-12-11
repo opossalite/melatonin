@@ -129,10 +129,10 @@ pub fn build(
             move |route| match route {
                 Route::Albums => views::albums::build(&build_ctx),
                 Route::Album(id) => views::album_detail::build(&build_ctx, id),
-                Route::Playlists(_) => views::placeholder("Playlists"),
-                Route::Playlist(_) => views::placeholder("Playlist"),
-                Route::Queue => views::placeholder("Queue"),
-                Route::Search(q) => views::placeholder(&format!("Search: {q}")),
+                Route::Playlists(folder) => views::playlists::build(&build_ctx, folder.as_deref()),
+                Route::Playlist(path) => views::playlist_detail::build(&build_ctx, path),
+                Route::Queue => views::queue::build(&build_ctx),
+                Route::Search(q) => views::search::build(&build_ctx, q),
             },
             move |nav| {
                 back.set_sensitive(nav.can_back());
@@ -316,6 +316,7 @@ pub fn build(
                     }
                     playbar.update(&snap)
                 }
+                Event::PlaylistRenamed { old, new } => router.follow_rename(&old, &new),
                 Event::Toast(t) => toasts.add_toast(adw::Toast::new(&t)),
                 Event::ScanProgress { seen, .. } => tracing::debug!(seen, "scanning"),
                 _ => {}

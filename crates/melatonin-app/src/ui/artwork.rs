@@ -66,7 +66,15 @@ impl ArtworkCache {
     }
 
     /// Call `cb` with the texture (`None` = no art) now if cached, else when it arrives.
-    pub fn get(&self, target: ArtworkTarget, size: u32, cb: impl FnOnce(Option<gdk::Texture>) + 'static) {
+    /// Call `cb` with the texture (`None` = no art) now if cached, else when it arrives.
+    /// For a playlist, `playlist_tracks` (in order) are what the mosaic is made of.
+    pub fn get_with(
+        &self,
+        target: ArtworkTarget,
+        size: u32,
+        playlist_tracks: Option<Vec<std::path::PathBuf>>,
+        cb: impl FnOnce(Option<gdk::Texture>) + 'static,
+    ) {
         let key = (target, size);
         let mut st = self.0.state.borrow_mut();
         if let Some(t) = st.textures.get(&key).cloned() {
@@ -79,7 +87,10 @@ impl ArtworkCache {
         st.waiting.entry(key.clone()).or_default().push(Box::new(cb));
         drop(st);
         if first {
-            self.0.client.request(key.0, key.1);
+            match (key.0, playlist_tracks) {
+                (ArtworkTarget::Playlist(path), Some(tracks)) => self.0.client.request_playlist(path, tracks, key.1),
+                (target, _) => self.0.client.request(target, key.1),
+            }
         }
     }
 
@@ -133,6 +144,11 @@ impl ArtworkCache {
 /// A square cover or a placeholder icon. Reusable (grid cards are recycled): call [`show`] again
 /// and a late answer for the previous target is ignored.
 pub fn new_art(size: i32) -> gtk::Stack {
+    new_art_icon(size, "media-optical-symbolic")
+}
+
+/// [`new_art`] with a different placeholder icon (e.g. a folder).
+pub fn new_art_icon(size: i32, icon: &str) -> gtk::Stack {
     let stack = gtk::Stack::new();
     stack.add_css_class("mel-artwork");
     stack.set_size_request(size, size);
@@ -142,7 +158,7 @@ pub fn new_art(size: i32) -> gtk::Stack {
     picture.set_content_fit(gtk::ContentFit::Cover);
     picture.set_can_shrink(true);
     stack.add_named(&picture, Some("art"));
-    let none = gtk::Image::from_icon_name("media-optical-symbolic");
+    let none = gtk::Image::from_icon_name(icon);
     none.set_pixel_size(size / 3);
     none.add_css_class("mel-dim");
     stack.add_named(&none, Some("none"));
@@ -153,11 +169,22 @@ pub fn new_art(size: i32) -> gtk::Stack {
 
 /// Show the art of `target` at thumbnail `size` (a `THUMB_SIZES` value) in `art`.
 pub fn show(cache: &ArtworkCache, art: &gtk::Stack, target: ArtworkTarget, size: u32) {
+    show_with(cache, art, target, size, None);
+}
+
+/// [`show`] for a playlist, whose mosaic needs its track list.
+pub fn show_with(
+    cache: &ArtworkCache,
+    art: &gtk::Stack,
+    target: ArtworkTarget,
+    size: u32,
+    playlist_tracks: Option<Vec<std::path::PathBuf>>,
+) {
     let ticket = format!("{target:?}@{size}");
     art.set_widget_name(&ticket);
     art.set_visible_child_name("none");
     let weak = art.downgrade();
-    cache.get(target, size, move |tex| {
+    cache.get_with(target, size, playlist_tracks, move |tex| {
         let Some(art) = weak.upgrade() else { return };
         if art.widget_name() != ticket {
             return; // the widget was recycled for another item meanwhile

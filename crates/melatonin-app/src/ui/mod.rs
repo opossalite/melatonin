@@ -14,10 +14,12 @@
 
 mod artwork;
 mod ctx;
+mod dialogs;
 mod mpris;
 mod nav;
 mod playbar;
 mod router;
+mod search;
 mod spectrum;
 mod views;
 mod window;
