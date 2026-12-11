@@ -7,14 +7,16 @@
 //! * `melatonin-player`: queue + engine (+ own DB connection). Commands, engine events, 4 Hz tick.
 //! * `melatonin-library`: scanning, regrouping, watcher events (own DB connection).
 //! * `melatonin-playlists`: playlist tree, edits, overrides, conflicts, watcher (own DB connection).
+//! * `melatonin-lyrics` (+ `-online`): lyrics lookup. The online thread does the blocking network I/O.
 //! * GStreamer's own threads (engine bus thread, streaming threads).
 //!
-//! STATUS: player, library and playlists are implemented. Lyrics, config/theme hot
+//! STATUS: player, library, playlists and lyrics are implemented. Config/theme hot
 //! reload and the search index still need wiring here. See docs/IMPLEMENTATION_PLAN.md.
 
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod library;
+pub mod lyrics;
 pub mod player;
 pub mod playlists;
 
@@ -33,6 +35,8 @@ use melatonin_core::queue::QueueEntry;
 use melatonin_storage::{Db, state_keys};
 
 pub use library::LibraryCommand;
+pub use lyrics::{LyricsCommand, LyricsState};
+pub use melatonin_lyrics::{Candidate, FoundLyrics, LyricsSource};
 pub use player::{PlayerCommand, PlayerSnapshot};
 pub use playlists::{PlaylistCommand, PlaylistView};
 
@@ -66,6 +70,16 @@ pub enum Event {
     PlaylistChanged(PathBuf),
     /// The original of an edited external playlist changed: the user must resolve it.
     PlaylistConflict(PathBuf),
+    /// Lyrics state of a track (see [`LyricsState`]). Only sent for the track that is current.
+    Lyrics {
+        track: PathBuf,
+        state: LyricsState,
+    },
+    /// Alternatives from the online providers, for "choose another result".
+    LyricsCandidates {
+        track: PathBuf,
+        candidates: Vec<Candidate>,
+    },
     /// Short user-facing message.
     Toast(String),
 }
@@ -92,8 +106,8 @@ pub enum ServiceError {
     Other(String),
 }
 
-/// Threads that listen on the shutdown channel (player, library, playlists).
-const SERVICE_THREADS: usize = 3;
+/// Threads that listen on the shutdown channel (player, library, playlists, lyrics).
+const SERVICE_THREADS: usize = 4;
 
 /// Handle used by the UI. Cheap to clone.
 #[derive(Clone)]
@@ -101,6 +115,7 @@ pub struct ServiceHandle {
     player_tx: Sender<PlayerCommand>,
     library_tx: Sender<LibraryCommand>,
     playlists_tx: Sender<PlaylistCommand>,
+    lyrics_tx: Sender<LyricsCommand>,
     shutdown_tx: Sender<()>,
     /// For the spectrum widget (read on the UI thread every frame; lock-light).
     pub spectrum_tap: Arc<SpectrumTap>,
@@ -124,6 +139,9 @@ impl ServiceHandle {
     }
     pub fn playlists(&self, cmd: PlaylistCommand) {
         let _ = self.playlists_tx.send(cmd);
+    }
+    pub fn lyrics(&self, cmd: LyricsCommand) {
+        let _ = self.lyrics_tx.send(cmd);
     }
     /// Open a read connection for UI queries (albums list, album tracks).
     /// Each caller keeps its own: connections are not shared between threads.
@@ -160,6 +178,17 @@ pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_ch
     let (ev_tx, ev_rx) = async_channel::unbounded();
     let sink = EventSink(ev_tx);
 
+    let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(SERVICE_THREADS);
+
+    // ---- lyrics thread (before the player, which notifies it of track changes) ----
+    let lyrics_tx = lyrics::spawn(
+        paths.clone(),
+        config.clone(),
+        fs.clone(),
+        sink.clone(),
+        shutdown_rx.clone(),
+    )?;
+
     // ---- player thread ----
     let player_db = Db::open(&paths.database_file())?;
     let device: String = player_db
@@ -170,15 +199,16 @@ pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_ch
     let clock: Arc<dyn PlaybackClock> = engine.clone();
     let spectrum_tap = engine.spectrum_tap();
     let (player_tx, player_rx) = crossbeam_channel::unbounded::<PlayerCommand>();
-    let (shutdown_tx, shutdown_rx) = crossbeam_channel::bounded::<()>(SERVICE_THREADS);
     let resume = config.playback.resume_on_launch;
     let restart_secs = config.playback.previous_restarts_after_secs;
     let player_sink = sink.clone();
+    let player_lyrics = lyrics_tx.clone();
     let player_shutdown = shutdown_rx.clone();
     std::thread::Builder::new()
         .name("melatonin-player".into())
         .spawn(move || {
             let mut player = player::Player::new(engine, player_db, player_sink, restart_secs);
+            player.set_lyrics(player_lyrics);
             if resume {
                 player.resume_on_launch();
             }
@@ -212,6 +242,7 @@ pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_ch
             player_tx,
             library_tx,
             playlists_tx,
+            lyrics_tx,
             shutdown_tx,
             spectrum_tap,
             clock,

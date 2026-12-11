@@ -157,4 +157,5 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Exclusive mode while PipeWire holds the card | Fails with a message. TODO phase 5: `org.freedesktop.ReserveDevice1` |
 | Config typo | Last good config kept, toast with file and line |
 | Hostile theme name (`../`) | Names containing `/` or a leading `.` are rejected |
+| Skipping through the queue starts a lookup per track | One online thread handles requests in order and skips any whose generation is no longer current. Late results for a previous track are dropped (lyrics.rs) |
 | Hostile online lyrics responses | Timeouts, typed errors, no HTML rendering (plain text only) |

@@ -86,6 +86,8 @@ pub struct Player {
     /// Whether the current entry is loaded in the engine.
     loaded: bool,
     error_streak: u32,
+    /// Told when a track starts, so lyrics can be looked up (set by `start`).
+    lyrics: Option<crossbeam_channel::Sender<crate::LyricsCommand>>,
     previous_restart_secs: f64,
     last_position_save: Instant,
     seed: u64,
@@ -115,10 +117,15 @@ impl Player {
             restore_position_ms,
             loaded: false,
             error_streak: 0,
+            lyrics: None,
             previous_restart_secs,
             last_position_save: Instant::now(),
             seed,
         }
+    }
+
+    pub fn set_lyrics(&mut self, tx: crossbeam_channel::Sender<crate::LyricsCommand>) {
+        self.lyrics = Some(tx);
     }
 
     pub fn engine(&self) -> &Engine {
@@ -410,6 +417,9 @@ impl Player {
         self.emit_player();
         if let Some(cur) = self.queue.current() {
             self.events.send(Event::TrackChanged(cur.clone()));
+            if let Some(tx) = &self.lyrics {
+                let _ = tx.send(crate::LyricsCommand::TrackChanged(cur.path.clone()));
+            }
         }
     }
 
@@ -605,6 +615,24 @@ mod tests {
         h.pump(10, |h| h.titles.len() >= 3);
         h.player.handle(PlayerCommand::Stop);
         assert_eq!(h.titles[..3], ["a", "a", "a"]);
+    }
+
+    #[test]
+    fn lyrics_service_is_told_about_each_started_track() {
+        let mut h = Harness::new();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        h.player.set_lyrics(tx);
+        let items = vec![h.track("a", 0.4), h.track("b", 0.4)];
+        h.player.handle(PlayerCommand::Play { items, start: 0 });
+        h.pump(10, |h| h.titles.len() >= 2);
+        let told: Vec<String> = rx
+            .try_iter()
+            .filter_map(|c| match c {
+                crate::LyricsCommand::TrackChanged(p) => Some(p.file_stem().unwrap().to_string_lossy().into()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, ["a", "b"]);
     }
 
     #[test]
