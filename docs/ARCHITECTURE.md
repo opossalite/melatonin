@@ -207,6 +207,9 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Backdrop click on a dialog | A capture-phase click on the window closes the visible dialog only if both press and release were outside it |
 | Spectrum colours "classic" | Only the spectrum's own colours change; the seek bar keeps the theme's waveform colours |
 | Saved album corrections / lyrics overrides | Corrections are ignored. Lyrics overrides still load read-only until L.4 |
+| A profile name in a library does not exist | The `default` profile is used and `Config::unknown_profiles` reports it (shown on the Libraries page) |
+| The same album in two libraries with different profiles | Two albums: non-default profiles salt the group key (`GroupingOptions::key_salt`), so ids never collide |
+| Editing a field with mixed values | The box is empty with a "‹N different values›" placeholder and nothing is staged until the user types (ui/tagedit.rs) |
 | Verifier or tag save blocks scanning or playback | Own threads at idle I/O priority; the verifier waits while a scan runs (`verification.pause_during_scan`) and sleeps `delay_between_files_ms` between files (service/verify.rs) |
 | A file's audio is replaced by another program | The first check stores a payload digest as the baseline; a later mismatch is `AudioChangedSinceBaseline` until the user accepts it (service/verify.rs) |
 | Untagged tracks in a mixed or "singles" folder were one fake album | They become singles; the album gets an explanatory issue (grouping.rs, regroup.rs). Defaults in `[library]` |

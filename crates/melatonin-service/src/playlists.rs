@@ -207,7 +207,8 @@ impl Worker {
             path: self.config.managed_playlists_dir(&self.paths),
             kind: RootKind::Managed,
         }];
-        for p in &self.config.playlists.extra_roots {
+        let library_dirs = self.config.library_playlist_dirs();
+        for p in self.config.playlists.extra_roots.iter().chain(&library_dirs) {
             wanted.push(PlaylistRoot {
                 path: melatonin_core::config::expand_tilde(p),
                 kind: RootKind::External,

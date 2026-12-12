@@ -27,6 +27,47 @@ pub fn regroup_library(db: &mut Db, opts: &GroupingOptions) -> Result<usize, DbE
     Ok(groups.len())
 }
 
+/// Group the whole library, each track by the rules of its profile (docs/TAGGING_PLAN.md T4.3).
+/// Tracks of different profiles never end up in the same album.
+pub fn regroup_library_with_profiles(db: &mut Db, config: &melatonin_core::config::Config) -> Result<usize, DbError> {
+    use std::collections::BTreeMap;
+
+    let tracks = db.all_tracks()?;
+    let mut by_profile: BTreeMap<String, Vec<GroupInput<'_>>> = BTreeMap::new();
+    for t in &tracks {
+        by_profile
+            .entry(config.profile_name_for(&t.path))
+            .or_default()
+            .push(GroupInput {
+                track_id: t.id,
+                path: &t.path,
+                meta: &t.meta,
+            });
+    }
+    let mut groups = Vec::new();
+    let mut issues = Vec::new();
+    for (name, inputs) in &by_profile {
+        let mut opts = config
+            .profile_named(name)
+            .grouping_options(&config.library.compilation_artist);
+        if name != melatonin_core::config::DEFAULT_PROFILE {
+            opts.key_salt = name.clone();
+        }
+        let g = group_albums(inputs, &opts);
+        issues.extend(album_issues(&g, &tracks, &opts));
+        groups.extend(g);
+    }
+    let by_id: std::collections::HashMap<i64, &melatonin_core::model::Track> =
+        tracks.iter().map(|t| (t.id, t)).collect();
+    db.replace_albums(
+        &groups,
+        |id| by_id.get(&id).and_then(|t| t.meta.audio.duration_ms).unwrap_or(0),
+        |id| by_id.get(&id).is_some_and(|t| t.available),
+    )?;
+    db.replace_album_issues(&issues)?;
+    Ok(groups.len())
+}
+
 /// Tag problems of every album (docs/TAGGING_PLAN.md T4.4).
 fn album_issues(
     groups: &[melatonin_core::grouping::AlbumGroup],
@@ -150,5 +191,103 @@ mod tests {
         let issues = db.album_issues(&x.id).unwrap();
         assert!(issues.iter().any(|i| i.detail.contains("No track 2")), "{issues:?}");
         assert_eq!(db.album_issue_counts().unwrap().get(&x.id), Some(&1));
+    }
+
+    #[test]
+    fn profiles_regroup_without_touching_anything_else() {
+        use melatonin_core::config::{Config, LibraryDef};
+        let mut db = Db::open_in_memory().unwrap();
+        let (m, o) = (
+            db.upsert_root(std::path::Path::new("/m")).unwrap(),
+            db.upsert_root(std::path::Path::new("/o")).unwrap(),
+        );
+        let tr = |root, path: &str, n| ScannedTrack {
+            root_id: root,
+            path: PathBuf::from(path),
+            size: 1,
+            mtime_ns: 1,
+            meta: TrackMeta {
+                title: Some("t".into()),
+                artists: vec!["A".into()],
+                album: Some("Same".into()),
+                track_number: Some(n),
+                ..Default::default()
+            },
+        };
+        db.upsert_tracks(&[tr(m, "/m/a/1.flac", 1), tr(o, "/o/a/2.flac", 2)])
+            .unwrap();
+        let one = |roots: &[&str]| Config {
+            library: melatonin_core::config::LibraryConfig {
+                roots: roots.iter().map(PathBuf::from).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // One library: the same album and artist in two folders without a number collision merge.
+        regroup_library_with_profiles(&mut db, &one(&["/m", "/o"])).unwrap();
+        assert_eq!(db.albums(AlbumSort::Title, SortDirection::Ascending).unwrap().len(), 1);
+        // Two libraries with different profiles: they never merge.
+        let mut cfg = Config::default();
+        cfg.profiles.insert("p".into(), Default::default());
+        cfg.libraries = vec![
+            LibraryDef {
+                name: "A".into(),
+                roots: vec!["/m".into()],
+                ..Default::default()
+            },
+            LibraryDef {
+                name: "B".into(),
+                roots: vec!["/o".into()],
+                profile: "p".into(),
+                ..Default::default()
+            },
+        ];
+        regroup_library_with_profiles(&mut db, &cfg).unwrap();
+        assert_eq!(db.albums(AlbumSort::Title, SortDirection::Ascending).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_default_profile_groups_exactly_like_the_old_options() {
+        // Decision D8: upgrading regroups nothing (for libraries with no singles-style folders).
+        let mut db = Db::open_in_memory().unwrap();
+        let root = db.upsert_root(std::path::Path::new("/m")).unwrap();
+        let tr = |path: &str, album: Option<&str>, artist: &str, n: u32| ScannedTrack {
+            root_id: root,
+            path: PathBuf::from(path),
+            size: 1,
+            mtime_ns: 1,
+            meta: TrackMeta {
+                title: Some("t".into()),
+                artists: vec![artist.into()],
+                album: album.map(Into::into),
+                track_number: Some(n),
+                ..Default::default()
+            },
+        };
+        db.upsert_tracks(&[
+            tr("/m/a/1.flac", Some("One"), "X", 1),
+            tr("/m/a/2.flac", Some("One"), "X", 2),
+            tr("/m/b/1.flac", None, "Y", 1),
+            tr("/m/b/2.flac", None, "Y", 2),
+            tr("/m/c/1.flac", Some("Mix"), "P", 1),
+            tr("/m/c/2.flac", Some("Mix"), "Q", 2),
+        ])
+        .unwrap();
+        let ids = |db: &Db| {
+            let mut v: Vec<String> = db
+                .albums(AlbumSort::Title, SortDirection::Ascending)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.id.as_str().to_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        regroup_library(&mut db, &GroupingOptions::default()).unwrap();
+        let old = ids(&db);
+        let cfg = melatonin_core::config::Config::default();
+        regroup_library_with_profiles(&mut db, &cfg).unwrap();
+        assert_eq!(ids(&db), old);
+        assert_eq!(old.len(), 3);
     }
 }

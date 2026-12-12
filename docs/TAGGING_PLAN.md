@@ -55,8 +55,11 @@ How to use the backend from the UI:
   `verifications_for_album`, `album_integrity`; badge with `issues::album_badge_state`.
 - `formats::read` and `payload::extract` are blocking: never call them on the UI thread.
 
-Still to do: T0.3 rest, T1.6, T2.6, T4.1 profiles and libraries, T4.2, T4.3 rest, T4.5, T4.6 UI, T5 (the editor),
-T6.3/T6.4 (UI and playback check), T7, T8. The WavPack MD5 check also remains.
+Still to do (see the notes under each task): T0.3 rest, T1.6 (a dedicated read-only dialog; the editor's Raw page
+covers it), T2.6 (integrity details beyond the badge), the editor's Disc and Artwork pages and drag and drop, T5.5
+artwork sync, T6.4, T7.2/T7.3, T8. T7.1 is done: `libraries[].lyrics_dirs` are searched by `resolve_local_all_in` and
+`libraries[].playlist_dirs` are playlist roots. The WavPack MD5 check also remains. **Everything under `ui/` was
+written without seeing it on screen: the app starts and scans without errors, but open the editor and look.**
 
 ---
 
@@ -622,7 +625,7 @@ Rules that follow from the existing hard rules:
 ## Phase T4: Profiles, libraries, grouping, singles and issues
 
   - *Status:* done, with an end-to-end test. `ServiceHandle::{tagedit, verify, cancel_tag_save}`; the service registers the library roots with `AppFs` at start and on config change.
-- 🟡 **T4.1 Config schema (`melatonin-core/src/config.rs`, `profile.rs`, `default_config.toml`), D7.**
+- ✅ **T4.1 Config schema (`melatonin-core/src/config.rs`, `profile.rs`, `default_config.toml`), D7.**
   ```toml
   # Libraries: named sets of music folders, each with a metadata profile. When empty, library.roots is used
   # as one library called "Library" with the "default" profile.
@@ -698,13 +701,15 @@ Rules that follow from the existing hard rules:
   - **Done when:** all pass.
 
   - *Status:* only the flat part is built: `[library]` keys `untagged_as_single`, `conflicting_album_tags_make_singles`, `singles_folder_names`, `single_release_types`, plus `[tag_editor]` and `[verification]`. **Not built:** `[[libraries]]`, `[profiles.*]`, `profile_for`, `libraries_resolved`. When profiles arrive, move those four keys into the profile's `grouping` table.
-- ⬜ **T4.2 Field resolution (`profile.rs`).**
+  - *Status:* done: `Config::{libraries, profiles}`, `LibraryDef`, `libraries_resolved`, `all_roots`, `profile_for`, `profile_name_for`, `unknown_profiles`; all documented in `default_config.toml` (the old flat singles keys moved into `[profiles.<name>.grouping]`).
+- ✅ **T4.2 Field resolution (`profile.rs`).**
   - `field_values(meta: &TrackMeta, profile, field) -> Vec<String>` looks up the field's native ids (all tag kinds,
     in order) in `meta.raw_tags`, case-insensitively for Vorbis and APE.
   - `native_id(profile, field, kind) -> Option<&str>` serves the editor and the writers.
   - Tests per tag kind; MP4 needs T0.4.
   - **Done when:** both functions are tested.
 
+  - *Status:* done: `profile.rs` with built-in fields, `field_ids`, `native_id`, `field_values`, `field_names`, tested.
 - 🟡 **T4.3 Grouping with profiles (`melatonin-core/src/grouping.rs`).**
   - `GroupInput` gains `profile: &Profile`. Pass `GroupingOptions` per profile; tracks of different profiles never
     group together.
@@ -734,6 +739,7 @@ Rules that follow from the existing hard rules:
   - **Done when:** all pass.
 
   - *Status:* singles are built (D9, D10) with `GroupingOptions::singles`, `AlbumKind` and tests. **Not built:** per-profile grouping, custom signature fields, secondary-field joining. Note that D8 ("upgrading regroups nothing") only holds for libraries without untagged tracks in a folder named like `singles_folder_names` or with conflicting album tags: D9's defaults regroup those on purpose.
+  - *Status:* profiles regroup per profile (`regroup_library_with_profiles`, salted ids for non-default profiles), custom signature fields work (`extra_signature`), and the D8 golden test passes for libraries without singles-style folders. Not done: secondary-field joining (D11) and `multi_value_separators` in the scanner.
 - ✅ **T4.4 Issue detection (`melatonin-core/src/issues.rs`), pure.**
   - `detect(group: &AlbumGroup, tracks: &[&Track], profile) -> Vec<AlbumIssue>` with `AlbumIssue { kind, detail }`.
     Kinds:
@@ -749,7 +755,7 @@ Rules that follow from the existing hard rules:
   - **Done when:** detection and storage are tested.
 
   - *Status:* done: `issues::detect` and `folder_conflict`; `regroup_library` stores the result in `album_issues` (`Db::album_issues`, `album_issue_counts`).
-- ⬜ **T4.5 Libraries settings page (`ui/settings.rs`).**
+- 🟡 **T4.5 Libraries settings page (`ui/settings.rs`).**
   - Replace the "Music folders" group with "Libraries". Each library is an `AdwExpanderRow` containing:
     - name;
     - roots (add/remove, reuse `add_music_folder`);
@@ -767,6 +773,7 @@ Rules that follow from the existing hard rules:
   - **Done when:** checked by eye, and the override file contains the expected TOML (unit-test the TOML building
     function).
 
+  - *Status:* `ui/settings.rs` has a Libraries page: list, add, remove, profile per library, add folder. Profiles themselves, per-folder profiles and the playlist/lyrics folders are edited in the config file. Not checked by eye.
 - 🟡 **T4.6 Albums tab: kinds, badges, filter, info bar (D9, D12).**
   - Filter chips above the grid: All · Albums · Singles · Issues. Store the selection in `state_keys`.
   - Singles show a "Single" caption under the title.
@@ -782,7 +789,8 @@ Rules that follow from the existing hard rules:
 ## Phase T5: The editor
 
   - *Status:* only the data is built: `AlbumKind` on `Album`, issue counts and `issues::album_badge_state`. No UI yet.
-- ⬜ **T5.1 Session (`melatonin-core/src/tagedit.rs` + service).**
+  - *Status:* Albums tab: filter (All / Singles / Needs attention), `Single` and `⚠ n` in the card's year line with a tooltip listing the issues, an info bar on the album page with "Edit tags…". Not done: clickable badge popover, the summary toast after a scan. Not checked by eye.
+- ✅ **T5.1 Session (`melatonin-core/src/tagedit.rs` + service).**
   - `EditSession { files: Vec<SessionFile>, order: Vec<SlotRef>, discs: Vec<DiscInfo>, staged: BTreeMap<PathBuf,
     Vec<EditOp>>, external: Vec<ExternalArtOp>, numbering_overrides: BTreeMap<PathBuf, (Option<u32>, Option<u32>)>,
     replaygain: BTreeMap<PathBuf, RgResult> }`, where `SessionFile { path, tags: FileTags, profile_name, baseline:
@@ -799,7 +807,8 @@ Rules that follow from the existing hard rules:
     - `stage_remove`, `unstage`, `pending_count`.
   - **Done when:** the helpers are tested.
 
-- ⬜ **T5.2 Editor window skeleton and fields (`ui/tagedit/{mod,window,fields}.rs`).**
+  - *Status:* `edit_session.rs`: `EditSession`, `locate`, `field_state`, `stage_field`, `unstage`, `preview`. The session lives in the UI; tested.
+- 🟡 **T5.2 Editor window skeleton and fields (`ui/tagedit/{mod,window,fields}.rs`).**
   - Layout: `AdwWindow` with a header bar showing the title "Edit tags: <album>", the pending-changes count and the
     buttons "Review and save…" and "Close" (asks if anything is pending).
   - Left pane: track list (a multi-select `ListView`, with disc separators), columns # (new number, old number struck
@@ -818,14 +827,16 @@ Rules that follow from the existing hard rules:
     from the selected files).
   - **Done when:** checked by eye, and staging produces the expected ops (unit test on the helper, not the widget).
 
-- ⬜ **T5.3 Raw page (`ui/tagedit/raw.rs`), TS §3.4.**
+  - *Status:* `ui/tagedit.rs`: one window with the track list, a Fields page for the profile's `editor_fields` (mixed values are a placeholder) and a Raw page. Not done: Disc and Artwork pages, activation checkboxes, chips, "Add field…", Ctrl+E. Not checked by eye.
+- 🟡 **T5.3 Raw page (`ui/tagedit/raw.rs`), TS §3.4.**
   - One section per file (selection > 1 → a file dropdown) and per tag block.
   - Rows: native id, label, values. Values can be added, edited, removed and reordered where `multi_value`.
   - Rows with `editable: false` are greyed out, with a tooltip "Binary or unknown data, kept as is".
   - "Add identifier…" and "Remove identifier".
   - **Done when:** checked by eye.
 
-- ⬜ **T5.4 Ordering and numbering (`melatonin-core/src/numbering.rs` + `ui/tagedit/tracks.rs`), TS §5.**
+  - *Status:* the Raw page is read-only. Editing and adding raw ids is not built.
+- 🟡 **T5.4 Ordering and numbering (`melatonin-core/src/numbering.rs` + `ui/tagedit/tracks.rs`), TS §5.**
   - `fn renumber(order: &[SlotRef], discs, profile: &NumberingProfile, overrides) -> BTreeMap<PathBuf,
     NumberValues>`. `NumberValues` holds the native values per field, e.g. `TRACKNUMBER = "03"` and `DISCNUMBER =
     "2"`, or the combined `TRACKNUMBER = "2-03"`; for MP4, `trkn = Pair(3, Some(12))`.
@@ -839,6 +850,7 @@ Rules that follow from the existing hard rules:
     `SetValues` for the numbering fields of the changed files only.
   - **Done when:** the numbering tests pass, and drag and drop is checked by eye.
 
+  - *Status:* `numbering::renumber` and `for_kind` are done and tested. UI: up/down buttons and "Number by list order". No drag and drop, no discs or lock toggle.
 - ⬜ **T5.5 Artwork page (`ui/tagedit/artwork.rs`), TS §9.**
   - For the selection, a grid of picture cards (thumbnail, type, description, mime, dimensions, size, short SHA-256)
     grouped by "Embedded in N tracks" when the SHA-256 is identical across tracks.
@@ -860,7 +872,7 @@ Rules that follow from the existing hard rules:
     artwork thumbnails, from the bytes, and never written back.
   - **Done when:** checked by eye, and sync proposals are unit-tested.
 
-- ⬜ **T5.6 Preview dialog (`ui/tagedit/preview.rs`), TS §6.5.**
+- 🟡 **T5.6 Preview dialog (`ui/tagedit/preview.rs`), TS §6.5.**
   - Built from a pure `preview(session) -> Preview` (core, unit-tested). For each file:
     - every id: old values → new values;
     - pictures added, replaced and removed (thumbnail, type, size);
@@ -874,14 +886,16 @@ Rules that follow from the existing hard rules:
   - Buttons: "Cancel" and "Save N files" (explicit confirmation, TS §6.5).
   - **Done when:** checked by eye, and `preview()` is tested.
 
-- ⬜ **T5.7 Save progress and report.**
+  - *Status:* `edit_session::preview` is tested; the dialog shows text. No thumbnails or the verification description.
+- 🟡 **T5.7 Save progress and report.**
   - A progress dialog (file N of M, Cancel = stop after the current file). Then a report listing saved, skipped and
     failed files with plain-language reasons (TS §7.5). The successful files' staged ops are cleared; failed ones
     stay staged so the user can retry.
   - A toast summary in the main window.
   - **Done when:** checked by eye, and a service-level test covers a mixed-result batch.
 
-- ⬜ **T5.8 Entry points (D13).**
+  - *Status:* progress in the banner, then a per-file result dialog; saved files are re-read, failed ones stay staged.
+- 🟡 **T5.8 Entry points (D13).**
   - Album page header ⋯ → "Edit tags…" (the whole album).
   - Track menu (`track_menu::standard_entries`) → "Edit tags…" (that track, with its album's other tracks listed
     but unselected so numbering works).
@@ -894,6 +908,7 @@ Rules that follow from the existing hard rules:
 
 ## Phase T6: ReplayGain 2.0 (port of mersik `replaygain`)
 
+  - *Status:* album page menu, the info bar and the track menu open the editor.
 - ✅ **T6.1 Analysis (`melatonin-audio/src/loudness.rs`).**
   - `analyze_track(path) -> Result<TrackLoudness { integrated_lufs, true_peak, rate, channels, ebu: EbuR128 }>`:
     `decode` (T2.2) with `audioconvert` to F32 interleaved at the native rate, into `EbuR128::new(channels, rate,
@@ -931,7 +946,7 @@ Rules that follow from the existing hard rules:
   - **Done when:** all pass.
 
   - *Status:* done: `melatonin_core::replaygain::rg_ops` for every format, with spelling reuse. The service answers `TagEditCommand::AnalyzeReplayGain` with `Event::ReplayGainAnalyzed`.
-- ⬜ **T6.3 Editor page (`ui/tagedit/replaygain.rs`).**
+- 🟡 **T6.3 Editor page (`ui/tagedit/replaygain.rs`).**
   - Buttons: "Analyze selected tracks" (track gain only), "Analyze album" (track + album gain for every track). A
     progress row.
   - A results table: track, loudness, gain, peak, current tags. Current tags of unknown origin are labelled "version
@@ -939,6 +954,7 @@ Rules that follow from the existing hard rules:
   - "Stage results" adds the ops, and they appear in the preview.
   - **Done when:** checked by eye.
 
+  - *Status:* "Analyse ReplayGain" on the Fields page stages the results as edits. The volume-popover slider (T6.4) is not built.
 - ⬜ **T6.4 Playback check.**
   - `playback.replaygain_preamp_db` already provides TS §10.4's boost/cut relative to the compensated volume. Add it
     as a slider in the playbar's volume popover next to the ReplayGain mode, labelled "Volume levelling
@@ -951,7 +967,7 @@ Rules that follow from the existing hard rules:
 
 ## Phase T7: Per-library playlist and lyrics folders (TS §11, outline; detail it before starting)
 
-- ⬜ T7.1 The playlist discovery (`melatonin-playlists/src/discovery.rs`) and the lyrics resolver
+- 🟡 T7.1 The playlist discovery (`melatonin-playlists/src/discovery.rs`) and the lyrics resolver
   (`melatonin-lyrics`) read the `playlist_dirs` and `lyrics_dirs` of the library that owns a track or root (T4.1),
   plus the existing global settings. Missing folders are reported and never created.
 - ⬜ T7.2 Settings UI from T4.5 already writes these keys; show their availability (missing → warning row).

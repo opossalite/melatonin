@@ -17,6 +17,7 @@ melatonin-mpris = { version = "0.1.0", path = "../melatonin-mpris" }
 melatonin-playlists = { version = "0.1.0", path = "../melatonin-playlists" }
 melatonin-service = { version = "0.1.0", path = "../melatonin-service" }
 melatonin-storage = { version = "0.1.0", path = "../melatonin-storage" }
+melatonin-tagedit = { version = "0.1.0", path = "../melatonin-tagedit" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml_edit = "0.25.21"
@@ -34,3 +35,4 @@ path = "src/main.rs"
 [dev-dependencies]
 melatonin-testkit = { path = "../melatonin-testkit" }
 tempfile = "3.27.0"
+toml = "1.2.3"

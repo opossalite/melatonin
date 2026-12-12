@@ -36,7 +36,7 @@ pub struct ScanOptions {
 }
 
 impl ScanOptions {
-    pub fn from_config(cfg: &melatonin_core::config::LibraryConfig, this_root: &Path) -> Self {
+    pub fn from_config(cfg: &melatonin_core::config::LibraryConfig, all_roots: &[PathBuf], this_root: &Path) -> Self {
         Self {
             exclude_names: cfg.exclude_names.clone(),
             exclude_paths: cfg
@@ -47,12 +47,7 @@ impl ScanOptions {
             exclude_hidden: cfg.exclude_hidden,
             playlist_dir_names: cfg.playlist_dir_names.clone(),
             split_separators: cfg.artist_split_separators.clone(),
-            other_roots: cfg
-                .roots
-                .iter()
-                .map(|p| melatonin_core::config::expand_tilde(p))
-                .filter(|p| p != this_root)
-                .collect(),
+            other_roots: all_roots.iter().filter(|p| *p != this_root).cloned().collect(),
             read_threads: 0,
         }
     }

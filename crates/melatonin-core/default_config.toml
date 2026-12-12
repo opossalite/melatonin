@@ -14,6 +14,20 @@
 #
 # Run `melatonin --paths` to see every location in use.
 
+# Libraries: named sets of music folders, each with a metadata profile. When this is empty, `library.roots`
+# below is used as one library called "Library" with the "default" profile. Example:
+#
+#   [[libraries]]
+#   name = "Main"
+#   roots = ["~/Music"]
+#   profile = "default"
+#   playlist_dirs = []      # extra playlist folders of this library (never created automatically)
+#   lyrics_dirs = []        # extra lyrics folders of this library (never created automatically)
+#   folder_profiles = { "~/Music/Classical" = "classical" }   # sub-folders that use another profile
+#
+# (Write [[libraries]] tables at the end of the file, after every other table.)
+libraries = []
+
 [library]
 # Directories scanned for music. Each one is monitored for changes.
 roots = []
@@ -40,16 +54,7 @@ compilation_artist = "Various Artists"
 cover_names = ["cover", "folder", "front", "album"]
 # Image extensions, in order of preference. With the defaults, cover.jpg beats cover.png.
 cover_extensions = ["jpg", "jpeg", "png", "webp", "avif", "gif", "bmp"]
-# Singles. A track with no album tag is normally grouped with the other untagged tracks of its folder.
-# It becomes a single (its own entry) when this is true, ...
-untagged_as_single = false
-# ... when its folder holds tracks of two or more different albums, ...
-conflicting_album_tags_make_singles = true
-# ... or when its folder has one of these names (case ignored).
-singles_folder_names = ["singles", "single", "misc", "loose"]
-# A group whose tracks all have a release type (RELEASETYPE, MusicBrainz Album Type) containing one of
-# these is a single, even with several tracks (a single with B-sides).
-single_release_types = ["single"]
+
 
 [playlists]
 # Where Melatonin keeps its own playlists. "" = ~/.local/share/melatonin/playlists
@@ -169,3 +174,40 @@ check_changed_files = true
 pause_during_scan = true
 # Pause between two files, in ms.
 delay_between_files_ms = 200
+
+# Metadata profiles: how tags are read, grouped and edited. A profile lists only what differs from the
+# built-in "default" profile; every key below can be set in `[profiles.<name>]`. Example:
+#
+#   [profiles.classical]
+#   editor_fields = ["title", "artist", "composer", "album", "tracknumber", "discnumber"]
+#   album_fields = ["album", "albumartist", "composer", "date", "label"]
+#   disc_fields = ["discsubtitle"]
+#
+#   [profiles.classical.grouping]
+#   signature = ["album", "albumartist", "date"]     # fields that together identify an album
+#   untagged = "folder"                              # tracks without an album: "folder" or "single"
+#   conflicting_album_tags_make_singles = true       # untagged tracks in a mixed folder become singles
+#   singles_folder_names = ["singles", "single", "misc", "loose"]   # folders whose untagged tracks are singles
+#   single_release_types = ["single"]                # a group whose tracks all have this release type is a single
+#   multi_value_separators = []                      # extra separators that split one value, e.g. ["; "]
+#
+#   [profiles.classical.numbering]
+#   layout = "separate"                              # "separate" or "combined" (one field)
+#   combined_format = "{disc}-{track}"
+#   track_digits = 2                                 # zero padding where the format stores text (not MP4)
+#   disc_digits = 1
+#   include_track_total = false
+#   include_disc_total = false
+#   restart_each_disc = true
+#   automatic = true                                 # false: renumber only when asked
+#
+#   [profiles.classical.artwork]
+#   album_sources = ["external:cover.*", "external:folder.*", "external:front.*", "embedded:front", "embedded:any"]
+#   track_sources = ["embedded:front", "embedded:any", "album"]
+#   external_patterns = ["cover.*", "folder.*", "front.*", "back.*", "artist.*"]
+#   external_extensions = ["jpg", "jpeg", "png", "webp"]
+#   sync_rules = []                                  # e.g. ["external:cover.* = embedded:front"]: offered, never applied silently
+#
+#   [profiles.classical.fields]                      # your own fields, with their native ids per tag format
+#   edition = { vorbis = "EDITION", id3v2 = "TXXX:Edition", mp4 = "----:com.apple.iTunes:EDITION", ape = "Edition" }
+[profiles]

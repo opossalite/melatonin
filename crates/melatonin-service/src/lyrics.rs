@@ -26,7 +26,7 @@ use melatonin_core::fs_safety::AppFs;
 use melatonin_core::paths::AppPaths;
 use melatonin_lyrics::{
     Candidate, FoundLyrics, LyricsCache, LyricsProvider, LyricsQuery, LyricsSource, providers_from_config,
-    resolve_local_all, resolve_online,
+    resolve_local_all_in, resolve_online,
 };
 use melatonin_storage::Db;
 
@@ -275,7 +275,12 @@ impl Worker {
             return self.emit(&track, LyricsState::Disabled);
         }
         let override_file = self.db.lyric_override(&track).ok().flatten();
-        let mut local = resolve_local_all(&track, override_file.as_deref(), lc.prefer_synced);
+        let mut local = resolve_local_all_in(
+            &track,
+            override_file.as_deref(),
+            lc.prefer_synced,
+            &self.config.lyrics_dirs_for(&track),
+        );
         if !local.is_empty() {
             let first = local[0].clone();
             self.emit(&track, LyricsState::Found(first));

@@ -6,7 +6,8 @@ use std::rc::Rc;
 use gtk::gio;
 use gtk::glib::BoxedAnyObject;
 use gtk::prelude::*;
-use melatonin_core::model::{Album, AlbumSort, SortDirection};
+use melatonin_core::issues::{BadgeState, album_badge_state};
+use melatonin_core::model::{Album, AlbumKind, AlbumSort, SortDirection};
 use melatonin_service::{ArtworkTarget, Event};
 use melatonin_storage::state_keys;
 
@@ -16,6 +17,25 @@ use crate::ui::nav::Route;
 use crate::ui::router::Page;
 
 const CARD_ART: i32 = 192;
+/// What the filter dropdown offers.
+const FILTERS: [&str; 3] = ["All", "Singles", "Needs attention"];
+
+/// The albums a filter keeps. `issues` maps an album to its number of tag issues.
+fn apply_filter(
+    albums: Vec<Album>,
+    filter: usize,
+    issues: &std::collections::HashMap<melatonin_core::model::AlbumId, u32>,
+) -> Vec<Album> {
+    albums
+        .into_iter()
+        .filter(|a| match filter {
+            1 => a.kind == AlbumKind::Single,
+            2 => issues.contains_key(&a.id),
+            _ => true,
+        })
+        .collect()
+}
+
 const SORTS: [(&str, AlbumSort); 3] = [
     ("Title", AlbumSort::Title),
     ("Artist", AlbumSort::Artist),
@@ -51,7 +71,10 @@ pub fn build(ctx: &Ctx) -> Page {
         .active(dir == SortDirection::Descending)
         .build();
     reverse.add_css_class("flat");
+    let filter_dd = gtk::DropDown::from_strings(&FILTERS);
+    filter_dd.set_tooltip_text(Some("Show only some albums"));
     bar.append(&count);
+    bar.append(&filter_dd);
     bar.append(&dropdown);
     bar.append(&reverse);
 
@@ -101,10 +124,17 @@ pub fn build(ctx: &Ctx) -> Page {
     let refresh = {
         let (ctx, store, count) = (ctx.clone(), store.clone(), count.clone());
         let shown = shown.clone();
+        let filter_dd = filter_dd.clone();
         Rc::new(move |sort: AlbumSort, dir: SortDirection| {
-            let albums = ctx.db.albums(sort, dir).unwrap_or_default();
+            let filter = filter_dd.selected() as usize;
+            let issues = if filter == 2 {
+                ctx.db.album_issue_counts().unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            let albums = apply_filter(ctx.db.albums(sort, dir).unwrap_or_default(), filter, &issues);
             // Skip identical content: replacing the items would reset the scroll position.
-            let fingerprint = fingerprint(&albums, sort, dir);
+            let fingerprint = fingerprint(&albums, sort, dir) ^ ((filter as u64) << 56);
             if shown.get() == fingerprint && store.n_items() as usize == albums.len() {
                 return;
             }
@@ -112,6 +142,7 @@ pub fn build(ctx: &Ctx) -> Page {
             let items: Vec<BoxedAnyObject> = albums.iter().cloned().map(BoxedAnyObject::new).collect();
             store.splice(0, store.n_items(), &items);
             count.set_text(&match albums.len() {
+                0 if filter != 0 => "No albums match this filter.".to_string(),
                 0 => "No albums yet. Add a music folder to get started.".to_string(),
                 1 => "1 album".to_string(),
                 n => format!("{n} albums"),
@@ -139,6 +170,8 @@ pub fn build(ctx: &Ctx) -> Page {
     {
         let f = on_sort.clone();
         dropdown.connect_selected_notify(move |_| f());
+        let f = on_sort.clone();
+        filter_dd.connect_selected_notify(move |_| f());
         let f = on_sort.clone();
         reverse.connect_toggled(move |_| f());
     }
@@ -170,7 +203,16 @@ fn fingerprint(albums: &[Album], sort: AlbumSort, dir: SortDirection) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (sort as u8, dir as u8).hash(&mut h);
     for a in albums {
-        (&a.id, &a.title, &a.artists, a.year, a.unavailable, a.track_count).hash(&mut h);
+        (
+            &a.id,
+            &a.title,
+            &a.artists,
+            a.year,
+            a.unavailable,
+            a.track_count,
+            a.kind.as_str(),
+        )
+            .hash(&mut h);
     }
     h.finish()
 }
@@ -236,7 +278,28 @@ pub fn bind_card(card: &gtk::Box, album: &Album, sep: &str, ctx: &Ctx) {
     title.set_text(&album.title);
     title.set_tooltip_text(Some(&album.title));
     artists.set_text(&album.artists.join(sep));
-    year.set_text(&album.year.map(|y| y.to_string()).unwrap_or_default());
+    let mut bits: Vec<String> = album.year.map(|y| y.to_string()).into_iter().collect();
+    if album.kind == AlbumKind::Single {
+        bits.push("Single".into());
+    }
+    let issues = ctx.db.album_issues(&album.id).unwrap_or_default();
+    let integrity = ctx.db.album_integrity(&album.id).unwrap_or_default();
+    let mut tip: Vec<String> = issues.iter().map(|i| i.detail.clone()).collect();
+    if integrity.failed + integrity.unreadable > 0 {
+        tip.push(format!(
+            "{} track(s) failed the audio check.",
+            integrity.failed + integrity.unreadable
+        ));
+    }
+    if let BadgeState::Warning {
+        tag_issues,
+        integrity_problems,
+    } = album_badge_state(&issues, &integrity)
+    {
+        bits.push(format!("⚠ {}", tag_issues as u32 + integrity_problems));
+    }
+    year.set_text(&bits.join(" · "));
+    year.set_tooltip_text((!tip.is_empty()).then(|| tip.join("\n")).as_deref());
     if album.unavailable {
         card.add_css_class("mel-row-unavailable");
     } else {

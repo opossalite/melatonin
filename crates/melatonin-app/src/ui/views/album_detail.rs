@@ -52,6 +52,9 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
     page.set_margin_start(24);
     page.set_margin_end(24);
     page.append(&header(ctx, &album, &tracks, &sep, items.clone()));
+    if let Some(bar) = problems_bar(ctx, &album, &tracks) {
+        page.append(&bar);
+    }
 
     // ---- track list ----
     let list = gtk::ListBox::new();
@@ -172,6 +175,35 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
     }
 }
 
+/// The info bar of tag issues and failed audio checks (decision D12). `None` when all is well.
+fn problems_bar(ctx: &Ctx, album: &Album, tracks: &[Track]) -> Option<gtk::Widget> {
+    let issues = ctx.db.album_issues(&album.id).unwrap_or_default();
+    let integrity = ctx.db.album_integrity(&album.id).unwrap_or_default();
+    let melatonin_core::issues::BadgeState::Warning { .. } =
+        melatonin_core::issues::album_badge_state(&issues, &integrity)
+    else {
+        return None;
+    };
+    let mut lines: Vec<String> = issues
+        .iter()
+        .filter(|i| i.kind != melatonin_core::issues::IssueKind::ConflictingAlbumTagsInFolder)
+        .map(|i| format!("Tags: {}", i.detail))
+        .collect();
+    if integrity.failed + integrity.unreadable > 0 {
+        lines.push(format!(
+            "Audio: {} track(s) failed the integrity check.",
+            integrity.failed + integrity.unreadable
+        ));
+    }
+    let bar = adw::Banner::new(&lines.join("\n"));
+    bar.set_button_label(Some("Edit tags…"));
+    bar.set_revealed(true);
+    let (ctx, title) = (ctx.clone(), album.title.clone());
+    let paths: Vec<PathBuf> = tracks.iter().filter(|t| t.available).map(|t| t.path.clone()).collect();
+    bar.connect_button_clicked(move |b| crate::ui::tagedit::open(&ctx, b, &title, paths.clone(), None));
+    Some(bar.upcast())
+}
+
 fn header(
     ctx: &Ctx,
     album: &Album,
@@ -242,6 +274,11 @@ fn header(
     open.add_css_class("flat");
     let add_all = gtk::Button::with_label("Add album to playlist…");
     add_all.add_css_class("flat");
+    let edit_tags = gtk::Button::with_label("Edit tags…");
+    edit_tags.add_css_class("flat");
+    let check_audio = gtk::Button::with_label("Check audio integrity");
+    check_audio.add_css_class("flat");
+    check_audio.set_tooltip_text(Some("Verify that the audio of these files is intact"));
     let set_cover = gtk::Button::with_label("Choose cover image…");
     set_cover.add_css_class("flat");
     let reset_cover = gtk::Button::with_label("Use the automatic cover");
@@ -249,6 +286,8 @@ fn header(
     let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
     menu.append(&open);
     menu.append(&add_all);
+    menu.append(&edit_tags);
+    menu.append(&check_audio);
     menu.append(&set_cover);
     menu.append(&reset_cover);
     let pop = gtk::Popover::new();
@@ -261,6 +300,21 @@ fn header(
     info.append(&actions);
     h.append(&info);
 
+    {
+        let (ctx, pop, album) = (ctx.clone(), pop.clone(), album.clone());
+        let paths: Vec<PathBuf> = tracks.iter().filter(|t| t.available).map(|t| t.path.clone()).collect();
+        edit_tags.connect_clicked(move |b| {
+            pop.popdown();
+            crate::ui::tagedit::open(&ctx, b, &album.title, paths.clone(), None);
+        });
+    }
+    {
+        let (ctx, pop, id) = (ctx.clone(), pop.clone(), album.id.clone());
+        check_audio.connect_clicked(move |_| {
+            pop.popdown();
+            ctx.handle.verify(melatonin_service::VerifyCommand::Album(id.clone()));
+        });
+    }
     play.set_sensitive(!items.is_empty());
     shuffle.set_sensitive(!items.is_empty());
     {

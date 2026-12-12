@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use melatonin_core::config::{self, Config, ReplayGainMode};
+use melatonin_core::config::{self, Config, LibraryDef, ReplayGainMode};
 use melatonin_core::fs_safety::AppFs;
 use melatonin_core::theme;
 use melatonin_service::LibraryCommand;
@@ -59,6 +59,33 @@ pub fn parse_list(text: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect()
+}
+
+/// The `libraries` setting as TOML: an array of tables, one per library.
+pub fn libraries_item(libs: &[LibraryDef]) -> toml_edit::Item {
+    let strings = |v: &[PathBuf]| {
+        let mut a = toml_edit::Array::new();
+        for p in v {
+            a.push(p.to_string_lossy().as_ref());
+        }
+        a
+    };
+    let mut tables = toml_edit::ArrayOfTables::new();
+    for l in libs {
+        let mut t = toml_edit::Table::new();
+        t["name"] = toml_edit::value(l.name.as_str());
+        t["roots"] = toml_edit::value(strings(&l.roots));
+        t["profile"] = toml_edit::value(l.profile.as_str());
+        t["playlist_dirs"] = toml_edit::value(strings(&l.playlist_dirs));
+        t["lyrics_dirs"] = toml_edit::value(strings(&l.lyrics_dirs));
+        let mut fp = toml_edit::InlineTable::new();
+        for (dir, name) in &l.folder_profiles {
+            fp.insert(dir.to_string_lossy().as_ref(), name.as_str().into());
+        }
+        t["folder_profiles"] = toml_edit::value(fp);
+        tables.push(t);
+    }
+    toml_edit::Item::ArrayOfTables(tables)
 }
 
 fn array(items: &[String]) -> toml_edit::Item {
@@ -131,6 +158,189 @@ fn spin(
         )
     });
     group.add(&row);
+}
+
+/// Libraries: named sets of music folders, each with a metadata profile (docs/TAGGING_PLAN.md T4.5).
+fn libraries_page(w: &Writer, state: &Shared, dialog: &adw::PreferencesDialog) -> adw::PreferencesPage {
+    let page = adw::PreferencesPage::builder()
+        .title("Libraries")
+        .icon_name("library-symbolic")
+        .build();
+    let group = adw::PreferencesGroup::builder()
+        .title("Libraries")
+        .description(
+            "A library is a set of music folders that share a metadata profile. With none listed, the folders on the \
+             Library page form one library. Profiles are written in the configuration file; see the documented \
+             default_config.toml.",
+        )
+        .build();
+    page.add(&group);
+    let shown: Rc<std::cell::RefCell<Vec<adw::ExpanderRow>>> = Rc::default();
+    let again: Rc<std::cell::RefCell<Option<Callback>>> = Rc::default();
+    let render: Rc<dyn Fn()> = {
+        let (group, shown, state, w, again) = (group.clone(), shown.clone(), state.clone(), w.clone(), again.clone());
+        Rc::new(move || {
+            for r in shown.borrow_mut().drain(..) {
+                group.remove(&r);
+            }
+            let (libs, profiles) = {
+                let s = state.borrow();
+                let mut names = vec![config::DEFAULT_PROFILE.to_owned()];
+                names.extend(
+                    s.config
+                        .profiles
+                        .keys()
+                        .filter(|k| *k != config::DEFAULT_PROFILE)
+                        .cloned(),
+                );
+                (s.config.libraries_resolved(), names)
+            };
+            let explicit = !state.borrow().config.libraries.is_empty();
+            for (i, lib) in libs.iter().enumerate() {
+                let row = adw::ExpanderRow::builder()
+                    .title(gtk::glib::markup_escape_text(&lib.name))
+                    .subtitle(gtk::glib::markup_escape_text(&format!(
+                        "{} folder(s) · profile {}",
+                        lib.roots.len(),
+                        lib.profile
+                    )))
+                    .build();
+                let combo = adw::ComboRow::builder()
+                    .title("Profile")
+                    .model(&gtk::StringList::new(
+                        &profiles.iter().map(String::as_str).collect::<Vec<_>>(),
+                    ))
+                    .selected(profiles.iter().position(|p| *p == lib.profile).unwrap_or(0) as u32)
+                    .build();
+                {
+                    let (w, state, profiles) = (w.clone(), state.clone(), profiles.clone());
+                    combo.connect_selected_notify(move |c| {
+                        let mut libs = state.borrow().config.libraries_resolved();
+                        let Some(name) = profiles.get(c.selected() as usize) else {
+                            return;
+                        };
+                        if libs.get(i).is_some_and(|l| l.profile != *name) {
+                            libs[i].profile = name.clone();
+                            w.set(&["libraries"], libraries_item(&libs));
+                        }
+                    });
+                }
+                row.add_row(&combo);
+                for root in &lib.roots {
+                    row.add_row(
+                        &adw::ActionRow::builder()
+                            .title(gtk::glib::markup_escape_text(&root.to_string_lossy()))
+                            .build(),
+                    );
+                }
+                let add_folder = adw::ButtonRow::builder()
+                    .title("Add a folder to this library…")
+                    .start_icon_name("list-add-symbolic")
+                    .build();
+                {
+                    let (w, state, again) = (w.clone(), state.clone(), again.clone());
+                    add_folder.connect_activated(move |b| {
+                        let chooser = gtk::FileDialog::builder().title("Add a music folder").build();
+                        let (w, state, again) = (w.clone(), state.clone(), again.clone());
+                        chooser.select_folder(
+                            b.root().and_downcast::<gtk::Window>().as_ref(),
+                            gtk::gio::Cancellable::NONE,
+                            move |res| {
+                                if let Ok(file) = res
+                                    && let Some(path) = file.path()
+                                {
+                                    let mut libs = state.borrow().config.libraries_resolved();
+                                    if let Some(l) = libs.get_mut(i) {
+                                        l.roots = roots_with(&l.roots, &path);
+                                    }
+                                    w.set(&["libraries"], libraries_item(&libs));
+                                    if let Some(r) = again.borrow().as_ref() {
+                                        r();
+                                    }
+                                }
+                            },
+                        );
+                    });
+                }
+                row.add_row(&add_folder);
+                if explicit {
+                    let remove = adw::ButtonRow::builder().title("Remove this library").build();
+                    remove.add_css_class("destructive-action");
+                    let (w, state, again) = (w.clone(), state.clone(), again.clone());
+                    remove.connect_activated(move |b| {
+                        let (w, state, again) = (w.clone(), state.clone(), again.clone());
+                        dialogs::confirm(
+                            b,
+                            "Remove this library?",
+                            "Its tracks leave Melatonin. The files stay where they are.",
+                            "Remove",
+                            true,
+                            move || {
+                                let mut libs = state.borrow().config.libraries.clone();
+                                if i < libs.len() {
+                                    libs.remove(i);
+                                }
+                                w.set(&["libraries"], libraries_item(&libs));
+                                if let Some(r) = again.borrow().as_ref() {
+                                    r();
+                                }
+                            },
+                        );
+                    });
+                    row.add_row(&remove);
+                }
+                group.add(&row);
+                shown.borrow_mut().push(row);
+            }
+            let unknown = state.borrow().config.unknown_profiles();
+            if !unknown.is_empty() {
+                group.set_description(Some(&format!(
+                    "These profiles are not defined, so the default profile is used instead: {}.",
+                    unknown.join(", ")
+                )));
+            }
+        })
+    };
+    *again.borrow_mut() = Some(render.clone());
+    render();
+    let add = adw::ButtonRow::builder()
+        .title("Add a library…")
+        .start_icon_name("list-add-symbolic")
+        .build();
+    {
+        let (w, state, again, dialog) = (w.clone(), state.clone(), again.clone(), dialog.clone());
+        add.connect_activated(move |_| {
+            let (w, state, again, dialog2) = (w.clone(), state.clone(), again.clone(), dialog.clone());
+            dialogs::ask_text(&dialog, "New library", "", "Choose folder…", move |name| {
+                let chooser = gtk::FileDialog::builder()
+                    .title("Choose the library's music folder")
+                    .build();
+                let (w, state, again) = (w.clone(), state.clone(), again.clone());
+                chooser.select_folder(
+                    dialog2.root().and_downcast::<gtk::Window>().as_ref(),
+                    gtk::gio::Cancellable::NONE,
+                    move |res| {
+                        if let Ok(file) = res
+                            && let Some(path) = file.path()
+                        {
+                            let mut libs = state.borrow().config.libraries_resolved();
+                            libs.push(LibraryDef {
+                                name: name.clone(),
+                                roots: vec![path],
+                                ..Default::default()
+                            });
+                            w.set(&["libraries"], libraries_item(&libs));
+                            if let Some(r) = again.borrow().as_ref() {
+                                r();
+                            }
+                        }
+                    },
+                );
+            });
+        });
+    }
+    group.add(&add);
+    page
 }
 
 fn add_music_folder(w: &Writer, state: &Shared, window: Option<&gtk::Window>, after: Rc<dyn Fn()>) {
@@ -303,6 +513,9 @@ pub fn show(ctx: &Ctx, state: Shared, reloader: Rc<Reloader>, toast: Rc<dyn Fn(&
         page.add(&g);
     }
     dialog.add(&page);
+
+    // ---- Libraries ----
+    dialog.add(&libraries_page(&w, &state, &dialog));
 
     // ---- Playback ----
     let page = adw::PreferencesPage::builder()
@@ -654,5 +867,27 @@ mod tests {
     fn provider_lists_ignore_blanks() {
         assert_eq!(parse_list(" lrcmux, ,lyrics_ovh ,"), ["lrcmux", "lyrics_ovh"]);
         assert!(parse_list("").is_empty());
+    }
+
+    #[test]
+    fn libraries_round_trip_through_toml() {
+        let libs = vec![
+            LibraryDef {
+                name: "Main".into(),
+                roots: vec!["/m".into(), "/n".into()],
+                profile: "jazz".into(),
+                folder_profiles: [("/m/Classical".into(), "classical".to_string())].into(),
+                ..Default::default()
+            },
+            LibraryDef {
+                name: "Other".into(),
+                roots: vec!["/o".into()],
+                ..Default::default()
+            },
+        ];
+        let mut doc = toml_edit::DocumentMut::new();
+        doc["libraries"] = libraries_item(&libs);
+        let back: Config = toml::from_str(&doc.to_string()).unwrap();
+        assert_eq!(back.libraries, libs, "{doc}");
     }
 }

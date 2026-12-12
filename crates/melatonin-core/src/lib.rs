@@ -8,13 +8,16 @@
 
 pub mod artwork;
 pub mod config;
+pub mod edit_session;
 pub mod fs_safety;
 pub mod grouping;
 pub mod issues;
 pub mod lyrics;
 pub mod m3u;
 pub mod model;
+pub mod numbering;
 pub mod paths;
+pub mod profile;
 pub mod queue;
 pub mod replaygain;
 pub mod search;

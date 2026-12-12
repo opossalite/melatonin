@@ -26,6 +26,7 @@ mod router;
 mod search;
 mod settings;
 mod spectrum;
+mod tagedit;
 mod views;
 mod waveform;
 mod window;

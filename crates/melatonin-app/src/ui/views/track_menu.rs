@@ -78,6 +78,32 @@ pub fn popup(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, at: Option<(f64, f64)>, 
         };
         add(label, run);
     }
+    {
+        // The track's album siblings are opened too, so numbering has the whole album to work with.
+        let (ctx2, path, anchor2) = (ctx.clone(), menu.path.clone(), anchor.clone());
+        add(
+            "Edit tags…",
+            Rc::new(move || {
+                let siblings = ctx2
+                    .db
+                    .track_by_path(&path)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.album_id)
+                    .and_then(|id| ctx2.db.album_tracks(&id).ok())
+                    .map(|v| {
+                        v.into_iter()
+                            .filter(|t| t.available)
+                            .map(|t| t.path)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| v.contains(&path))
+                    .unwrap_or_else(|| vec![path.clone()]);
+                let title = melatonin_core::model::file_stem_lossy(&path);
+                crate::ui::tagedit::open(&ctx2, &anchor2, &title, siblings, Some(path.clone()));
+            }),
+        );
+    }
     for (label, run) in menu.extra {
         add(label, run);
     }

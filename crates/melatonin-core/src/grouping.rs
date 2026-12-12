@@ -73,6 +73,12 @@ impl Default for SinglesRules {
 pub struct GroupingOptions {
     pub compilation_artist: String,
     pub singles: SinglesRules,
+    /// Extra signature fields (docs/TAGGING_PLAN.md D11): for each, the upper-cased raw tag keys that
+    /// hold it. Tracks only group together when these values (folded) match too.
+    pub extra_signature: Vec<Vec<String>>,
+    /// Added to every group key, so the same album in two profiles gets two ids. Empty for the
+    /// default profile, which keeps today's ids.
+    pub key_salt: String,
 }
 
 impl Default for GroupingOptions {
@@ -80,6 +86,8 @@ impl Default for GroupingOptions {
         Self {
             compilation_artist: "Various Artists".into(),
             singles: SinglesRules::default(),
+            extra_signature: vec![],
+            key_salt: String::new(),
         }
     }
 }
@@ -91,6 +99,22 @@ const RELEASE_TYPE_KEYS: [&str; 4] = [
     "TXXX:MUSICBRAINZ ALBUM TYPE",
     "----:COM.APPLE.ITUNES:MUSICBRAINZ ALBUM TYPE",
 ];
+
+/// The folded values of the extra signature fields, as a key suffix (empty by default, so default
+/// grouping keys and album ids are unchanged).
+fn extra_signature_key(meta: &TrackMeta, opts: &GroupingOptions) -> String {
+    let mut out = String::new();
+    for keys in &opts.extra_signature {
+        let value = keys
+            .iter()
+            .find_map(|k| meta.raw_tags.get(k).and_then(|v| v.first()))
+            .map(|v| fold(v))
+            .unwrap_or_default();
+        out.push_str("\u{1e}x:");
+        out.push_str(&value);
+    }
+    out
+}
 
 fn has_release_type(meta: &TrackMeta, wanted: &[String]) -> bool {
     RELEASE_TYPE_KEYS
@@ -215,8 +239,17 @@ pub fn group_albums(inputs: &[GroupInput<'_>], opts: &GroupingOptions) -> Vec<Al
     for (i, p) in prepared.iter().enumerate() {
         let key = match &p.title_key {
             _ if p.single => format!("single:{}", p.input.path.to_string_lossy()),
-            Some(t) => format!("t:{t}\u{1e}a:{}", p.artist_key),
+            Some(t) => format!(
+                "t:{t}\u{1e}a:{}{}",
+                p.artist_key,
+                extra_signature_key(p.input.meta, opts)
+            ),
             None => format!("dir:{}", p.dir.to_string_lossy()),
+        };
+        let key = if opts.key_salt.is_empty() {
+            key
+        } else {
+            format!("{key}\u{1e}p:{}", opts.key_salt)
         };
         candidates.entry(key).or_default().push(i);
     }
@@ -884,5 +917,44 @@ mod tests {
             group_albums(&inputs, &GroupingOptions::default())[0].kind,
             AlbumKind::Album
         );
+    }
+
+    #[test]
+    fn a_custom_signature_splits_releases_that_differ_in_an_extra_field() {
+        let mut metas: Vec<TrackMeta> = [
+            t("/m/a/1.flac", "Album", &["X"], 1),
+            t("/m/b/1.flac", "Album", &["X"], 1),
+        ]
+        .iter()
+        .map(meta)
+        .collect();
+        metas[0].raw_tags.insert("TDRC".into(), vec!["1999".into()]);
+        metas[1].raw_tags.insert("TDRC".into(), vec!["2010".into()]);
+        let paths = [PathBuf::from("/m/a/1.flac"), PathBuf::from("/m/b/1.flac")];
+        let inputs: Vec<GroupInput> = (0..2)
+            .map(|i| GroupInput {
+                track_id: i as i64,
+                path: &paths[i],
+                meta: &metas[i],
+            })
+            .collect();
+        // The default signature merges them (the same title and artist, no collision) ...
+        // ... but they are in different folders with the same track number: that is a collision split,
+        // so use the same folder to isolate the signature.
+        let paths2 = [PathBuf::from("/m/a/1.flac"), PathBuf::from("/m/a/2.flac")];
+        let inputs2: Vec<GroupInput> = (0..2)
+            .map(|i| GroupInput {
+                track_id: i as i64,
+                path: &paths2[i],
+                meta: &metas[i],
+            })
+            .collect();
+        assert_eq!(group_albums(&inputs2, &GroupingOptions::default()).len(), 1);
+        let opts = GroupingOptions {
+            extra_signature: vec![vec!["TDRC".into()]],
+            ..Default::default()
+        };
+        assert_eq!(group_albums(&inputs2, &opts).len(), 2);
+        let _ = inputs;
     }
 }

@@ -8,12 +8,14 @@
 //! `default_config.toml` (embedded) is the single documented source of defaults, printed
 //! by `melatonin --print-default-config`. A unit test guarantees it matches `Config::default()`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::fs_safety::AppFs;
 use crate::paths::AppPaths;
+pub use crate::profile::Profile;
 
 pub const DEFAULT_CONFIG_TOML: &str = include_str!("../default_config.toml");
 
@@ -28,6 +30,155 @@ pub struct Config {
     pub spectrum: SpectrumConfig,
     pub tag_editor: TagEditorConfig,
     pub verification: VerificationConfig,
+    /// Named sets of music folders, each with a metadata profile (docs/TAGGING_PLAN.md D7). Empty:
+    /// `library.roots` is used as one library called "Library".
+    pub libraries: Vec<LibraryDef>,
+    /// Metadata profiles by name. `default` exists even when not listed here.
+    pub profiles: BTreeMap<String, Profile>,
+}
+
+/// One library: music folders that share a metadata profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LibraryDef {
+    pub name: String,
+    pub roots: Vec<PathBuf>,
+    /// Name of a profile in `[profiles]` (or `default`).
+    pub profile: String,
+    /// Extra playlist folders of this library (never created automatically).
+    pub playlist_dirs: Vec<PathBuf>,
+    /// Extra lyrics folders of this library (never created automatically).
+    pub lyrics_dirs: Vec<PathBuf>,
+    /// Sub-folders that use another profile (the longest matching folder wins).
+    pub folder_profiles: BTreeMap<PathBuf, String>,
+}
+
+impl Default for LibraryDef {
+    fn default() -> Self {
+        Self {
+            name: "Library".into(),
+            roots: vec![],
+            profile: DEFAULT_PROFILE.into(),
+            playlist_dirs: vec![],
+            lyrics_dirs: vec![],
+            folder_profiles: BTreeMap::new(),
+        }
+    }
+}
+
+pub const DEFAULT_PROFILE: &str = "default";
+
+impl Config {
+    /// The libraries: `libraries`, or one synthesised from `library.roots`.
+    pub fn libraries_resolved(&self) -> Vec<LibraryDef> {
+        if self.libraries.is_empty() {
+            vec![LibraryDef {
+                roots: self.library.roots.clone(),
+                ..LibraryDef::default()
+            }]
+        } else {
+            self.libraries.clone()
+        }
+    }
+
+    /// Every music folder of every library, `~` expanded, without duplicates.
+    pub fn all_roots(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for lib in self.libraries_resolved() {
+            for r in lib.roots {
+                let r = expand_tilde(&r);
+                if !out.contains(&r) {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
+
+    /// The lyrics folders of the library that holds `track`, `~` expanded.
+    pub fn lyrics_dirs_for(&self, track: &Path) -> Vec<PathBuf> {
+        self.libraries_resolved()
+            .into_iter()
+            .filter(|l| l.roots.iter().any(|r| track.starts_with(expand_tilde(r))))
+            .flat_map(|l| l.lyrics_dirs)
+            .map(|d| expand_tilde(&d))
+            .collect()
+    }
+
+    /// Every library's extra playlist folders, `~` expanded.
+    pub fn library_playlist_dirs(&self) -> Vec<PathBuf> {
+        self.libraries_resolved()
+            .into_iter()
+            .flat_map(|l| l.playlist_dirs)
+            .map(|d| expand_tilde(&d))
+            .collect()
+    }
+
+    /// The profile called `name`; an unknown name gives the `default` profile.
+    pub fn profile_named(&self, name: &str) -> Profile {
+        self.profiles
+            .get(name)
+            .or_else(|| self.profiles.get(DEFAULT_PROFILE))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Name of the profile for a file: the longest matching `folder_profiles` entry of its library,
+    /// else the library's profile, else `default`. An unknown name falls back to `default`.
+    pub fn profile_name_for(&self, path: &Path) -> String {
+        let mut best: Option<(usize, String)> = None;
+        let mut library_profile: Option<String> = None;
+        for lib in self.libraries_resolved() {
+            let roots: Vec<PathBuf> = lib.roots.iter().map(|r| expand_tilde(r)).collect();
+            let Some(root_len) = roots
+                .iter()
+                .filter(|r| path.starts_with(r))
+                .map(|r| r.as_os_str().len())
+                .max()
+            else {
+                continue;
+            };
+            if library_profile.is_none() {
+                library_profile = Some(lib.profile.clone());
+            }
+            for (dir, profile) in &lib.folder_profiles {
+                let dir = expand_tilde(dir);
+                if path.starts_with(&dir) {
+                    let len = dir.as_os_str().len();
+                    if best.as_ref().is_none_or(|(l, _)| len > *l) && len >= root_len.min(len) {
+                        best = Some((len, profile.clone()));
+                    }
+                }
+            }
+        }
+        let name = best
+            .map(|(_, n)| n)
+            .or(library_profile)
+            .unwrap_or_else(|| DEFAULT_PROFILE.into());
+        if name == DEFAULT_PROFILE || self.profiles.contains_key(&name) {
+            name
+        } else {
+            DEFAULT_PROFILE.into()
+        }
+    }
+
+    /// The profile for a file (see [`Self::profile_name_for`]).
+    pub fn profile_for(&self, path: &Path) -> Profile {
+        self.profile_named(&self.profile_name_for(path))
+    }
+
+    /// Profile names used by libraries that are not defined (they fall back to `default`).
+    pub fn unknown_profiles(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for lib in self.libraries_resolved() {
+            for n in std::iter::once(&lib.profile).chain(lib.folder_profiles.values()) {
+                if n != DEFAULT_PROFILE && !self.profiles.contains_key(n) && !out.contains(n) {
+                    out.push(n.clone());
+                }
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,14 +195,6 @@ pub struct LibraryConfig {
     pub compilation_artist: String,
     pub cover_names: Vec<String>,
     pub cover_extensions: Vec<String>,
-    /// Make every track without an ALBUM tag a single, instead of grouping it with its folder.
-    pub untagged_as_single: bool,
-    /// Untagged tracks in a folder that holds two or more different ALBUM values become singles.
-    pub conflicting_album_tags_make_singles: bool,
-    /// Untagged tracks in a folder with one of these names (case ignored) become singles.
-    pub singles_folder_names: Vec<String>,
-    /// A group whose tracks all have a release type containing one of these is a single.
-    pub single_release_types: Vec<String>,
 }
 
 /// Tag editor settings (docs/TAGGING_PLAN.md D3).
@@ -222,25 +365,6 @@ impl Default for LibraryConfig {
                 "gif".into(),
                 "bmp".into(),
             ],
-            untagged_as_single: false,
-            conflicting_album_tags_make_singles: true,
-            singles_folder_names: ["singles", "single", "misc", "loose"].map(String::from).to_vec(),
-            single_release_types: vec!["single".into()],
-        }
-    }
-}
-
-impl LibraryConfig {
-    /// The album grouping rules these settings describe.
-    pub fn grouping_options(&self) -> crate::grouping::GroupingOptions {
-        crate::grouping::GroupingOptions {
-            compilation_artist: self.compilation_artist.clone(),
-            singles: crate::grouping::SinglesRules {
-                untagged_as_single: self.untagged_as_single,
-                conflicting_album_tags_make_singles: self.conflicting_album_tags_make_singles,
-                folder_names: self.singles_folder_names.clone(),
-                release_types: self.single_release_types.clone(),
-            },
         }
     }
 }
@@ -508,6 +632,63 @@ pub fn remove_override(fs: &AppFs, paths: &AppPaths, key_path: &[&str]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(s: &str) -> Config {
+        toml::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn the_old_config_with_only_roots_is_one_library() {
+        let c = parse("[library]\nroots = [\"/m\"]\n");
+        let libs = c.libraries_resolved();
+        assert_eq!(libs.len(), 1);
+        assert_eq!(
+            (libs[0].name.as_str(), libs[0].profile.as_str()),
+            ("Library", "default")
+        );
+        assert_eq!(c.all_roots(), [PathBuf::from("/m")]);
+        assert_eq!(c.profile_name_for(Path::new("/m/a.flac")), "default");
+    }
+
+    #[test]
+    fn libraries_and_nested_folder_profiles() {
+        let c = parse(
+            r#"
+[profiles.classical.grouping]
+untagged = "single"
+[profiles.jazz]
+[[libraries]]
+name = "Main"
+roots = ["/m"]
+profile = "jazz"
+folder_profiles = { "/m/Classical" = "classical", "/m/Classical/Odd" = "jazz" }
+[[libraries]]
+name = "Other"
+roots = ["/o"]
+"#,
+        );
+        assert_eq!(c.all_roots(), [PathBuf::from("/m"), PathBuf::from("/o")]);
+        assert_eq!(c.profile_name_for(Path::new("/m/x/a.flac")), "jazz");
+        assert_eq!(c.profile_name_for(Path::new("/m/Classical/a.flac")), "classical");
+        assert_eq!(
+            c.profile_name_for(Path::new("/m/Classical/Odd/a.flac")),
+            "jazz",
+            "the longest folder wins"
+        );
+        assert_eq!(c.profile_name_for(Path::new("/o/a.flac")), "default");
+        assert_eq!(c.profile_name_for(Path::new("/elsewhere/a.flac")), "default");
+        assert_eq!(
+            c.profile_for(Path::new("/m/Classical/a.flac")).grouping.untagged,
+            crate::profile::UntaggedMode::Single
+        );
+    }
+
+    #[test]
+    fn an_unknown_profile_falls_back_to_default_and_is_reported() {
+        let c = parse("[[libraries]]\nroots = [\"/m\"]\nprofile = \"nope\"\n");
+        assert_eq!(c.profile_name_for(Path::new("/m/a.flac")), "default");
+        assert_eq!(c.unknown_profiles(), ["nope"]);
+    }
 
     #[test]
     fn embedded_default_matches_struct_default() {

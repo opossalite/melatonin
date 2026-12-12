@@ -281,12 +281,7 @@ impl ServiceHandle {
 
 /// The music folders the tag editor may write in (and nothing else).
 fn library_roots(config: &Config) -> Vec<PathBuf> {
-    config
-        .library
-        .roots
-        .iter()
-        .map(|p| melatonin_core::config::expand_tilde(p))
-        .collect()
+    config.all_roots()
 }
 
 /// GStreamer queries are thread-safe, so the UI reads the engine directly.

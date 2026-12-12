@@ -102,6 +102,17 @@ pub fn resolve_local(track: &Path, override_file: Option<&Path>, prefer_synced: 
 /// Every local source that has lyrics, the one `resolve_local` would use first. A synced primary
 /// carries the plain text of another local source as its `plain` version.
 pub fn resolve_local_all(track: &Path, override_file: Option<&Path>, prefer_synced: bool) -> Vec<FoundLyrics> {
+    resolve_local_all_in(track, override_file, prefer_synced, &[])
+}
+
+/// Like [`resolve_local_all`], and also looks for `<track name>.lrc/.txt` in `extra_dirs` (a library's
+/// lyrics folders), after the file next to the track.
+pub fn resolve_local_all_in(
+    track: &Path,
+    override_file: Option<&Path>,
+    prefer_synced: bool,
+    extra_dirs: &[std::path::PathBuf],
+) -> Vec<FoundLyrics> {
     if let Some(f) = override_file
         && let Ok(text) = std::fs::read_to_string(f)
     {
@@ -119,8 +130,15 @@ pub fn resolve_local_all(track: &Path, override_file: Option<&Path>, prefer_sync
             plain: None,
         });
     }
-    for ext in ["lrc", "txt"] {
-        let p = track.with_extension(ext);
+    let mut candidates: Vec<std::path::PathBuf> = ["lrc", "txt"].iter().map(|e| track.with_extension(e)).collect();
+    if let Some(name) = track.file_name() {
+        for dir in extra_dirs {
+            for ext in ["lrc", "txt"] {
+                candidates.push(dir.join(name).with_extension(ext));
+            }
+        }
+    }
+    for p in candidates {
         if let Ok(text) = std::fs::read_to_string(&p) {
             found.push(FoundLyrics {
                 lyrics: parse_lrc(&text),
@@ -311,5 +329,23 @@ mod tests {
         };
         cache.put(&q, &f);
         assert_eq!(cache.get(&q), Some(f));
+    }
+
+    #[test]
+    fn a_librarys_lyrics_folder_is_searched_after_the_track_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (music, lyrics) = (dir.path().join("music"), dir.path().join("lyrics"));
+        std::fs::create_dir_all(&music).unwrap();
+        std::fs::create_dir_all(&lyrics).unwrap();
+        let track = music.join("a.flac");
+        std::fs::write(lyrics.join("a.lrc"), "[00:01.00]from the lyrics folder").unwrap();
+        assert!(resolve_local_all(&track, None, true).is_empty());
+        let found = resolve_local_all_in(&track, None, true, std::slice::from_ref(&lyrics));
+        assert_eq!(found.len(), 1);
+        assert!(matches!(&found[0].source, LyricsSource::LocalFile(p) if p == &lyrics.join("a.lrc")));
+        // A file next to the track wins.
+        std::fs::write(music.join("a.lrc"), "[00:01.00]next to it").unwrap();
+        let found = resolve_local_all_in(&track, None, true, &[lyrics]);
+        assert!(matches!(&found[0].source, LyricsSource::LocalFile(p) if p == &music.join("a.lrc")));
     }
 }

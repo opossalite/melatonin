@@ -11,10 +11,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select, tick};
-use melatonin_core::config::{Config, expand_tilde};
+use melatonin_core::config::Config;
 use melatonin_core::fs_safety::AppFs;
 use melatonin_core::paths::AppPaths;
-use melatonin_library::regroup::regroup_library;
+use melatonin_library::regroup::regroup_library_with_profiles;
 use melatonin_library::scanner::{ScanEvent, ScanOptions, rescan_paths, rescan_paths_forced, scan_root};
 use melatonin_library::watch::{FsChange, FsWatcher, WatchError};
 use melatonin_storage::{Db, RootRow};
@@ -143,7 +143,7 @@ impl Worker {
     }
 
     fn configured_roots(&self) -> Vec<PathBuf> {
-        self.config.library.roots.iter().map(|p| expand_tilde(p)).collect()
+        self.config.all_roots()
     }
 
     fn run(&mut self, rx: &Receiver<LibraryCommand>, shutdown: &Receiver<()>) {
@@ -191,7 +191,9 @@ impl Worker {
                 self.sink.send(Event::ScanFinished);
             }
             LibraryCommand::ConfigChanged(cfg) => {
-                let roots_changed = cfg.library != self.config.library;
+                let roots_changed = cfg.library != self.config.library
+                    || cfg.libraries != self.config.libraries
+                    || cfg.profiles != self.config.profiles;
                 self.config = *cfg;
                 if roots_changed {
                     self.handle(LibraryCommand::RescanAll);
@@ -203,7 +205,7 @@ impl Worker {
                     if mine.is_empty() {
                         continue;
                     }
-                    let opts = ScanOptions::from_config(&self.config.library, &row.path);
+                    let opts = ScanOptions::from_config(&self.config.library, &self.config.all_roots(), &row.path);
                     match rescan_paths_forced(&mut self.db, &row, &mine, &opts, true) {
                         Ok(_) => self.schedule_regroup(),
                         Err(e) => tracing::error!("updating saved files failed: {e}"),
@@ -305,7 +307,7 @@ impl Worker {
 
     fn scan_root_inner(&mut self, root: &PathBuf) {
         let Some(row) = self.root_row(root) else { return };
-        let opts = ScanOptions::from_config(&self.config.library, root);
+        let opts = ScanOptions::from_config(&self.config.library, &self.config.all_roots(), root);
         let sink = self.sink.clone();
         let mut playlist_dirs = Vec::new();
         let res = scan_root(&mut self.db, &row, &opts, &self.cancel, |ev| match ev {
@@ -345,7 +347,7 @@ impl Worker {
                     if mine.is_empty() {
                         continue;
                     }
-                    let opts = ScanOptions::from_config(&self.config.library, &row.path);
+                    let opts = ScanOptions::from_config(&self.config.library, &self.config.all_roots(), &row.path);
                     match rescan_paths(&mut self.db, &row, &mine, &opts) {
                         Ok(s) if s.changed() => self.schedule_regroup(),
                         Ok(_) => {}
@@ -390,8 +392,7 @@ impl Worker {
 
     fn regroup(&mut self) {
         self.regroup_due = None;
-        let opts = self.config.library.grouping_options();
-        match regroup_library(&mut self.db, &opts) {
+        match regroup_library_with_profiles(&mut self.db, &self.config) {
             Ok(n) => {
                 tracing::info!(albums = n, "library regrouped");
                 self.sink.send(Event::LibraryChanged);

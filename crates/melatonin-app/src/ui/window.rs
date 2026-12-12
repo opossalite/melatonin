@@ -596,6 +596,14 @@ pub fn build(
                 ev @ (Event::Waveform { .. } | Event::Devices(_)) => playbar.on_event(&ev),
                 Event::PlaylistRenamed { old, new } => router.follow_rename(&old, &new),
                 Event::Toast(t) => toasts.add_toast(adw::Toast::new(&t)),
+                Event::VerifyFinished {
+                    checked,
+                    problems,
+                    manual: true,
+                } => toasts.add_toast(adw::Toast::new(&match problems {
+                    0 => format!("Audio check finished: {checked} file(s), no problems."),
+                    n => format!("Audio check finished: {n} of {checked} file(s) have problems."),
+                })),
                 Event::ScanProgress { seen, .. } => tracing::debug!(seen, "scanning"),
                 _ => {}
             }
