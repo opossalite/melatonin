@@ -299,7 +299,8 @@ fn node_card(ctx: &Ctx, n: &PlaylistNode, index: usize) -> gtk::FlowBoxChild {
     let sub = gtk::Label::new(Some(&sub_text));
     sub.add_css_class("mel-dim");
     for l in [&name, &sub] {
-        l.set_xalign(0.0);
+        l.set_xalign(0.5);
+        l.set_justify(gtk::Justification::Center);
         l.set_ellipsize(gtk::pango::EllipsizeMode::End);
         l.set_max_width_chars(1);
         l.set_hexpand(true);

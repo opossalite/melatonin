@@ -12,6 +12,7 @@ use melatonin_core::queue::QueueEntry;
 use melatonin_service::{Event, PlayerCommand};
 
 use super::table::{Table, TableOpts, TableRow};
+use super::track_menu::TrackMenu;
 use crate::ui::ctx::Ctx;
 use crate::ui::nav::Route;
 use crate::ui::router::Page;
@@ -70,6 +71,28 @@ pub fn build(ctx: &Ctx) -> Page {
                     }
                 })
             },
+            menu: {
+                let ctx = ctx.clone();
+                Rc::new(move |row| {
+                    let entry = ctx.queue.borrow().0.iter().find(|e| e.id == row.key).cloned()?;
+                    let album = ctx
+                        .db
+                        .track_by_path(&entry.path)
+                        .ok()
+                        .flatten()
+                        .and_then(|t| t.album_id);
+                    let (remove_ctx, id) = (ctx.clone(), entry.id);
+                    Some(TrackMenu {
+                        path: entry.path,
+                        source: entry.source,
+                        album,
+                        extra: vec![(
+                            "Remove from queue",
+                            Rc::new(move || remove_ctx.handle.player(PlayerCommand::Remove(id))) as Rc<dyn Fn()>,
+                        )],
+                    })
+                })
+            },
         },
     );
 
@@ -88,6 +111,7 @@ pub fn build(ctx: &Ctx) -> Page {
     count.set_valign(gtk::Align::End);
     let clear = gtk::Button::with_label("Clear queue");
     clear.add_css_class("flat");
+    clear.set_valign(gtk::Align::Center);
     {
         let ctx = ctx.clone();
         clear.connect_clicked(move |_| ctx.handle.player(PlayerCommand::Clear));
@@ -96,6 +120,7 @@ pub fn build(ctx: &Ctx) -> Page {
         .label("Stop after this track")
         .tooltip_text("Stop when the playing track ends")
         .css_classes(["flat"])
+        .valign(gtk::Align::Center)
         .build();
     let syncing = Rc::new(std::cell::Cell::new(false));
     {

@@ -138,7 +138,7 @@ impl Worker {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
         let mut key = path.as_os_str().as_encoded_bytes().to_vec();
-        key.extend_from_slice(format!("\0{}\0{mtime}\0{DEFAULT_BUCKETS}", meta.len()).as_bytes());
+        key.extend_from_slice(format!("\0{}\0{mtime}\0{DEFAULT_BUCKETS}\0rms2", meta.len()).as_bytes());
         Some(
             self.paths
                 .waveform_cache_dir()

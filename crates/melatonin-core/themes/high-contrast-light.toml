@@ -1,0 +1,38 @@
+# Built-in theme: Maximum contrast on white.
+[meta]
+name = "High Contrast Light"
+variant = "light"
+
+[colors]
+window_bg = "#ffffff"
+sidebar_bg = "#ffffff"
+content_bg = "#ffffff"
+nowplaying_bg = "#ffffff"
+playbar_bg = "#ffffff"
+topbar_bg = "#ffffff"
+card_bg = "#f0f0f0"
+card_hover_bg = "#dcdcdc"
+popover_bg = "#ffffff"
+text = "#000000"
+text_secondary = "#1f1f1f"
+text_disabled = "#6b6b6b"
+accent = "#0033cc"
+accent_hover = "#0049ff"
+on_accent = "#ffffff"
+border = "#00000022"
+hover = "#00000012"
+selection = "#0033cc44"
+playing = "#0033cc"
+error = "#b00020"
+warning = "#8a5a00"
+success = "#006b2e"
+
+[spectrum]
+background = "#ffffff"
+gradient = ["#0033cc", "#006b2e", "#8a5a00", "#000000"]
+peak = "#000000"
+grid = "#00000012"
+labels = "#1f1f1f"
+waveform_played = "#0033cc"
+waveform_unplayed = "#b0b0b0"
+waveform_cursor = "#000000"

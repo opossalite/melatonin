@@ -455,6 +455,28 @@ pub fn show(ctx: &Ctx, state: Shared, reloader: Rc<Reloader>, toast: Rc<dyn Fn(&
         cfg.interface.show_spectrum,
         &["interface", "show_spectrum"],
     );
+    for (title, subtitle, on, key) in [
+        (
+            "Show the cover in the side panel",
+            "The now-playing panel on the right.",
+            cfg.interface.now_playing_show_cover,
+            &["interface", "now_playing_show_cover"],
+        ),
+        (
+            "Show title and artists in the side panel",
+            "",
+            cfg.interface.now_playing_show_title,
+            &["interface", "now_playing_show_title"],
+        ),
+        (
+            "Show technical details in the side panel",
+            "Format, sample rate, bit depth, bitrate, length and ReplayGain.",
+            cfg.interface.now_playing_show_tech,
+            &["interface", "now_playing_show_tech"],
+        ),
+    ] {
+        switch(&g, &w, title, subtitle, on, key);
+    }
     spin(
         &g,
         &w,

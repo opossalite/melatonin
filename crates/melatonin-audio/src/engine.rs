@@ -108,6 +108,9 @@ struct Inner {
     current: Mutex<Option<PathBuf>>,
     /// Group id of the last announced stream; playbin may post STREAM_START more than once per stream.
     last_group: Mutex<Option<gst::GroupId>>,
+    /// Set while the pipeline re-prerolls the *same* file (settings or device change): the STREAM_START
+    /// that follows must not be announced as a new track.
+    restarting: AtomicBool,
     settings: Mutex<EngineSettings>,
     device_id: Mutex<String>,
     watcher: Mutex<Option<DeviceWatcher>>,
@@ -155,6 +158,7 @@ impl Engine {
             queued: Mutex::new(None),
             current: Mutex::new(None),
             last_group: Mutex::new(None),
+            restarting: AtomicBool::new(false),
             settings: Mutex::new(settings),
             device_id: Mutex::new(device_id.to_string()),
             watcher: Mutex::new(DeviceWatcher::start()),
@@ -197,6 +201,7 @@ impl Engine {
         *i.next.lock() = None;
         *i.queued.lock() = None;
         *i.last_group.lock() = None;
+        i.restarting.store(false, Ordering::SeqCst);
         *i.current.lock() = Some(path.to_path_buf());
         i.tap.clear();
         let uri = path_to_uri(path)?;
@@ -239,6 +244,7 @@ impl Engine {
         let i = &self.inner;
         *i.next.lock() = None;
         *i.queued.lock() = None;
+        i.restarting.store(false, Ordering::SeqCst);
         let _ = i.playbin.set_state(gst::State::Ready);
         i.tap.clear();
         let _ = i.events.send(EngineEvent::StateChanged(PlayState::Stopped));
@@ -572,6 +578,18 @@ impl Inner {
             .map_err(|e| EngineError::Gst(e.to_string()))?;
         self.configure_pipeline()?;
         if self.current.lock().is_some() && matches!(state, gst::State::Playing | gst::State::Paused) {
+            // about-to-finish may already have pointed playbin at the next file: go back to the current
+            // one (the position we restore belongs to it) and let the next file be queued again.
+            if let Some(queued) = self.queued.lock().take() {
+                *self.next.lock() = Some(queued);
+            }
+            if let Some(cur) = self.current.lock().clone()
+                && let Ok(uri) = path_to_uri(&cur)
+            {
+                self.playbin.set_property("uri", &uri);
+            }
+            // The re-preroll posts a STREAM_START with a new group id for the same file.
+            self.restarting.store(true, Ordering::SeqCst);
             self.playbin
                 .set_state(gst::State::Paused)
                 .map_err(|e| EngineError::Gst(e.to_string()))?;
@@ -654,6 +672,14 @@ impl Inner {
             }
             MessageView::StreamStart(ss) => {
                 let group = ss.group_id();
+                if self.restarting.swap(false, Ordering::SeqCst) {
+                    // Same file re-prerolled after a settings/device change: not a new track.
+                    *self.last_group.lock() = group;
+                    let _ = self.events.send(EngineEvent::DurationChanged(
+                        self.playbin.query_duration::<gst::ClockTime>().map(|d| d.mseconds()),
+                    ));
+                    return;
+                }
                 {
                     let mut last = self.last_group.lock();
                     if self.queued.lock().is_none() && group.is_some() && *last == group {

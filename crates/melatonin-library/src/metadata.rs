@@ -8,7 +8,7 @@ use lofty::config::{ParseOptions, ParsingMode};
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::prelude::{Accessor, ItemKey};
 use lofty::tag::Tag;
-use melatonin_core::model::{AudioProperties, ReplayGainInfo, TrackMeta};
+use melatonin_core::model::{AudioProperties, DurationSource, ReplayGainInfo, TrackMeta};
 use melatonin_core::text::split_multi;
 
 /// Audio file extensions the scanner considers. Everything GStreamer can decode is
@@ -63,6 +63,7 @@ pub fn read_track_meta(path: &Path, split_separators: &[String]) -> Result<Track
             channels: props.channels(),
             bitrate_kbps: props.audio_bitrate().or(props.overall_bitrate()),
             codec: Some(format!("{:?}", tagged.file_type())),
+            duration_source: Some(DurationSource::Reader),
         },
         ..Default::default()
     };
@@ -79,6 +80,13 @@ pub fn read_track_meta(path: &Path, split_separators: &[String]) -> Result<Track
     }
     for tag in tags {
         fill_from_tag(&mut meta, tag, split_separators);
+    }
+    // lofty only estimates VBR MP3 lengths: count the frames (or trust a header that checks out).
+    if tagged.file_type() == lofty::file::FileType::Mpeg
+        && let Some(d) = crate::duration::mp3_duration(path)
+    {
+        meta.audio.duration_ms = Some(d.ms).filter(|d| *d > 0);
+        meta.audio.duration_source = Some(d.source);
     }
     capture_native_tags(path, tagged.file_type(), &mut meta.raw_tags);
     Ok(meta)

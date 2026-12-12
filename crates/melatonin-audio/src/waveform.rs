@@ -10,9 +10,28 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
 pub const DEFAULT_BUCKETS: usize = 1200;
-const MAGIC: &[u8; 4] = b"MWF1";
+/// "MWF2": per-bucket RMS in dB (floor −60 dBFS). "MWF1" stored the max sample, which is near full
+/// scale in nearly every bucket of a modern master (the seek bar looked brickwalled): old files are
+/// rejected and regenerated.
+const MAGIC: &[u8; 4] = b"MWF2";
+/// Level that encodes as 0 (and everything quieter).
+pub const FLOOR_DB: f32 = -60.0;
 
-/// Peak amplitude per bucket, 0..=255 (max |sample| across channels).
+/// RMS level (linear, 0..=1) → byte: 0 = silence or below −60 dBFS, 255 = 0 dBFS.
+pub fn encode_level(rms: f32) -> u8 {
+    if rms <= 0.0 {
+        return 0;
+    }
+    let db = 20.0 * rms.log10();
+    (((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Byte → level in dBFS (`None` for 0, which means silence).
+pub fn decode_db(byte: u8) -> Option<f32> {
+    (byte > 0).then(|| FLOOR_DB + f32::from(byte) / 255.0 * -FLOOR_DB)
+}
+
+/// Loudness per bucket as a byte: RMS over all channels in dB, see [`encode_level`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Waveform {
     pub peaks: Vec<u8>,
@@ -72,7 +91,9 @@ pub fn generate(
     pipeline.set_state(gst::State::Playing).map_err(|e| err(&e))?;
 
     let mut total_ns: Option<u64> = duration_ms.map(|d| d * 1_000_000);
-    let mut peaks = vec![0f32; buckets.max(1)];
+    // Sum of squares and sample count per bucket (for the RMS).
+    let mut sums = vec![0f64; buckets.max(1)];
+    let mut counts = vec![0u32; buckets.max(1)];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(WaveformError::Cancelled);
@@ -104,22 +125,27 @@ pub fn generate(
         let Ok(map) = buffer.map_readable() else { continue };
         let samples = map.as_slice().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c));
         let start = pts.nseconds();
-        let n_buckets = peaks.len() as u64;
+        let n_buckets = sums.len() as u64;
         for (i, s) in samples.enumerate() {
             let frame = (i / ch) as u64;
             let t = start + frame * 1_000_000_000 / rate;
             let b = ((t as u128 * n_buckets as u128) / total as u128).min(n_buckets as u128 - 1) as usize;
-            let a = s.abs();
-            if a > peaks[b] {
-                peaks[b] = a;
-            }
+            sums[b] += f64::from(s) * f64::from(s);
+            counts[b] += 1;
         }
     }
     drop(guard);
     Ok(Waveform {
-        peaks: peaks
+        peaks: sums
             .iter()
-            .map(|p| (p.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .zip(&counts)
+            .map(|(sum, n)| {
+                encode_level(if *n == 0 {
+                    0.0
+                } else {
+                    (sum / f64::from(*n)).sqrt() as f32
+                })
+            })
             .collect(),
     })
 }
@@ -141,7 +167,24 @@ mod tests {
         let w = Waveform {
             peaks: vec![0, 10, 255],
         };
-        assert_eq!(Waveform::from_bytes(&w.to_bytes()), Some(w));
+        assert_eq!(Waveform::from_bytes(&w.to_bytes()), Some(w.clone()));
         assert_eq!(Waveform::from_bytes(b"junk"), None);
+        // Files from before the RMS change are rejected (and so regenerated).
+        let mut old = w.to_bytes();
+        old[3] = b'1';
+        assert_eq!(Waveform::from_bytes(&old), None);
+    }
+
+    #[test]
+    fn levels_are_rms_in_db() {
+        assert_eq!(encode_level(0.0), 0);
+        assert_eq!(encode_level(1.0), 255);
+        // A full-scale sine has RMS 0.707 (−3 dB); a 0.5 sine −9 dB.
+        let db = |rms: f32| decode_db(encode_level(rms)).unwrap();
+        assert!((db(0.5 / 2f32.sqrt()) - -9.03).abs() < 0.3, "{}", db(0.5 / 2f32.sqrt()));
+        assert!((db(1.0 / 2f32.sqrt()) - -3.01).abs() < 0.3);
+        // Quieter than the floor is silence.
+        assert_eq!(encode_level(0.0005), 0);
+        assert_eq!(decode_db(0), None);
     }
 }

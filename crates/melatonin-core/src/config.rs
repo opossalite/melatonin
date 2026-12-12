@@ -84,6 +84,9 @@ pub struct InterfaceConfig {
     pub notifications: bool,
     pub show_spectrum: bool,
     pub spectrum_height: u32,
+    pub now_playing_show_cover: bool,
+    pub now_playing_show_title: bool,
+    pub now_playing_show_tech: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,9 +114,20 @@ pub enum SpectrumStyle {
     Solid,
 }
 
+/// Which colours the spectrum uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpectrumColorScheme {
+    /// The active theme's spectrum colours.
+    Theme,
+    /// The original plugin's colours (red to blue on black).
+    Classic,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpectrumConfig {
+    pub colors: SpectrumColorScheme,
     pub fft_size: u32,
     pub window: SpectrumWindow,
     pub style: SpectrumStyle,
@@ -128,6 +142,8 @@ pub struct SpectrumConfig {
     pub peaks: bool,
     pub peak_falloff: f64,
     pub peak_delay_ms: u32,
+    /// Bars fall with gravity (the original's `enable_amp`). Off: bars follow the FFT every frame.
+    pub bar_gravity: bool,
     pub bar_falloff: f64,
     pub bar_delay_ms: u32,
     pub gaps: bool,
@@ -200,6 +216,9 @@ impl Default for InterfaceConfig {
             notifications: false,
             show_spectrum: true,
             spectrum_height: 96,
+            now_playing_show_cover: true,
+            now_playing_show_title: true,
+            now_playing_show_tech: false,
         }
     }
 }
@@ -220,6 +239,7 @@ impl Default for SpectrumConfig {
     fn default() -> Self {
         // Defaults mirror ddb_musical_spectrum's config.c.
         Self {
+            colors: SpectrumColorScheme::Theme,
             fft_size: 8192,
             window: SpectrumWindow::Hann,
             style: SpectrumStyle::Musical,
@@ -234,6 +254,7 @@ impl Default for SpectrumConfig {
             peaks: true,
             peak_falloff: 50.0,
             peak_delay_ms: 500,
+            bar_gravity: false,
             bar_falloff: 100.0,
             bar_delay_ms: 100,
             gaps: true,

@@ -37,6 +37,15 @@ impl Route {
             Route::Search(_) => None,
         }
     }
+
+    /// The top-level page a sidebar row opens (the inverse of `sidebar_row`).
+    pub fn sidebar_root(row: i32) -> Route {
+        match row {
+            1 => Route::Playlists(None),
+            2 => Route::Queue,
+            _ => Route::Albums,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -215,6 +224,17 @@ mod tests {
 
     fn album(n: &str) -> Route {
         Route::Album(AlbumId(n.into()))
+    }
+
+    #[test]
+    fn sidebar_rows_round_trip_and_the_section_page_is_reachable_from_a_detail_page() {
+        for r in 0..3 {
+            assert_eq!(Route::sidebar_root(r).sidebar_row(), Some(r));
+        }
+        let mut n = Nav::default();
+        n.push(album("x"));
+        assert!(n.push(Route::sidebar_root(0)), "the Albums tab leaves an open album");
+        assert_eq!(n.current().route, Route::Albums);
     }
 
     #[test]

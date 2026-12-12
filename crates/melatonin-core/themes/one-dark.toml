@@ -1,0 +1,38 @@
+# Built-in theme: The classic editor dark.
+[meta]
+name = "One Dark"
+variant = "dark"
+
+[colors]
+window_bg = "#21252b"
+sidebar_bg = "#282c34"
+content_bg = "#282c34"
+nowplaying_bg = "#282c34"
+playbar_bg = "#21252b"
+topbar_bg = "#21252b"
+card_bg = "#2c313a"
+card_hover_bg = "#3a3f4b"
+popover_bg = "#2c313a"
+text = "#abb2bf"
+text_secondary = "#8b93a1"
+text_disabled = "#5c6370"
+accent = "#61afef"
+accent_hover = "#56b6c2"
+on_accent = "#21252b"
+border = "#abb2bf1a"
+hover = "#abb2bf14"
+selection = "#61afef55"
+playing = "#61afef"
+error = "#e06c75"
+warning = "#e5c07b"
+success = "#98c379"
+
+[spectrum]
+background = "#21252b"
+gradient = ["#61afef", "#56b6c2", "#98c379", "#e5c07b"]
+peak = "#abb2bf"
+grid = "#abb2bf14"
+labels = "#8b93a1"
+waveform_played = "#61afef"
+waveform_unplayed = "#3a3f4b"
+waveform_cursor = "#abb2bf"

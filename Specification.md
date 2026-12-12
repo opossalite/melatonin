@@ -102,7 +102,7 @@ The primary rule is album title AND matching list of album artists. Albums are n
 - When metadata is insufficient, fall back to folder hierarchy.
 - Compilations group by the shared album artist (for example, "Various Artists") and display the individual track artists.
 - MusicBrainz IDs and similar identifiers may be used when present to help distinguish releases, but no external service is required.
-- **Manual corrections:** the user can manually split or merge albums. Corrections are stored as application-owned overrides and never modify source metadata.
+- **No manual corrections:** albums come from the tags and folders only (a manual split/merge feature was removed; editing tags is planned for a later phase).
 
 The implementation AI designs and documents deterministic rules for edition identification and for precedence when folder hierarchy and metadata disagree.
 
@@ -414,7 +414,7 @@ The implementation AI does not generate the application in one pass. It follows 
 
 1. **Research and planning:** inspect the reference projects, compare audio engines, Rust UI frameworks, metadata and decoding libraries, filesystem monitoring approaches, and playlist format compatibility. Establish the architecture, document dependencies and tradeoffs, and produce an implementation plan for review.
 2. **Core architecture:** project structure, configuration loading, SQLite database, logging and error handling, core data models, and modular subsystem interfaces.
-3. **Library management:** directory configuration, background scanning, metadata extraction, album grouping (with manual corrections), artwork resolution, filesystem monitoring, incremental updates. Verify that original files are never modified.
+3. **Library management:** directory configuration, background scanning, metadata extraction, album grouping, artwork resolution, filesystem monitoring, incremental updates. Verify that original files are never modified.
 4. **Playlist management:** M3U8 parsing and writing, managed directories, nested folders, external discovery, playlist monitoring, overrides, conflict handling, import and export, playlist artwork.
 5. **Audio and playback:** engine integration, output selection, playback controls, persistent queue, source tracking, ReplayGain, waveform seekbar, spectrum integration, MPRIS.
 6. **User interface:** three-panel layout, navigation, album, playlist, and queue views, now-playing panel, lyrics, artwork enlargement, themes, resizable and hideable panels.
@@ -453,7 +453,7 @@ The application is primarily a local music player and library manager.
 The application is complete when all of these hold:
 
 1. A user can scan a local music library and browse automatically grouped albums.
-2. Album grouping accounts for title, album artists, and distinguishable editions, and manual corrections work.
+2. Album grouping accounts for title, album artists, and and distinguishable editions.
 3. The user can create, edit, sort, and organize playlists.
 4. Playlists are real M3U8 files in a Melatonin-managed location.
 5. Nested playlist folders work.

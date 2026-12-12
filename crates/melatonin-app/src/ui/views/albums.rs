@@ -192,7 +192,9 @@ pub fn card() -> gtk::Box {
     let year = gtk::Label::new(None);
     year.add_css_class("mel-dim");
     for l in [&title, &artists, &year] {
-        l.set_xalign(0.0);
+        // Centred under the cover.
+        l.set_xalign(0.5);
+        l.set_justify(gtk::Justification::Center);
         l.set_ellipsize(gtk::pango::EllipsizeMode::End);
         l.set_max_width_chars(1);
         l.set_hexpand(true);

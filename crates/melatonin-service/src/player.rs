@@ -474,6 +474,7 @@ impl Player {
                         self.load_current(true, 0);
                     } else {
                         self.engine.stop();
+                        self.loaded = false;
                     }
                 }
             }
@@ -806,6 +807,46 @@ mod tests {
 
         h.player.handle(PlayerCommand::ConfigChanged(Box::default()));
         assert!(!h.player.snapshot().volume_locked);
+    }
+
+    /// Regression: changing ReplayGain/clipping re-prerolls the pipeline; that must not look like a new track.
+    #[test]
+    fn settings_change_keeps_the_current_track() {
+        let mut h = Harness::new();
+        let items = vec![h.track("a", 6.0), h.track("b", 6.0)];
+        h.player.handle(PlayerCommand::Play { items, start: 0 });
+        h.pump(5, |h| h.player.snapshot().state == PlayState::Playing);
+        let cfg = PlaybackConfig {
+            replaygain_preamp_db: 2.0,
+            ..Default::default()
+        };
+        h.player.handle(PlayerCommand::ConfigChanged(Box::new(cfg)));
+        h.pump(1, |_| false);
+        assert_eq!(h.titles, ["a"], "a settings change must not advance the queue");
+        assert_eq!(h.player.snapshot().current_index, Some(0));
+        assert_eq!(h.player.snapshot().state, PlayState::Playing);
+        h.player.handle(PlayerCommand::TogglePlayPause);
+        h.pump(2, |h| h.player.snapshot().state == PlayState::Paused);
+        assert_eq!(h.player.snapshot().state, PlayState::Paused);
+        h.player.handle(PlayerCommand::TogglePlayPause);
+        h.pump(2, |h| h.player.snapshot().state == PlayState::Playing);
+        assert_eq!(h.player.snapshot().state, PlayState::Playing);
+    }
+
+    /// Regression: on the only/last track the play button used to stay dead after a settings change.
+    #[test]
+    fn settings_change_on_the_last_track_keeps_play_working() {
+        let mut h = Harness::new();
+        let items = vec![h.track("a", 6.0)];
+        h.player.handle(PlayerCommand::Play { items, start: 0 });
+        h.pump(5, |h| h.player.snapshot().state == PlayState::Playing);
+        h.player.handle(PlayerCommand::ConfigChanged(Box::default()));
+        h.pump(1, |_| false);
+        h.player.handle(PlayerCommand::TogglePlayPause);
+        h.pump(2, |h| h.player.snapshot().state == PlayState::Paused);
+        h.player.handle(PlayerCommand::TogglePlayPause);
+        h.pump(2, |h| h.player.snapshot().state == PlayState::Playing);
+        assert_eq!(h.player.snapshot().state, PlayState::Playing);
     }
 
     #[test]

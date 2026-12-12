@@ -2,8 +2,7 @@
 //!
 //! Pipeline (each step is deterministic and order-independent):
 //!
-//! 0. **Manual overrides.** Tracks assigned to a manual group (a user split or merge)
-//!    bypass everything and are grouped by that group id.
+//! 0. (Removed: manual split/merge. Grouping comes from tags only, plan 10.7.2.)
 //! 1. **Album directory.** Track's parent dir. A disc sub-folder (`CD1`, `Disc 2`, `disk-3 bonus`)
 //!    is collapsed into its parent.
 //! 2. **Title.** The ALBUM tag. If it is missing or blank, the album is the album directory
@@ -37,8 +36,6 @@ pub struct GroupInput<'a> {
     pub track_id: TrackId,
     pub path: &'a Path,
     pub meta: &'a TrackMeta,
-    /// Manual group assignment from `album_assignments`, if any.
-    pub manual_group: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,21 +135,17 @@ pub fn group_albums(inputs: &[GroupInput<'_>], opts: &GroupingOptions) -> Vec<Al
     // --- step 0 + 4: candidates ---
     let mut candidates: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, p) in prepared.iter().enumerate() {
-        let key = if let Some(g) = p.input.manual_group {
-            format!("m:{g}")
-        } else {
-            match &p.title_key {
-                Some(t) => format!("t:{t}\u{1e}a:{}", p.artist_key),
-                None => format!("dir:{}", p.dir.to_string_lossy()),
-            }
+        let key = match &p.title_key {
+            Some(t) => format!("t:{t}\u{1e}a:{}", p.artist_key),
+            None => format!("dir:{}", p.dir.to_string_lossy()),
         };
         candidates.entry(key).or_default().push(i);
     }
 
     let mut out = Vec::new();
     for (key, members) in candidates {
-        let manual_or_folder = key.starts_with("m:") || key.starts_with("dir:");
-        let partitions: Vec<(String, Vec<usize>)> = if manual_or_folder {
+        let folder = key.starts_with("dir:");
+        let partitions: Vec<(String, Vec<usize>)> = if folder {
             vec![(key, members)]
         } else {
             split_by_mbid(&prepared, key, members)
@@ -418,7 +411,6 @@ mod tests {
         year: Option<i32>,
         mbid: Option<&'static str>,
         comp: bool,
-        manual: Option<&'static str>,
     }
 
     fn meta(t: &T) -> TrackMeta {
@@ -441,11 +433,10 @@ mod tests {
         let inputs: Vec<GroupInput> = ts
             .iter()
             .enumerate()
-            .map(|(i, t)| GroupInput {
+            .map(|(i, _)| GroupInput {
                 track_id: i as i64,
                 path: &paths[i],
                 meta: &metas[i],
-                manual_group: t.manual,
             })
             .collect();
         group_albums(&inputs, &GroupingOptions::default())
@@ -628,23 +619,6 @@ mod tests {
             t("/m/al/1.flac", "Album", &["A"], 1),
         ]);
         assert_eq!(g.len(), 2);
-    }
-
-    #[test]
-    fn manual_groups_override_everything() {
-        let g = run(&[
-            T {
-                manual: Some("g1"),
-                ..t("/m/a/1.flac", "X", &["A"], 1)
-            },
-            T {
-                manual: Some("g1"),
-                ..t("/m/b/1.flac", "Y", &["B"], 1)
-            },
-            t("/m/a/2.flac", "X", &["A"], 2),
-        ]);
-        assert_eq!(g.len(), 2);
-        assert!(g.iter().any(|a| a.track_ids == vec![0, 1]));
     }
 
     #[test]

@@ -1,0 +1,38 @@
+# Built-in theme: Deep blue night.
+[meta]
+name = "Tokyo Night"
+variant = "dark"
+
+[colors]
+window_bg = "#16161e"
+sidebar_bg = "#1a1b26"
+content_bg = "#1a1b26"
+nowplaying_bg = "#1a1b26"
+playbar_bg = "#16161e"
+topbar_bg = "#16161e"
+card_bg = "#24283b"
+card_hover_bg = "#2f334d"
+popover_bg = "#24283b"
+text = "#c0caf5"
+text_secondary = "#a9b1d6"
+text_disabled = "#565f89"
+accent = "#7aa2f7"
+accent_hover = "#bb9af7"
+on_accent = "#16161e"
+border = "#c0caf51a"
+hover = "#c0caf514"
+selection = "#7aa2f755"
+playing = "#7aa2f7"
+error = "#f7768e"
+warning = "#e0af68"
+success = "#9ece6a"
+
+[spectrum]
+background = "#16161e"
+gradient = ["#3d59a1", "#7aa2f7", "#7dcfff", "#c0caf5"]
+peak = "#c0caf5"
+grid = "#c0caf514"
+labels = "#a9b1d6"
+waveform_played = "#7aa2f7"
+waveform_unplayed = "#2f334d"
+waveform_cursor = "#c0caf5"

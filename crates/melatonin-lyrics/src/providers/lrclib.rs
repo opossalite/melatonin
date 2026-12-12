@@ -45,20 +45,25 @@ impl Lrclib {
         if r.instrumental {
             return None;
         }
-        let (lyrics, synced): (Lyrics, bool) = match (
+        let (synced_text, plain_text) = (
             r.synced_lyrics.filter(|s| !s.trim().is_empty()),
             r.plain_lyrics.filter(|s| !s.trim().is_empty()),
-        ) {
-            (Some(s), _) => (parse_lrc(&s), true),
-            (None, Some(p)) => (Lyrics::from_plain(&p), false),
+        );
+        let (lyrics, synced, plain): (Lyrics, bool, Option<Lyrics>) = match (synced_text, plain_text) {
+            // Both versions: keep the plain one too, so the panel can offer to switch.
+            (Some(s), p) => (parse_lrc(&s), true, p.map(|p| Lyrics::from_plain(&p))),
+            (None, Some(p)) => (Lyrics::from_plain(&p), false, None),
             _ => return None,
         };
+        let synced = synced && lyrics.synced;
         Some(Candidate {
             provider: "lrclib".into(),
             id: r.id.to_string(),
             title: r.track_name.unwrap_or_default(),
             artist: r.artist_name.unwrap_or_default(),
-            synced: synced && lyrics.synced,
+            synced,
+            // A "synced" text that did not parse as timed lines is just plain text.
+            plain: if synced { plain } else { None },
             lyrics,
         })
     }
@@ -125,5 +130,32 @@ impl LyricsProvider for Lrclib {
             .collect();
         out.sort_by_key(|c| !c.synced);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(json: &str) -> Record {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_record_with_both_versions_keeps_the_plain_one() {
+        let c = Lrclib::to_candidate(record(
+            r#"{"id":1,"trackName":"T","artistName":"A","plainLyrics":"one\ntwo","syncedLyrics":"[00:01.00]one\n[00:02.00]two"}"#,
+        ))
+        .unwrap();
+        assert!(c.synced && c.lyrics.synced);
+        assert_eq!(c.plain.unwrap().lines.len(), 2);
+    }
+
+    #[test]
+    fn single_version_records_have_no_second_version() {
+        let synced_only = Lrclib::to_candidate(record(r#"{"id":2,"syncedLyrics":"[00:01.00]one"}"#)).unwrap();
+        assert!(synced_only.synced && synced_only.plain.is_none());
+        let plain_only = Lrclib::to_candidate(record(r#"{"id":3,"plainLyrics":"one"}"#)).unwrap();
+        assert!(!plain_only.synced && plain_only.plain.is_none());
     }
 }

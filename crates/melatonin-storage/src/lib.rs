@@ -63,6 +63,9 @@ pub struct ScanStamp {
     pub id: TrackId,
     pub size: u64,
     pub mtime_ns: i64,
+    /// Read by a version that did not record how the length was found (plan 10.1.11): the scanner
+    /// reads the file again once, even though it did not change.
+    pub outdated: bool,
 }
 
 /// A track as produced by the scanner.
@@ -184,7 +187,7 @@ impl Db {
     pub fn scan_stamps(&self, root_id: i64) -> Result<HashMap<PathBuf, ScanStamp>> {
         let mut st = self
             .conn
-            .prepare("SELECT id, path, size, mtime_ns FROM tracks WHERE root_id = ?1")?;
+            .prepare("SELECT id, path, size, mtime_ns, instr(meta_json, '\"duration_source\":\"') = 0 FROM tracks WHERE root_id = ?1")?;
         let rows = st.query_map(params![root_id], |r| {
             Ok((
                 blob_path(r.get(1)?),
@@ -192,6 +195,7 @@ impl Db {
                     id: r.get(0)?,
                     size: r.get::<_, i64>(2)? as u64,
                     mtime_ns: r.get(3)?,
+                    outdated: r.get(4)?,
                 },
             ))
         })?;
@@ -434,47 +438,6 @@ impl Db {
         .transpose()
     }
 
-    // ------------------------------------------------- manual album corrections
-
-    /// Assign tracks (by path) to a manual group. Used for both split and merge:
-    /// * merge A+B: assign all tracks of A and B to one new group id;
-    /// * split: assign the selected tracks to a new group id.
-    pub fn assign_manual_group(&mut self, paths: &[PathBuf], group_id: &str) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        {
-            let mut st = tx.prepare_cached(
-                "INSERT INTO album_assignments(track_path, group_id, created_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(track_path) DO UPDATE SET group_id = excluded.group_id",
-            )?;
-            let ts = now();
-            for p in paths {
-                st.execute(params![path_blob(p), group_id, ts])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn clear_manual_groups(&mut self, paths: &[PathBuf]) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        {
-            let mut st = tx.prepare_cached("DELETE FROM album_assignments WHERE track_path = ?1")?;
-            for p in paths {
-                st.execute(params![path_blob(p)])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn manual_groups(&self) -> Result<HashMap<PathBuf, String>> {
-        let mut st = self
-            .conn
-            .prepare("SELECT track_path, group_id FROM album_assignments")?;
-        let rows = st.query_map([], |r| Ok((blob_path(r.get(0)?), r.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     // ------------------------------------------------------ artwork overrides
 
     /// `kind` is "album" (key = album id) or "playlist" (key = original playlist path).
@@ -664,7 +627,6 @@ mod tests {
                 track_id: t.id,
                 path: &t.path,
                 meta: &t.meta,
-                manual_group: None,
             })
             .collect();
         let groups = group_albums(&inputs, &GroupingOptions::default());
@@ -711,18 +673,5 @@ mod tests {
         assert_eq!(db.state::<Vec<i32>>("k").unwrap(), Some(vec![1, 2, 3]));
         assert_eq!(db.state::<String>("k").unwrap(), None);
         assert_eq!(db.state::<String>("missing").unwrap(), None);
-    }
-
-    #[test]
-    fn manual_groups() {
-        let mut db = Db::open_in_memory().unwrap();
-        db.assign_manual_group(&[PathBuf::from("/a"), PathBuf::from("/b")], "g1")
-            .unwrap();
-        db.assign_manual_group(&[PathBuf::from("/b")], "g2").unwrap();
-        let m = db.manual_groups().unwrap();
-        assert_eq!(m[Path::new("/a")], "g1");
-        assert_eq!(m[Path::new("/b")], "g2");
-        db.clear_manual_groups(&[PathBuf::from("/a")]).unwrap();
-        assert_eq!(db.manual_groups().unwrap().len(), 1);
     }
 }

@@ -1,0 +1,38 @@
+# Built-in theme: Soft pastel dark.
+[meta]
+name = "Catppuccin Mocha"
+variant = "dark"
+
+[colors]
+window_bg = "#11111b"
+sidebar_bg = "#1e1e2e"
+content_bg = "#1e1e2e"
+nowplaying_bg = "#1e1e2e"
+playbar_bg = "#11111b"
+topbar_bg = "#11111b"
+card_bg = "#313244"
+card_hover_bg = "#45475a"
+popover_bg = "#313244"
+text = "#cdd6f4"
+text_secondary = "#a6adc8"
+text_disabled = "#6c7086"
+accent = "#cba6f7"
+accent_hover = "#b4befe"
+on_accent = "#11111b"
+border = "#cdd6f41a"
+hover = "#cdd6f414"
+selection = "#cba6f755"
+playing = "#cba6f7"
+error = "#f38ba8"
+warning = "#f9e2af"
+success = "#a6e3a1"
+
+[spectrum]
+background = "#11111b"
+gradient = ["#89b4fa", "#cba6f7", "#f5c2e7", "#f38ba8"]
+peak = "#cdd6f4"
+grid = "#cdd6f414"
+labels = "#a6adc8"
+waveform_played = "#cba6f7"
+waveform_unplayed = "#45475a"
+waveform_cursor = "#cdd6f4"

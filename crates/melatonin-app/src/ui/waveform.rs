@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::prelude::*;
+use melatonin_audio::waveform::decode_db;
 use melatonin_service::{PlayerCommand, ServiceHandle};
 
 use super::Shared;
@@ -16,16 +17,42 @@ pub const KEY_STEP_MS: u64 = 5000;
 const BAR_W: f64 = 3.0;
 const BAR_GAP: f64 = 1.0;
 
-/// `n` bars from `peaks` (0..=255 each), each the loudest peak of its share, as 0.0..=1.0.
-pub fn bars(peaks: &[u8], n: usize) -> Vec<f32> {
-    if peaks.is_empty() || n == 0 {
+/// The range of levels the bars use, in dB below the track's loud reference.
+const WINDOW_DB: f32 = 20.0;
+/// > 1 pushes the quiet bars down a little, so dynamics stand out.
+const GAMMA: f32 = 1.3;
+
+/// Bar heights (0.0..=1.0) for stored levels (see `melatonin_audio::waveform`). They are scaled
+/// to the track itself: its loud parts (95th percentile) sit at full height and everything more
+/// than [`WINDOW_DB`] below them is flat, so a loud master still shows its dynamics instead of
+/// looking brickwalled.
+pub fn levels(stored: &[u8]) -> Vec<f32> {
+    let mut loud: Vec<f32> = stored.iter().filter_map(|b| decode_db(*b)).collect();
+    if loud.is_empty() {
+        return vec![0.0; stored.len()];
+    }
+    loud.sort_by(f32::total_cmp);
+    let reference = loud[(loud.len() * 95 / 100).min(loud.len() - 1)];
+    stored
+        .iter()
+        .map(|b| {
+            decode_db(*b).map_or(0.0, |db| {
+                ((db - (reference - WINDOW_DB)) / WINDOW_DB).clamp(0.0, 1.0).powf(GAMMA)
+            })
+        })
+        .collect()
+}
+
+/// `n` bars from `levels`, each the loudest of its share.
+pub fn bars(levels: &[f32], n: usize) -> Vec<f32> {
+    if levels.is_empty() || n == 0 {
         return Vec::new();
     }
     (0..n)
         .map(|i| {
-            let a = i * peaks.len() / n;
-            let b = (((i + 1) * peaks.len()).div_ceil(n)).clamp(a + 1, peaks.len());
-            f32::from(*peaks[a..b].iter().max().unwrap_or(&0)) / 255.0
+            let a = i * levels.len() / n;
+            let b = (((i + 1) * levels.len()).div_ceil(n)).clamp(a + 1, levels.len());
+            levels[a..b].iter().copied().fold(0.0, f32::max)
         })
         .collect()
 }
@@ -42,7 +69,8 @@ pub fn step(pos_ms: u64, delta_ms: i64, duration_ms: u64) -> u64 {
 
 #[derive(Default)]
 struct St {
-    peaks: Vec<u8>,
+    /// Bar heights per stored bucket (see [`levels`]).
+    peaks: Vec<f32>,
     fraction: f64,
     duration_ms: Option<u64>,
 }
@@ -170,7 +198,7 @@ impl SeekBar {
     }
 
     pub fn set_peaks(&self, peaks: Vec<u8>) {
-        self.st.borrow_mut().peaks = peaks;
+        self.st.borrow_mut().peaks = levels(&peaks);
         self.area.queue_draw();
     }
 
@@ -209,15 +237,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bars_take_the_loudest_peak_of_each_share() {
-        let peaks = [0, 255, 10, 20, 100, 50, 0, 0];
-        assert_eq!(bars(&peaks, 4), [1.0, 20.0 / 255.0, 100.0 / 255.0, 0.0]);
-        assert_eq!(bars(&peaks, 8).len(), 8);
-        // More bars than peaks: every bar still gets a peak.
-        let wide = bars(&[255, 0], 6);
+    fn bars_take_the_loudest_level_of_each_share() {
+        let l = [0.0, 1.0, 0.1, 0.2, 0.5, 0.3, 0.0, 0.0];
+        assert_eq!(bars(&l, 4), [1.0, 0.2, 0.5, 0.0]);
+        assert_eq!(bars(&l, 8).len(), 8);
+        // More bars than levels: every bar still gets one.
+        let wide = bars(&[1.0, 0.0], 6);
         assert_eq!(wide.len(), 6);
         assert!(wide.iter().all(|v| *v == 0.0 || *v == 1.0));
-        assert!(bars(&[], 4).is_empty() && bars(&peaks, 0).is_empty());
+        assert!(bars(&[], 4).is_empty() && bars(&l, 0).is_empty());
+    }
+
+    /// Regression: most songs looked brickwalled because every bucket was near full scale.
+    #[test]
+    fn a_loud_track_still_shows_its_dynamics() {
+        use melatonin_audio::waveform::encode_level;
+        let db = |d: f32| encode_level(10f32.powf(d / 20.0));
+        // A chorus at −8 dB, a verse 10 dB below, a gap of silence.
+        let stored: Vec<u8> = [db(-8.0), db(-8.0), db(-18.0), db(-18.0), 0, db(-8.0)].to_vec();
+        let l = levels(&stored);
+        assert!(l[0] > 0.95, "the loud parts are full height: {l:?}");
+        assert!(l[2] < l[0] * 0.6, "the verse is clearly lower: {l:?}");
+        assert_eq!(l[4], 0.0, "silence is flat");
+        // Very quiet parts bottom out instead of going negative.
+        assert_eq!(levels(&[db(-8.0), db(-50.0)])[1], 0.0);
+        // A track that is entirely silent (or has no data) has no bars.
+        assert_eq!(levels(&[0, 0, 0]), [0.0, 0.0, 0.0]);
+        assert!(levels(&[]).is_empty());
     }
 
     #[test]

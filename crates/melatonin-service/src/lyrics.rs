@@ -7,6 +7,9 @@
 //!   that arrive after the track changed, so skipping through the queue never piles up
 //!   network work or shows lyrics of the previous song.
 //!
+//! (Writing your own lyrics is not offered for now: it comes back with file editing, plan L.4.
+//! Overrides saved earlier are still read.)
+//!
 //! Fetching happens only when a track starts (no prefetch). The player thread sends
 //! `TrackChanged`. Resolution order is in `melatonin_lyrics` (override → embedded → local
 //! file → cache → providers). Local sources and overrides always win over online ones.
@@ -20,18 +23,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crossbeam_channel::{Receiver, Sender, select};
 use melatonin_core::config::{Config, LyricsConfig};
 use melatonin_core::fs_safety::AppFs;
-use melatonin_core::m3u::content_hash;
 use melatonin_core::paths::AppPaths;
 use melatonin_lyrics::{
     Candidate, FoundLyrics, LyricsCache, LyricsProvider, LyricsQuery, LyricsSource, providers_from_config,
-    resolve_local, resolve_online,
+    resolve_local_all, resolve_online,
 };
 use melatonin_storage::Db;
 
 use crate::{Event, EventSink, ServiceError};
-
-/// Largest lyrics override we accept (guards against pasting a whole book).
-const MAX_OVERRIDE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum LyricsCommand {
@@ -45,12 +44,9 @@ pub enum LyricsCommand {
     /// Use this candidate for the current track: cached, so it is used on later plays too.
     /// An override or local lyrics file still takes precedence on the next play.
     Choose(Candidate),
-    /// Store the user's own lyrics for a track (plain or LRC text). Empty text clears it.
-    SetOverride {
-        track: PathBuf,
-        text: String,
-    },
-    ClearOverride(PathBuf),
+    /// Show another local source (embedded tag, `.lrc`, `.txt`) of the current track. Local sources
+    /// always win on the next play, so nothing is stored.
+    UseLocal(FoundLyrics),
     ConfigChanged(Box<Config>),
 }
 
@@ -149,9 +145,11 @@ fn run_online(
                 state,
             });
             if !all.is_empty() {
+                // Only for the source popover: not asked for, so the UI must not open anything.
                 sink.send(Event::LyricsCandidates {
                     track: req.track.clone(),
                     candidates: all,
+                    requested: false,
                 });
             }
         }
@@ -167,6 +165,7 @@ fn run_online(
                 sink.send(Event::LyricsCandidates {
                     track: req.track.clone(),
                     candidates: all,
+                    requested: true,
                 });
             }
         }
@@ -253,11 +252,6 @@ impl Worker {
         });
     }
 
-    fn override_file_for(&self, track: &Path) -> PathBuf {
-        let h = &content_hash(track.as_os_str().as_encoded_bytes())[..16];
-        self.paths.lyric_overrides_dir().join(format!("{h}.lrc"))
-    }
-
     fn request(&self, cur: &Current, mode: Mode) {
         let _ = self.online_tx.send(OnlineRequest {
             track: cur.track.clone(),
@@ -281,8 +275,16 @@ impl Worker {
             return self.emit(&track, LyricsState::Disabled);
         }
         let override_file = self.db.lyric_override(&track).ok().flatten();
-        if let Some(found) = resolve_local(&track, override_file.as_deref(), lc.prefer_synced) {
-            return self.emit(&track, LyricsState::Found(found));
+        let mut local = resolve_local_all(&track, override_file.as_deref(), lc.prefer_synced);
+        if !local.is_empty() {
+            let first = local[0].clone();
+            self.emit(&track, LyricsState::Found(first));
+            // Every local source, for the source popover.
+            self.sink.send(Event::LyricsLocal {
+                track,
+                sources: std::mem::take(&mut local),
+            });
+            return;
         }
         let cur = self.current.as_ref().expect("just set");
         if lc.online && can_search_online(&cur.query) {
@@ -310,6 +312,7 @@ impl Worker {
                     self.sink.send(Event::LyricsCandidates {
                         track: cur.track.clone(),
                         candidates: vec![],
+                        requested: true,
                     });
                 }
             }
@@ -321,47 +324,14 @@ impl Worker {
                         provider: c.provider,
                         id: c.id,
                     },
+                    plain: c.plain,
                 };
                 LyricsCache::new(self.paths.lyrics_cache_dir(), self.fs.clone()).put(&cur.query, &found);
                 self.emit(&cur.track.clone(), LyricsState::Found(found));
             }
-            SetOverride { track, text } => {
-                if text.trim().is_empty() {
-                    return self.handle(ClearOverride(track));
-                }
-                if text.len() > MAX_OVERRIDE_BYTES {
-                    self.sink
-                        .send(Event::Toast("Those lyrics are too long to save (limit 1 MB).".into()));
-                    return;
-                }
-                let file = self.override_file_for(&track);
-                let saved = self
-                    .fs
-                    .create_dir_all(&self.paths.lyric_overrides_dir())
-                    .and_then(|()| self.fs.write_atomic(&file, text.as_bytes()));
-                match saved.map_err(|e| e.to_string()).and_then(|()| {
-                    self.db
-                        .set_lyric_override(&track, Some(&file))
-                        .map_err(|e| e.to_string())
-                }) {
-                    Ok(()) => self.refresh_if_current(&track),
-                    Err(e) => self.sink.send(Event::Toast(format!("Could not save the lyrics: {e}"))),
-                }
-            }
-            ClearOverride(track) => {
-                let file = self.db.lyric_override(&track).ok().flatten();
-                if let Err(e) = self.db.set_lyric_override(&track, None) {
-                    self.sink
-                        .send(Event::Toast(format!("Could not remove the lyrics: {e}")));
-                    return;
-                }
-                if let Some(f) = file {
-                    // Only ever delete files inside our own overrides dir.
-                    if f.starts_with(self.paths.lyric_overrides_dir()) {
-                        let _ = self.fs.remove_file(&f);
-                    }
-                }
-                self.refresh_if_current(&track);
+            UseLocal(found) => {
+                let Some(cur) = &self.current else { return };
+                self.emit(&cur.track.clone(), LyricsState::Found(found));
             }
             ConfigChanged(cfg) => {
                 let changed = cfg.lyrics != self.config.lyrics;
@@ -370,12 +340,6 @@ impl Worker {
                     self.resolve(track, false);
                 }
             }
-        }
-    }
-
-    fn refresh_if_current(&mut self, track: &Path) {
-        if self.current.as_ref().is_some_and(|c| c.track == track) {
-            self.resolve(track.to_path_buf(), false);
         }
     }
 }
@@ -507,46 +471,6 @@ mod tests {
     }
 
     #[test]
-    fn override_wins_is_stored_in_our_dir_and_can_be_cleared() {
-        let mut f = fx();
-        let track = index(&mut f, "a.flac", "Song", "Band");
-        std::fs::write(track.with_extension("lrc"), "[00:01.00]from file").unwrap();
-        f.w.handle(LyricsCommand::TrackChanged(track.clone()));
-        drain(&f.ui);
-
-        f.w.handle(LyricsCommand::SetOverride {
-            track: track.clone(),
-            text: "my own words".into(),
-        });
-        let st = states(&drain(&f.ui));
-        let LyricsState::Found(found) = st.last().unwrap() else {
-            panic!("{st:?}")
-        };
-        assert_eq!(found.source, LyricsSource::Override);
-        assert_eq!(found.lyrics.lines[0].text, "my own words");
-        let file = f.w.db.lyric_override(&track).unwrap().unwrap();
-        assert!(file.starts_with(f.w.paths.lyric_overrides_dir()));
-        assert!(!file.starts_with(&f.music), "never next to the user's music");
-
-        f.w.handle(LyricsCommand::ClearOverride(track.clone()));
-        let st = states(&drain(&f.ui));
-        assert!(matches!(st.last(), Some(LyricsState::Found(l)) if matches!(l.source, LyricsSource::LocalFile(_))));
-        assert!(!file.exists() && f.w.db.lyric_override(&track).unwrap().is_none());
-
-        // Empty text means "clear"; oversized text is refused with a toast.
-        f.w.handle(LyricsCommand::SetOverride {
-            track: track.clone(),
-            text: "x".repeat(MAX_OVERRIDE_BYTES + 1),
-        });
-        assert!(drain(&f.ui).iter().any(|e| matches!(e, Event::Toast(_))));
-        assert!(f.w.db.lyric_override(&track).unwrap().is_none());
-        assert_eq!(
-            std::fs::read_to_string(track.with_extension("lrc")).unwrap(),
-            "[00:01.00]from file"
-        );
-    }
-
-    #[test]
     fn choose_caches_the_candidate_for_later_plays() {
         let mut f = fx();
         let track = index(&mut f, "a.flac", "Song", "Band");
@@ -559,6 +483,7 @@ mod tests {
             artist: "Band".into(),
             synced: false,
             lyrics: Lyrics::from_plain("la la"),
+            plain: None,
         }));
         assert!(matches!(states(&drain(&f.ui)).as_slice(), [LyricsState::Found(_)]));
         let cache = LyricsCache::new(f.w.paths.lyrics_cache_dir(), f.w.fs.clone());
@@ -605,6 +530,7 @@ mod tests {
             } else {
                 Lyrics::from_plain("x")
             },
+            plain: None,
         }
     }
 
@@ -657,5 +583,62 @@ mod tests {
                 .any(|e| matches!(e, Event::LyricsCandidates { candidates, .. } if candidates.len() == 2))
         );
         assert!(cache.get(&r.query).is_none());
+    }
+
+    /// Regression: the "choose lyrics" dialog used to open on every song, because the candidates of an
+    /// automatic lookup looked like an answer to a request.
+    #[test]
+    fn only_a_search_the_user_asked_for_is_marked_requested() {
+        let f = fx();
+        let cache = LyricsCache::new(f.w.paths.lyrics_cache_dir(), f.w.fs.clone());
+        let providers: Vec<Box<dyn LyricsProvider>> = vec![Box::new(Fake(vec![cand(true), cand(false)]))];
+        let generation = AtomicU64::new(1);
+        let mut req = OnlineRequest {
+            track: PathBuf::from("/t.flac"),
+            query: LyricsQuery {
+                title: "Song".into(),
+                artist: "Band".into(),
+                ..Default::default()
+            },
+            generation: 1,
+            mode: Mode::Resolve { force: false },
+            config: LyricsConfig::default(),
+        };
+        run_online(&req, &providers, &cache, &f.w.sink, &generation);
+        let flags = |evs: &[Event]| -> Vec<bool> {
+            evs.iter()
+                .filter_map(|e| match e {
+                    Event::LyricsCandidates { requested, .. } => Some(*requested),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(flags(&drain(&f.ui)), [false], "automatic lookup: not requested");
+        req.mode = Mode::Candidates;
+        run_online(&req, &providers, &cache, &f.w.sink, &generation);
+        assert_eq!(flags(&drain(&f.ui)), [true], "FindOnline: requested");
+    }
+
+    #[test]
+    fn every_local_source_is_offered_and_can_be_picked() {
+        let mut f = fx();
+        let track = index(&mut f, "a.flac", "Song", "Band");
+        std::fs::write(track.with_extension("lrc"), "[00:01.00]synced").unwrap();
+        std::fs::write(track.with_extension("txt"), "plain words").unwrap();
+        f.w.handle(LyricsCommand::TrackChanged(track.clone()));
+        let evs = drain(&f.ui);
+        let sources = evs
+            .iter()
+            .find_map(|e| match e {
+                Event::LyricsLocal { sources, .. } => Some(sources.clone()),
+                _ => None,
+            })
+            .expect("local sources announced");
+        assert_eq!(sources.len(), 2);
+        assert!(sources[0].lyrics.synced && sources[0].plain.is_some());
+        // Picking the other one shows it.
+        f.w.handle(LyricsCommand::UseLocal(sources[1].clone()));
+        let st = states(&drain(&f.ui));
+        assert!(matches!(st.last(), Some(LyricsState::Found(l)) if !l.lyrics.synced));
     }
 }

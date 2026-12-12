@@ -57,6 +57,7 @@ fn parse(body: &str, q: &LyricsQuery) -> Result<Option<Candidate>, ProviderError
         artist: q.artist.clone(),
         synced: false,
         lyrics,
+        plain: None,
     }))
 }
 

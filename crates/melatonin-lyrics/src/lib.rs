@@ -35,6 +35,10 @@ pub enum LyricsSource {
 pub struct FoundLyrics {
     pub lyrics: Lyrics,
     pub source: LyricsSource,
+    /// A separate plain-text version of the same lyrics, when `lyrics` is synced and one exists
+    /// (lrclib sends both; a `.lrc` may sit next to a `.txt`). Stripped timestamps do not count.
+    #[serde(default)]
+    pub plain: Option<Lyrics>,
 }
 
 /// What providers search with.
@@ -67,6 +71,9 @@ pub struct Candidate {
     pub artist: String,
     pub synced: bool,
     pub lyrics: Lyrics,
+    /// A real plain-text version next to synced `lyrics` (see [`FoundLyrics::plain`]).
+    #[serde(default)]
+    pub plain: Option<Lyrics>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,19 +94,29 @@ pub trait LyricsProvider: Send + Sync {
 
 /// Local sources only (1–3). Cheap. May run right at track start.
 pub fn resolve_local(track: &Path, override_file: Option<&Path>, prefer_synced: bool) -> Option<FoundLyrics> {
+    resolve_local_all(track, override_file, prefer_synced)
+        .into_iter()
+        .next()
+}
+
+/// Every local source that has lyrics, the one `resolve_local` would use first. A synced primary
+/// carries the plain text of another local source as its `plain` version.
+pub fn resolve_local_all(track: &Path, override_file: Option<&Path>, prefer_synced: bool) -> Vec<FoundLyrics> {
     if let Some(f) = override_file
         && let Ok(text) = std::fs::read_to_string(f)
     {
-        return Some(FoundLyrics {
+        return vec![FoundLyrics {
             lyrics: parse_lrc(&text),
             source: LyricsSource::Override,
-        });
+            plain: None,
+        }];
     }
     let mut found: Vec<FoundLyrics> = Vec::new();
     if let Some(text) = read_embedded(track) {
         found.push(FoundLyrics {
             lyrics: parse_lrc(&text),
             source: LyricsSource::Embedded,
+            plain: None,
         });
     }
     for ext in ["lrc", "txt"] {
@@ -108,14 +125,26 @@ pub fn resolve_local(track: &Path, override_file: Option<&Path>, prefer_synced: 
             found.push(FoundLyrics {
                 lyrics: parse_lrc(&text),
                 source: LyricsSource::LocalFile(p),
+                plain: None,
             });
         }
     }
     found.retain(|f| !f.lyrics.is_empty());
     if prefer_synced && let Some(i) = found.iter().position(|f| f.lyrics.synced) {
-        return Some(found.swap_remove(i));
+        let first = found.remove(i);
+        found.insert(0, first);
     }
-    found.into_iter().next()
+    if let Some(primary) = found.first()
+        && primary.lyrics.synced
+        && let Some(plain) = found
+            .iter()
+            .skip(1)
+            .find(|f| !f.lyrics.synced)
+            .map(|f| f.lyrics.clone())
+    {
+        found[0].plain = Some(plain);
+    }
+    found
 }
 
 fn read_embedded(track: &Path) -> Option<String> {
@@ -164,6 +193,7 @@ pub fn resolve_online(
             provider: c.provider,
             id: c.id,
         },
+        plain: c.plain,
     });
     if let Some(f) = &found {
         cache.put(q, f);
@@ -237,6 +267,30 @@ mod tests {
     }
 
     #[test]
+    fn a_synced_lrc_next_to_a_txt_offers_both_versions() {
+        let t = tempfile::tempdir().unwrap();
+        let track = t.path().join("song.flac");
+        std::fs::write(&track, b"not audio").unwrap();
+        std::fs::write(t.path().join("song.txt"), "plain words").unwrap();
+        std::fs::write(t.path().join("song.lrc"), "[00:01.00]synced").unwrap();
+        let all = resolve_local_all(&track, None, true);
+        assert_eq!(all.len(), 2, "both files are choosable sources");
+        assert!(all[0].lyrics.synced, "the synced one is the default");
+        assert_eq!(
+            all[0].plain.as_ref().map(|p| p.lines[0].text.as_str()),
+            Some("plain words")
+        );
+        // Only a .lrc: nothing to switch to, and its timestamps are not turned into a "plain" version.
+        std::fs::remove_file(t.path().join("song.txt")).unwrap();
+        let all = resolve_local_all(&track, None, true);
+        assert_eq!(all.len(), 1);
+        assert!(all[0].plain.is_none());
+        // Old cache files have no `plain` field.
+        let old = r#"{"lyrics":{"synced":false,"lines":[]},"source":"Embedded"}"#;
+        assert!(serde_json::from_str::<FoundLyrics>(old).unwrap().plain.is_none());
+    }
+
+    #[test]
     fn cache_round_trip() {
         let t = tempfile::tempdir().unwrap();
         let paths = melatonin_core::paths::AppPaths::rooted_at(t.path());
@@ -253,6 +307,7 @@ mod tests {
                 provider: "p".into(),
                 id: "1".into(),
             },
+            plain: Some(Lyrics::from_plain("x")),
         };
         cache.put(&q, &f);
         assert_eq!(cache.get(&q), Some(f));

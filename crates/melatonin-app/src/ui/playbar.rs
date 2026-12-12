@@ -22,7 +22,6 @@ use super::waveform::SeekBar;
 type Peaks = (std::path::PathBuf, Vec<u8>);
 
 const ART: i32 = 56;
-const BIG_ART: i32 = 720;
 
 #[derive(Clone)]
 pub struct Playbar {
@@ -71,6 +70,18 @@ fn device_icon(k: DeviceKind) -> &'static str {
     }
 }
 
+/// The two clocks around the seek bar: elapsed on the left; the length, or the time remaining
+/// (with a minus sign) on the right. Without a known length the right one reads 0:00.
+pub fn clock_labels(pos_ms: u64, dur_ms: Option<u64>, remaining: bool) -> (String, String) {
+    let left = fmt_clock(pos_ms);
+    let right = match dur_ms.filter(|d| *d > 0) {
+        Some(d) if remaining => format!("-{}", fmt_clock(d.saturating_sub(pos_ms))),
+        Some(d) => fmt_clock(d),
+        None => "0:00".to_string(),
+    };
+    (left, right)
+}
+
 impl Playbar {
     pub fn new(ctx: &Ctx, state: Shared) -> Self {
         let handle = ctx.handle.clone();
@@ -81,26 +92,29 @@ impl Playbar {
         let art = artwork::new_art(ART);
         let art_button = gtk::Button::builder()
             .child(&art)
-            .css_classes(["flat"])
+            .css_classes(["flat", "mel-image-button"])
             .tooltip_text("Show the cover larger")
             .build();
         art_button.update_property(&[gtk::accessible::Property::Label("Show the cover larger")]);
         let info = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        info.set_width_request(260);
+        info.set_size_request(220, -1);
         info.set_valign(gtk::Align::Center);
         let title = gtk::Button::builder()
-            .css_classes(["flat"])
+            .css_classes(["flat", "mel-link"])
             .halign(gtk::Align::Start)
             .build();
         let title_label = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(1)
+            .hexpand(true)
             .build();
         title_label.add_css_class("mel-title");
         title.set_child(Some(&title_label));
         let artist = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(1)
             .build();
         artist.add_css_class("mel-subtitle");
         info.append(&title);
@@ -121,16 +135,25 @@ impl Playbar {
         transport.append(&play);
         transport.append(&next);
         let seekbar = SeekBar::new(state.clone(), handle.clone());
+        // Elapsed time on the left of the bar; length (or time remaining, click to toggle) on the right.
+        let elapsed = gtk::Label::new(Some("0:00"));
+        elapsed.add_css_class("mel-dim");
+        elapsed.add_css_class("numeric");
+        elapsed.set_width_chars(6);
+        elapsed.set_xalign(1.0);
         let time = gtk::Label::new(Some("0:00"));
         time.add_css_class("mel-dim");
-        time.set_width_chars(13);
+        time.add_css_class("numeric");
+        time.set_width_chars(6);
+        time.set_xalign(0.0);
         let time_btn = gtk::Button::builder()
             .child(&time)
-            .css_classes(["flat"])
-            .tooltip_text("Toggle elapsed / remaining")
+            .css_classes(["flat", "mel-link"])
+            .tooltip_text("Toggle length / time remaining")
             .build();
-        time_btn.update_property(&[gtk::accessible::Property::Label("Toggle elapsed or remaining time")]);
+        time_btn.update_property(&[gtk::accessible::Property::Label("Toggle length or time remaining")]);
         let seek_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        seek_row.append(&elapsed);
         seek_row.append(seekbar.widget());
         seek_row.append(&time_btn);
         center.append(&transport);
@@ -261,10 +284,7 @@ impl Playbar {
             let (ctx, path) = (ctx.clone(), this.current_path.clone());
             art_button.connect_clicked(move |b| {
                 let Some(p) = path.borrow().clone() else { return };
-                let big = artwork::new_art(BIG_ART);
-                artwork::show(&ctx.art, &big, ArtworkTarget::Track(p), 768);
-                let dialog = adw::Dialog::builder().title("Cover").child(&big).build();
-                dialog.present(Some(b));
+                artwork::present_viewer(&ctx.art, b, ArtworkTarget::Track(p), None);
             });
         }
         // Output device list.
@@ -281,18 +301,13 @@ impl Playbar {
 
         // Position polling (cheap GStreamer query), 4 Hz.
         let (clock, dur, seekbar, time_w) = (handle.clock.clone(), this.duration_ms.clone(), seekbar, time);
+        let elapsed_w = elapsed;
         gtk::glib::timeout_add_local(Duration::from_millis(250), move || {
             let pos = clock.position_ms().unwrap_or(0);
             seekbar.set_position(pos);
-            if let Some(d) = dur.get().filter(|d| *d > 0) {
-                time_w.set_label(&if remaining.get() {
-                    format!("-{}", fmt_clock(d.saturating_sub(pos)))
-                } else {
-                    format!("{} / {}", fmt_clock(pos), fmt_clock(d))
-                });
-            } else {
-                time_w.set_label("0:00");
-            }
+            let (left, right) = clock_labels(pos, dur.get(), remaining.get());
+            elapsed_w.set_label(&left);
+            time_w.set_label(&right);
             gtk::glib::ControlFlow::Continue
         });
         this
@@ -419,5 +434,29 @@ impl Playbar {
             self.render_devices();
         }
         self.updating.set(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clocks_show_elapsed_on_the_left_and_length_or_remaining_on_the_right() {
+        assert_eq!(
+            clock_labels(65_000, Some(200_000), false),
+            ("1:05".into(), "3:20".into())
+        );
+        assert_eq!(
+            clock_labels(65_000, Some(200_000), true),
+            ("1:05".into(), "-2:15".into())
+        );
+        assert_eq!(clock_labels(0, None, false), ("0:00".into(), "0:00".into()));
+        assert_eq!(clock_labels(5_000, Some(0), true), ("0:05".into(), "0:00".into()));
+        // Position past the end (stale length): never underflows.
+        assert_eq!(
+            clock_labels(90_000, Some(60_000), true),
+            ("1:30".into(), "-0:00".into())
+        );
     }
 }

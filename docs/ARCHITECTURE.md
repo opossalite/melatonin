@@ -78,7 +78,7 @@ Rules:
 
 Implemented in `core/src/grouping.rs` (14 tests). Order:
 
-0. **Manual corrections** (`album_assignments` table, keyed by track path) override everything. Merge = assign all tracks of the albums to one new group id. Split = assign the selected tracks to a new id.
+0. **No manual corrections** (removed in Phase 10): grouping comes from tags and folders only. The `album_assignments` table remains in the schema (migrations are append-only) but is no longer read or written.
 1. **Album directory** = parent dir. Disc folders (`CD1`, `Disc 2`, `disk-3`, `DVD1`, `Disc 1 - Bonus`) collapse into their parent.
 2. **Title** = ALBUM tag. Missing or blank → **folder fallback**: album = directory, keyed by path, never merged with anything.
 3. **Album artists** = ALBUMARTIST (multi-value). If missing: COMPILATION=1 → compilation artist. Else adopt siblings' (same dir and title) album artist if they agree. Else, if the siblings' *primary* artists differ ("A feat. B" → "A"), it is a compilation. Else the primary artist. Compared as an order-insensitive folded set.
@@ -87,7 +87,7 @@ Implemented in `core/src/grouping.rs` (14 tests). Order:
 6. **Collision split**: a candidate spanning several directories where two directories hold the same (disc, track) slot is several copies or editions → split by directory. Otherwise merge (an album spread over folders).
 
 - **Year never splits** (singles released earlier keep their own year). Album year = most common year.
-- **Editions**: distinguished when the metadata distinguishes them: a different title ("(Deluxe)") separates naturally, as does a different MB release id or colliding copies in different folders. Two editions with identical tags in one folder cannot be told apart: the user splits them manually.
+- **Editions**: distinguished when the metadata distinguishes them: a different title ("(Deluxe)") separates naturally, as does a different MB release id or colliding copies in different folders. Two editions with identical tags in one folder cannot be told apart until their tags differ.
 - **Folder vs metadata precedence**: tags win whenever ALBUM is present. Folders are used only for the fallback (2), for disc-folder collapsing (1), for attaching id-less tracks (5) and for collision splitting (6).
 - **Display values** (title, artist list, year, directory) = most common value. Ties go to the smallest value.
 - **Album id** = xxh3-128 of the grouping key. Split discriminators (`mb:`, `d:`) are appended only when a split happened, so a lone album's id survives tagging changes. Queue entries also store an album title snapshot, so a vanished id degrades gracefully.
@@ -185,7 +185,12 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Exclusive mode: the sound server will not release the card | Fallback to the default output with a toast; no session bus → open the card anyway |
 | Exclusive mode reopening the same card (settings change) | The existing reservation is reused, never requested from ourselves |
 | Damaged audio files (empty, random bytes, truncated) | Listed with a file-name title, grouped by folder, never modified (`library/tests/formats.rs`) |
-| VBR MP3 without a Xing header | lofty estimates a wrong duration; playback replaces it with GStreamer's (5.6) |
+| VBR MP3 without a Xing header | `library/duration.rs` counts the frames; a Xing/VBRI header is trusted only if its byte count/bitrate agrees with the file, and LAME delay/padding is subtracted. Tracks store `duration_source`; rows without it are re-read once |
 | Dragged tracks dropped on something that takes text | The payload has a prefix and only allows COPY; playlist folders (MOVE) refuse it |
 | Stop after this track, then the user skips | The flag belonged to the old entry and no longer applies |
 | Hostile online lyrics responses | Timeouts, typed errors, no HTML rendering (plain text only) |
+| Waveform cache from before the RMS change | `MWF1` files fail to parse and the cache key has `rms2`, so they are regenerated; bars are scaled per track by the 95th percentile and a 20 dB window |
+| Settings change while a track plays | The engine restarts the pipeline with the `restarting` flag so the new `StreamStart` is not treated as a track change; the queued next track is put back |
+| Backdrop click on a dialog | A capture-phase click on the window closes the visible dialog only if both press and release were outside it |
+| Spectrum colours "classic" | Only the spectrum's own colours change; the seek bar keeps the theme's waveform colours |
+| Saved album corrections / lyrics overrides | Corrections are ignored. Lyrics overrides still load read-only until L.4 |

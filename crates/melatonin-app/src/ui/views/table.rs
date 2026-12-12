@@ -6,19 +6,29 @@
 //! Track details come from the library DB on bind (small indexed reads on the UI thread); a
 //! file that is not in the library falls back to the text the page supplies.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk::glib::BoxedAnyObject;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
-use melatonin_service::ArtworkTarget;
+use melatonin_service::{ArtworkTarget, PlayerCommand};
 
 use crate::ui::artwork;
 use crate::ui::ctx::{Ctx, fmt_clock};
 use crate::ui::nav::Route;
+use crate::ui::views::index_cell::{Action, IndexCell};
+use crate::ui::views::track_menu::{self, TrackMenu};
 
 const ART: i32 = 40;
+/// Column widths shared by the rows and the header above them, so the labels line up.
+const ALBUM_CHARS: i32 = 18;
+const SOURCE_W: i32 = 160;
+const DURATION_CHARS: i32 = 6;
+const MORE_W: i32 = 32;
+const INDEX_W: i32 = 28;
 
 #[derive(Debug, Clone)]
 pub struct TableRow {
@@ -42,11 +52,15 @@ pub struct TableOpts {
     pub on_drop: Rc<dyn Fn(u64, u64)>,
     pub on_activate: Rc<dyn Fn(&TableRow)>,
     pub on_delete: Rc<dyn Fn(Vec<u64>)>,
+    /// The right-click / ⋯ menu of a row (`None`: no menu for it).
+    pub menu: track_menu::MenuBuilder,
 }
 
 #[derive(Clone)]
 pub struct Table {
-    pub root: gtk::ScrolledWindow,
+    /// Column headers above the scrolling list.
+    pub root: gtk::Box,
+    scroller: gtk::ScrolledWindow,
     store: gio::ListStore,
     selection: gtk::MultiSelection,
 }
@@ -57,11 +71,24 @@ impl Table {
         let selection = gtk::MultiSelection::new(Some(store.clone()));
         let opts = Rc::new(opts);
         let factory = gtk::SignalListItemFactory::new();
+        // Each row's index cell, by the row widget's address (the cell is not reachable from the widget tree).
+        let cells: Rc<RefCell<HashMap<usize, IndexCell>>> = Rc::default();
         {
-            let (ctx, opts) = (ctx.clone(), opts.clone());
+            let (ctx, opts, store, cells) = (ctx.clone(), opts.clone(), store.clone(), cells.clone());
             factory.connect_setup(move |_, item| {
                 let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-                item.set_child(Some(&row_widget(&ctx, &opts)));
+                let (widget, cell) = row_widget(&ctx, &opts, &store);
+                cells.borrow_mut().insert(widget.as_ptr() as usize, cell);
+                item.set_child(Some(&widget));
+            });
+        }
+        {
+            let cells = cells.clone();
+            factory.connect_teardown(move |_, item| {
+                let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+                if let Some(w) = item.child() {
+                    cells.borrow_mut().remove(&(w.as_ptr() as usize));
+                }
             });
         }
         {
@@ -72,7 +99,16 @@ impl Table {
                 let obj = item.item().and_downcast::<BoxedAnyObject>().unwrap();
                 let row = obj.borrow::<TableRow>();
                 let widget = item.child().and_downcast::<gtk::Box>().unwrap();
-                bind(&ctx, &widget, &row, &sep, (opts.is_playing)(&row));
+                let cell = cells.borrow().get(&(widget.as_ptr() as usize)).cloned();
+                bind(
+                    &ctx,
+                    &widget,
+                    cell.as_ref(),
+                    &row,
+                    &sep,
+                    (opts.is_playing)(&row),
+                    opts.show_source,
+                );
             });
         }
         let list = gtk::ListView::new(Some(selection.clone()), Some(factory));
@@ -86,13 +122,19 @@ impl Table {
                 }
             });
         }
-        let table_root = gtk::ScrolledWindow::builder()
+        let scroller = gtk::ScrolledWindow::builder()
             .child(&list)
             .vexpand(true)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.set_vexpand(true);
+        root.append(&header(opts.show_source));
+        root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        root.append(&scroller);
         let table = Table {
-            root: table_root,
+            root,
+            scroller,
             store,
             selection,
         };
@@ -115,7 +157,7 @@ impl Table {
     }
 
     pub fn vadjustment(&self) -> gtk::Adjustment {
-        self.root.vadjustment()
+        self.scroller.vadjustment()
     }
 
     pub fn set_rows(&self, rows: Vec<TableRow>) {
@@ -142,19 +184,97 @@ impl Table {
     }
 }
 
-fn row_widget(ctx: &Ctx, opts: &Rc<TableOpts>) -> gtk::Box {
+/// Column titles above the list; the widths mirror `row_widget`.
+fn header(show_source: bool) -> gtk::Box {
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    b.add_css_class("mel-row");
+    b.set_margin_top(6);
+    b.set_margin_bottom(6);
+    // Same horizontal inset as a row (its margin plus the list row's own padding).
+    b.set_margin_start(12);
+    b.set_margin_end(12);
+    let label = |text: &str| {
+        let l = gtk::Label::new(Some(text));
+        l.add_css_class("mel-dim");
+        l.add_css_class("caption-heading");
+        l.set_xalign(0.0);
+        l
+    };
+    let index = label("#");
+    index.set_size_request(INDEX_W, -1);
+    index.set_xalign(0.5);
+    b.append(&index);
+    let art = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    art.set_size_request(ART, -1);
+    b.append(&art);
+    let title = label("Title");
+    title.set_hexpand(true);
+    b.append(&title);
+    let album = label("Album");
+    album.set_width_chars(ALBUM_CHARS);
+    album.set_max_width_chars(ALBUM_CHARS);
+    b.append(&album);
+    if show_source {
+        let source = label("From");
+        source.set_size_request(SOURCE_W, -1);
+        b.append(&source);
+    }
+    let time = label("Time");
+    time.set_width_chars(DURATION_CHARS);
+    time.set_xalign(1.0);
+    b.append(&time);
+    let more = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    more.set_size_request(MORE_W, -1);
+    b.append(&more);
+    b
+}
+
+fn find_row(store: &gio::ListStore, key: u64) -> Option<TableRow> {
+    (0..store.n_items())
+        .filter_map(|i| store.item(i).and_downcast::<BoxedAnyObject>())
+        .map(|o| o.borrow::<TableRow>().clone())
+        .find(|r| r.key == key)
+}
+
+/// A link-style button whose child is a label (the album column).
+fn link_button() -> gtk::Button {
+    let l = gtk::Label::new(None);
+    l.set_xalign(0.0);
+    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    l.set_width_chars(ALBUM_CHARS);
+    l.set_max_width_chars(ALBUM_CHARS);
+    let b = gtk::Button::new();
+    b.set_child(Some(&l));
+    b.add_css_class("flat");
+    b.add_css_class("mel-link");
+    b.set_valign(gtk::Align::Center);
+    b
+}
+
+fn row_widget(ctx: &Ctx, opts: &Rc<TableOpts>, store: &gio::ListStore) -> (gtk::Box, IndexCell) {
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     b.set_margin_top(4);
     b.set_margin_bottom(4);
     b.set_margin_start(12);
     b.set_margin_end(12);
 
-    let num = gtk::Label::new(None);
-    num.add_css_class("mel-dim");
-    num.set_width_chars(4);
-    num.set_xalign(1.0);
-    b.append(&num);
+    // The number cell: number / playing icon / play / pause (plan 10.3.1). The row's key is in its
+    // widget name (set in `bind`), because rows are recycled.
+    let cell = IndexCell::new({
+        let (ctx, opts, store, row) = (ctx.clone(), opts.clone(), store.clone(), b.downgrade());
+        move |action| {
+            let Some(row) = row.upgrade() else { return };
+            match action {
+                Action::TogglePlayPause => ctx.handle.player(PlayerCommand::TogglePlayPause),
+                Action::PlayFrom => {
+                    if let Some(r) = row.widget_name().parse().ok().and_then(|k| find_row(&store, k)) {
+                        (opts.on_activate)(&r);
+                    }
+                }
+            }
+        }
+    });
+    cell.follow_hover(&b);
+    b.append(cell.widget());
     b.append(&artwork::new_art(ART));
 
     let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -171,18 +291,35 @@ fn row_widget(ctx: &Ctx, opts: &Rc<TableOpts>) -> gtk::Box {
     }
     b.append(&text);
 
-    let album = gtk::Label::new(None);
-    album.add_css_class("mel-dim");
-    album.set_xalign(0.0);
-    album.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    album.set_width_chars(18);
-    album.set_max_width_chars(18);
+    // The album is a link to its page; its route travels in the button's name (see `bind`).
+    let album = link_button();
+    {
+        let ctx = ctx.clone();
+        album.connect_clicked(move |btn| {
+            if let Ok(route) = serde_json::from_str::<Route>(&btn.widget_name()) {
+                ctx.navigate(route);
+            }
+        });
+    }
     b.append(&album);
 
     if opts.show_source {
         let source = gtk::Button::new();
         source.add_css_class("flat");
-        source.set_width_request(160);
+        source.add_css_class("mel-link");
+        source.set_size_request(SOURCE_W, -1);
+        source.set_valign(gtk::Align::Center);
+        let inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        inner.set_halign(gtk::Align::Start);
+        let icon = gtk::Image::new();
+        let label = gtk::Label::new(None);
+        label.set_xalign(0.0);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        label.set_max_width_chars(1);
+        label.set_hexpand(true);
+        inner.append(&icon);
+        inner.append(&label);
+        source.set_child(Some(&inner));
         let ctx = ctx.clone();
         source.connect_clicked(move |btn| {
             // The route to go to travels in the button's name (see `bind`).
@@ -194,9 +331,39 @@ fn row_widget(ctx: &Ctx, opts: &Rc<TableOpts>) -> gtk::Box {
     }
     let dur = gtk::Label::new(None);
     dur.add_css_class("mel-dim");
-    dur.set_width_chars(6);
+    dur.add_css_class("numeric");
+    dur.set_width_chars(DURATION_CHARS);
     dur.set_xalign(1.0);
+    dur.set_valign(gtk::Align::Center);
     b.append(&dur);
+
+    // ⋯ opens the same menu as a right-click; it shows while the row is hovered or focused.
+    let more = gtk::Button::from_icon_name("view-more-symbolic");
+    more.add_css_class("flat");
+    more.add_css_class("mel-icon-button");
+    more.add_css_class("mel-row-hover");
+    more.set_size_request(MORE_W, -1);
+    more.set_valign(gtk::Align::Center);
+    more.set_tooltip_text(Some("More actions"));
+    more.update_property(&[gtk::accessible::Property::Label("More actions")]);
+    let menu_for = {
+        let (opts, store, row) = (opts.clone(), store.clone(), b.downgrade());
+        move || -> Option<TrackMenu> {
+            let key = row.upgrade()?.widget_name().parse().ok()?;
+            let r = find_row(&store, key).filter(|r| r.available)?;
+            (opts.menu)(&r)
+        }
+    };
+    {
+        let (ctx, menu_for) = (ctx.clone(), menu_for.clone());
+        more.connect_clicked(move |btn| {
+            if let Some(m) = menu_for() {
+                track_menu::popup(&ctx, btn, None, m);
+            }
+        });
+    }
+    b.append(&more);
+    track_menu::attach(ctx, &b, menu_for);
 
     // Drag a row onto another to reorder. The row's key is in its widget name.
     let drag = gtk::DragSource::new();
@@ -227,46 +394,80 @@ fn row_widget(ctx: &Ctx, opts: &Rc<TableOpts>) -> gtk::Box {
         });
     }
     b.add_controller(drop);
-    b
+    (b, cell)
 }
 
-fn bind(ctx: &Ctx, w: &gtk::Box, row: &TableRow, sep: &str, playing: bool) {
-    let mut kids = std::iter::successors(w.first_child(), |c| c.next_sibling());
-    let num = kids.next().and_downcast::<gtk::Label>().unwrap();
-    let art = kids.next().and_downcast::<gtk::Stack>().unwrap();
-    let text = kids.next().and_downcast::<gtk::Box>().unwrap();
-    let album = kids.next().and_downcast::<gtk::Label>().unwrap();
-    let rest: Vec<gtk::Widget> = kids.collect();
+fn bind(
+    ctx: &Ctx,
+    w: &gtk::Box,
+    cell: Option<&IndexCell>,
+    row: &TableRow,
+    sep: &str,
+    playing: bool,
+    show_source: bool,
+) {
+    let kids: Vec<gtk::Widget> = std::iter::successors(w.first_child(), |c| c.next_sibling()).collect();
+    // Order: cell, art, text, album, [source], duration, more.
+    let art = kids[1].downcast_ref::<gtk::Stack>().unwrap();
+    let text = kids[2].downcast_ref::<gtk::Box>().unwrap();
+    let album = kids[3].downcast_ref::<gtk::Button>().unwrap();
+    let source = show_source.then(|| kids[4].downcast_ref::<gtk::Button>().unwrap());
+    let dur = kids[4 + usize::from(show_source)].downcast_ref::<gtk::Label>().unwrap();
     let title = text.first_child().and_downcast::<gtk::Label>().unwrap();
     let artists = title.next_sibling().and_downcast::<gtk::Label>().unwrap();
+    let album_label = album.child().and_downcast::<gtk::Label>().unwrap();
 
     w.set_widget_name(&row.key.to_string());
-    num.set_text(&row.number.to_string());
+    if let Some(cell) = cell {
+        cell.set(&row.number.to_string(), playing, ctx.play_state.get());
+    }
 
     let track = row.path.as_ref().and_then(|p| ctx.db.track_by_path(p).ok().flatten());
     match &track {
         Some(t) => {
             title.set_text(&t.display_title());
             artists.set_text(&t.meta.artists.join(sep));
-            album.set_text(t.meta.album.as_deref().unwrap_or_default());
+            album_label.set_text(t.meta.album.as_deref().unwrap_or_default());
+            match &t.album_id {
+                Some(id) => {
+                    album.set_widget_name(&serde_json::to_string(&Route::Album(id.clone())).unwrap_or_default());
+                    album.set_sensitive(true);
+                }
+                None => {
+                    album.set_widget_name("");
+                    album.set_sensitive(false);
+                }
+            }
         }
         None => {
             title.set_text(&row.fallback);
             artists.set_text("");
-            album.set_text("");
+            album_label.set_text("");
+            album.set_widget_name("");
+            album.set_sensitive(false);
         }
     }
     let duration = track.as_ref().and_then(|t| t.meta.audio.duration_ms);
-    if let Some(dur) = rest.last().and_then(|w| w.downcast_ref::<gtk::Label>()) {
-        dur.set_text(&duration.map(fmt_clock).unwrap_or_default());
-    }
-    if let (Some((label, route)), Some(btn)) = (&row.source, rest.first().and_then(|w| w.downcast_ref::<gtk::Button>()))
-    {
-        btn.set_label(label);
-        btn.set_widget_name(&serde_json::to_string(route).unwrap_or_default());
-        if let Some(l) = btn.child().and_downcast::<gtk::Label>() {
-            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            l.set_xalign(0.0);
+    dur.set_text(&duration.map(fmt_clock).unwrap_or_default());
+    if let Some(btn) = source {
+        // Recycled rows must not keep the previous row's source.
+        let inner = btn.child().and_downcast::<gtk::Box>().unwrap();
+        let icon = inner.first_child().and_downcast::<gtk::Image>().unwrap();
+        let label = icon.next_sibling().and_downcast::<gtk::Label>().unwrap();
+        match &row.source {
+            Some((name, route)) => {
+                label.set_text(name);
+                icon.set_icon_name(Some(source_icon(route)));
+                icon.set_visible(true);
+                btn.set_widget_name(&serde_json::to_string(route).unwrap_or_default());
+                btn.set_sensitive(true);
+            }
+            None => {
+                label.set_text("");
+                icon.set_visible(false);
+                btn.set_widget_name("");
+                btn.set_sensitive(false);
+            }
         }
     }
 
@@ -279,7 +480,33 @@ fn bind(ctx: &Ctx, w: &gtk::Box, row: &TableRow, sep: &str, playing: bool) {
     }
     w.set_tooltip_text((!row.available).then_some("This file is missing or on a drive that is not connected"));
     match &row.path {
-        Some(p) => artwork::show(&ctx.art, &art, ArtworkTarget::Track(p.clone()), 64),
+        Some(p) => artwork::show(&ctx.art, art, ArtworkTarget::Track(p.clone()), 64),
         None => art.set_visible_child_name("none"),
+    }
+}
+
+/// The icon shown next to a source: the same as its tab in the sidebar.
+pub fn source_icon(route: &Route) -> &'static str {
+    match route {
+        Route::Playlist(_) | Route::Playlists(_) => "view-list-symbolic",
+        _ => "media-optical-symbolic",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources_use_the_sidebar_icons() {
+        use melatonin_core::model::AlbumId;
+        assert_eq!(
+            source_icon(&Route::Album(AlbumId("x".into()))),
+            "media-optical-symbolic"
+        );
+        assert_eq!(
+            source_icon(&Route::Playlist(PathBuf::from("/p.m3u8"))),
+            "view-list-symbolic"
+        );
     }
 }

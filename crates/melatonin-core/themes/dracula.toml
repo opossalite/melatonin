@@ -1,0 +1,38 @@
+# Built-in theme: Purple and pink dark.
+[meta]
+name = "Dracula"
+variant = "dark"
+
+[colors]
+window_bg = "#1e1f29"
+sidebar_bg = "#282a36"
+content_bg = "#282a36"
+nowplaying_bg = "#282a36"
+playbar_bg = "#1e1f29"
+topbar_bg = "#1e1f29"
+card_bg = "#343746"
+card_hover_bg = "#44475a"
+popover_bg = "#343746"
+text = "#f8f8f2"
+text_secondary = "#bdc0d6"
+text_disabled = "#6272a4"
+accent = "#bd93f9"
+accent_hover = "#ff79c6"
+on_accent = "#282a36"
+border = "#f8f8f21a"
+hover = "#f8f8f214"
+selection = "#bd93f955"
+playing = "#bd93f9"
+error = "#ff5555"
+warning = "#f1fa8c"
+success = "#50fa7b"
+
+[spectrum]
+background = "#1e1f29"
+gradient = ["#6272a4", "#bd93f9", "#ff79c6", "#f8f8f2"]
+peak = "#f8f8f2"
+grid = "#f8f8f214"
+labels = "#bdc0d6"
+waveform_played = "#bd93f9"
+waveform_unplayed = "#44475a"
+waveform_cursor = "#f8f8f2"

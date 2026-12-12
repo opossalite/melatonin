@@ -87,6 +87,12 @@ notifications = false
 show_spectrum = true
 # Spectrum height in pixels.
 spectrum_height = 96
+# Right-hand "now playing" panel: show the cover.
+now_playing_show_cover = true
+# ... the title and artists (together).
+now_playing_show_title = true
+# ... technical information (format, sample rate, bit depth, bitrate, length, ReplayGain).
+now_playing_show_tech = false
 
 [lyrics]
 enabled = true
@@ -102,6 +108,9 @@ timeout_secs = 8
 
 [spectrum]
 # These follow DeaDBeeF Musical Spectrum (ddb_musical_spectrum).
+# Colours: "theme" (the active theme's) or "classic" (the original plugin's red-to-blue on black).
+# Also in the spectrum's right-click menu.
+colors = "theme"
 # FFT size, a power of two from 512 to 32768.
 fft_size = 8192
 # Window function: "hann", "blackmanharris", or "none".
@@ -125,6 +134,9 @@ refresh_ms = 25
 peaks = true
 peak_falloff = 50.0
 peak_delay_ms = 500
+# Let the bars fall slowly with gravity (like the peaks). Off: the bars follow the music every frame,
+# which is how the original plugin behaves by default. bar_falloff and bar_delay_ms apply only when on.
+bar_gravity = false
 bar_falloff = 100.0
 bar_delay_ms = 100
 # Leave a 1 px gap between bars.

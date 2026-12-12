@@ -173,12 +173,16 @@ pub fn build(
             if syncing.get() {
                 return;
             }
-            router.go(match row.map(|r| r.index()) {
-                Some(1) => Route::Playlists(None),
-                Some(2) => Route::Queue,
-                _ => Route::Albums,
-            });
+            if let Some(row) = row {
+                router.go(Route::sidebar_root(row.index()));
+            }
         });
+    }
+    {
+        // Clicking the row that is already selected (e.g. "Albums" while an album is open) selects nothing
+        // new, so `row-selected` stays silent: `row-activated` fires on every click and on Enter.
+        let router = router.clone();
+        sidebar.connect_row_activated(move |_, row| router.go(Route::sidebar_root(row.index())));
     }
     {
         let r = router.clone();
@@ -202,6 +206,40 @@ pub fn build(
         window.add_controller(click);
     }
 
+    // Clicking the dimmed backdrop closes the open dialog (libadwaita has no such option for floating
+    // dialogs). Both the press and the release must land outside, so a text-selection drag that ends
+    // outside the dialog does not close it.
+    {
+        let outside = |window: &adw::ApplicationWindow, x: f64, y: f64| -> bool {
+            let Some(dialog) = window.visible_dialog() else {
+                return false;
+            };
+            match window.pick(x, y, gtk::PickFlags::DEFAULT) {
+                Some(w) => w != *dialog.upcast_ref::<gtk::Widget>() && !w.is_ancestor(&dialog),
+                None => true,
+            }
+        };
+        let click = gtk::GestureClick::new();
+        click.set_button(gtk::gdk::BUTTON_PRIMARY);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let pressed_outside = Rc::new(Cell::new(false));
+        {
+            let (window, pressed_outside) = (window.clone(), pressed_outside.clone());
+            click.connect_pressed(move |_, _, x, y| pressed_outside.set(outside(&window, x, y)));
+        }
+        let window2 = window.clone();
+        click.connect_released(move |g, _, x, y| {
+            if pressed_outside.replace(false)
+                && outside(&window2, x, y)
+                && let Some(dialog) = window2.visible_dialog()
+            {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                dialog.close();
+            }
+        });
+        window.add_controller(click);
+    }
+
     let now_panel = super::nowplaying::NowPlaying::new(&ctx);
     let nowplaying = now_panel.widget().clone();
 
@@ -211,6 +249,7 @@ pub fn build(
         .end_child(&nowplaying)
         .resize_start_child(true)
         .resize_end_child(false)
+        .shrink_start_child(false)
         .shrink_end_child(false)
         .position((saved_layout.window_width - saved_layout.sidebar_width - saved_layout.now_playing_width).max(300))
         .build();
@@ -220,6 +259,7 @@ pub fn build(
         .end_child(&right_paned)
         .resize_start_child(false)
         .shrink_start_child(false)
+        .shrink_end_child(false)
         .position(saved_layout.sidebar_width)
         .build();
     main_paned.set_vexpand(true);
@@ -293,6 +333,46 @@ pub fn build(
             save();
         });
     }
+    // The panels cannot be dragged wider than their maximum or over the content (10.1.7, 10.1.8).
+    content.set_width_request(super::layout::MIN_CONTENT);
+    {
+        let (rp, np, guard) = (right_paned.clone(), nowplaying.clone(), Rc::new(Cell::new(false)));
+        right_paned.connect_notify_local(Some("position"), move |p, _| {
+            if guard.get() || !np.is_visible() || p.width() <= 0 {
+                return;
+            }
+            let np_w = p.width() - p.position();
+            let ok = super::layout::clamp_now_playing(np_w, p.width());
+            if ok != np_w {
+                guard.set(true);
+                rp.set_position(p.width() - ok);
+                guard.set(false);
+            }
+        });
+        let (mp, sb, np, rp, guard) = (
+            main_paned.clone(),
+            sidebar.clone(),
+            nowplaying.clone(),
+            right_paned.clone(),
+            Rc::new(Cell::new(false)),
+        );
+        main_paned.connect_notify_local(Some("position"), move |p, _| {
+            if guard.get() || !sb.is_visible() || p.width() <= 0 {
+                return;
+            }
+            let np_w = if np.is_visible() {
+                (rp.width() - rp.position()).max(0)
+            } else {
+                0
+            };
+            let ok = super::layout::clamp_sidebar(p.position(), p.width(), np_w);
+            if ok != p.position() {
+                guard.set(true);
+                mp.set_position(ok);
+                guard.set(false);
+            }
+        });
+    }
     for paned in [&main_paned, &right_paned] {
         let save = save_layout.clone();
         paned.connect_notify_local(Some("position"), move |_, _| save());
@@ -332,7 +412,7 @@ pub fn build(
     }
 
     // ---- bottom ----
-    let spectrum = Spectrum::new(state.clone(), handle.clone());
+    let spectrum = Spectrum::new(&ctx, state.clone(), handle.clone());
     let playbar = Playbar::new(&ctx, state.clone());
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -349,12 +429,30 @@ pub fn build(
         Rc::new(move |t: &str| toasts.add_toast(adw::Toast::new(t)))
     };
     let reloader = super::reload::Reloader::new(state.clone(), handle.clone(), toast_fn.clone(), {
-        let (state, spectrum, playbar) = (state.clone(), spectrum.clone(), playbar.clone());
+        let (state, spectrum, playbar, now_panel) =
+            (state.clone(), spectrum.clone(), playbar.clone(), now_panel.clone());
         Rc::new(move || {
             spectrum.apply_config(&state);
             playbar.render_devices();
+            now_panel.apply_config();
         })
     });
+    {
+        // Views (the now-playing panel's menu) change single on/off settings through this.
+        let (state, reloader, toast) = (state.clone(), reloader.clone(), toast_fn.clone());
+        ctx.set_config_writer(move |key, item| {
+            let paths = state.borrow().paths.clone();
+            match melatonin_core::config::write_override(
+                &melatonin_core::fs_safety::AppFs::new(&paths),
+                &paths,
+                key,
+                item,
+            ) {
+                Ok(()) => reloader.reload(),
+                Err(e) => toast(&format!("Could not save the setting: {e}")),
+            }
+        });
+    }
     let monitors = reloader.watch();
     {
         let (ctx, state, reloader, toast, win) = (

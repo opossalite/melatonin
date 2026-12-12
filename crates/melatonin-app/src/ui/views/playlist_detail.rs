@@ -14,6 +14,7 @@ use melatonin_service::{ArtworkTarget, Event, PlayerCommand, PlaylistCommand, Pl
 
 use super::listing::{RowText, SortKey, reorder, view_order};
 use super::table::{Table, TableOpts, TableRow};
+use super::track_menu::TrackMenu;
 use crate::ui::artwork;
 use crate::ui::ctx::{Ctx, fmt_total};
 use crate::ui::dialogs;
@@ -40,6 +41,21 @@ pub fn build(ctx: &Ctx, path: &Path) -> Page {
     let can_reorder = {
         let (sort, query) = (sort.clone(), query.clone());
         Rc::new(move || sort.get().0 == SortKey::Custom && query.borrow().is_empty())
+    };
+
+    // Removing entries (the Delete key and the row menu).
+    let delete: Rc<dyn Fn(Vec<u64>)> = {
+        let (ctx, st, original) = (ctx.clone(), st.clone(), original.clone());
+        Rc::new(move |keys| {
+            let Some(mut entries) = st.borrow().view.as_ref().map(|v| v.playlist.entries.clone()) else {
+                return;
+            };
+            entries.retain(|e| !keys.contains(&e.uid));
+            ctx.handle.playlists(PlaylistCommand::Save {
+                original: original.clone(),
+                entries,
+            });
+        })
     };
 
     let table = Table::new(
@@ -77,17 +93,26 @@ pub fn build(ctx: &Ctx, path: &Path) -> Page {
                 let (ctx, st) = (ctx.clone(), st.clone());
                 Rc::new(move |row| play_from(&ctx, &st.borrow(), Some(row.key)))
             },
-            on_delete: {
-                let (ctx, st, original) = (ctx.clone(), st.clone(), original.clone());
-                Rc::new(move |keys| {
-                    let Some(mut entries) = st.borrow().view.as_ref().map(|v| v.playlist.entries.clone()) else {
-                        return;
-                    };
-                    entries.retain(|e| !keys.contains(&e.uid));
-                    ctx.handle.playlists(PlaylistCommand::Save {
-                        original: original.clone(),
-                        entries,
-                    });
+            on_delete: delete.clone(),
+            menu: {
+                let (st, delete) = (st.clone(), delete.clone());
+                Rc::new(move |row| {
+                    let s = st.borrow();
+                    let view = s.view.as_ref()?;
+                    let key = row.key;
+                    let delete = delete.clone();
+                    Some(TrackMenu {
+                        path: row.path.clone()?,
+                        source: PlaybackSource::Playlist {
+                            path: view.playlist.original.clone(),
+                            name: view.playlist.name.clone(),
+                        },
+                        album: None,
+                        extra: vec![(
+                            "Remove from playlist",
+                            Rc::new(move || delete(vec![key])) as Rc<dyn Fn()>,
+                        )],
+                    })
                 })
             },
         },
@@ -95,6 +120,15 @@ pub fn build(ctx: &Ctx, path: &Path) -> Page {
 
     // ---- header ----
     let art = artwork::new_art_icon(HEADER_ART, "view-list-symbolic");
+    // The playlist and tracks the header cover was last made from (for the enlarged view).
+    let art_tracks: Rc<RefCell<(PathBuf, Vec<PathBuf>)>> = Rc::default();
+    {
+        let (ctx, art_tracks) = (ctx.clone(), art_tracks.clone());
+        artwork::on_click(&art, move |w| {
+            let (path, tracks) = art_tracks.borrow().clone();
+            artwork::present_viewer(&ctx.art, w, ArtworkTarget::Playlist(path), Some(tracks));
+        });
+    }
     let name = gtk::EditableLabel::new("");
     name.add_css_class("mel-title-xl");
     name.set_tooltip_text(Some("Click to rename"));
@@ -292,6 +326,7 @@ pub fn build(ctx: &Ctx, path: &Path) -> Page {
             conflict.set_visible(pl.conflict);
             changed.set_visible(pl.has_override && !pl.conflict);
             let tracks: Vec<PathBuf> = pl.entries.iter().filter_map(|e| e.path.clone()).collect();
+            *art_tracks.borrow_mut() = (pl.original.clone(), tracks.clone());
             artwork::show_with(
                 &ctx.art,
                 &art,

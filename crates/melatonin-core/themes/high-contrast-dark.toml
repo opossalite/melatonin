@@ -1,0 +1,38 @@
+# Built-in theme: Maximum contrast on black.
+[meta]
+name = "High Contrast Dark"
+variant = "dark"
+
+[colors]
+window_bg = "#000000"
+sidebar_bg = "#000000"
+content_bg = "#000000"
+nowplaying_bg = "#000000"
+playbar_bg = "#000000"
+topbar_bg = "#000000"
+card_bg = "#141414"
+card_hover_bg = "#262626"
+popover_bg = "#141414"
+text = "#ffffff"
+text_secondary = "#e0e0e0"
+text_disabled = "#9e9e9e"
+accent = "#ffd60a"
+accent_hover = "#ffe55c"
+on_accent = "#000000"
+border = "#ffffff1a"
+hover = "#ffffff14"
+selection = "#ffd60a55"
+playing = "#ffd60a"
+error = "#ff6b6b"
+warning = "#ffd60a"
+success = "#4cff7a"
+
+[spectrum]
+background = "#000000"
+gradient = ["#00b4ff", "#4cff7a", "#ffd60a", "#ffffff"]
+peak = "#ffffff"
+grid = "#ffffff14"
+labels = "#e0e0e0"
+waveform_played = "#ffd60a"
+waveform_unplayed = "#5c5c5c"
+waveform_cursor = "#ffffff"

@@ -99,6 +99,17 @@ impl ArtworkClient {
 
     fn push(&self, job: Job) {
         if !self.shared.pending.lock().insert((job.target.clone(), job.size)) {
+            // Already queued: a playlist's newer track list must replace the older one.
+            if matches!(job.target, ArtworkTarget::Playlist(_))
+                && let Some(queued) = self
+                    .shared
+                    .queue
+                    .lock()
+                    .iter_mut()
+                    .find(|q| q.target == job.target && q.size == job.size)
+            {
+                queued.tracks = job.tracks;
+            }
             return;
         }
         self.shared.queue.lock().push(job);
@@ -217,7 +228,13 @@ impl Worker {
             if seen.insert(album.clone()) {
                 covers.push(self.album_source(&album, cfg));
             }
-            if covers.len() >= 4 && seen.len() >= 4 {
+            // Albums without art don't count towards the four covers of the mosaic.
+            if covers
+                .iter()
+                .filter(|c| !matches!(c, ArtworkSource::Placeholder))
+                .count()
+                >= 4
+            {
                 break;
             }
         }
@@ -429,6 +446,23 @@ mod tests {
         assert!(near(px(&p, 56, 8), [250, 0, 0]), "top-right = album 0");
         assert!(near(px(&p, 8, 56), [250, 250, 0]), "bottom-left = album 3");
         assert!(near(px(&p, 56, 56), [0, 250, 0]), "bottom-right = album 1");
+    }
+
+    /// Regression: three distinct covers give the first cover alone, the fourth one makes the mosaic.
+    #[test]
+    fn the_fourth_distinct_cover_makes_the_mosaic() {
+        let mut f = fx(four_albums);
+        let m = f.music.clone();
+        let track = |i: usize| m.join(format!("Album{i}/01.flac"));
+        let playlist = f.t.path().join("grow.m3u8");
+        f.client
+            .request_playlist(playlist.clone(), vec![track(0), track(1), track(2), track(2)], 64);
+        let p = f.run().remove(0).2.unwrap();
+        assert!(!p.file_name().unwrap().to_string_lossy().starts_with("mosaic-"));
+        f.client
+            .request_playlist(playlist, vec![track(0), track(1), track(2), track(2), track(3)], 64);
+        let p = f.run().remove(0).2.unwrap();
+        assert!(p.file_name().unwrap().to_string_lossy().starts_with("mosaic-"));
     }
 
     #[test]

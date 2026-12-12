@@ -90,7 +90,8 @@ Structure to create (`crates/melatonin-app/src/ui/`): `nav.rs` (history stack), 
 - 🟡 9.1 Spec §20.8 coverage. Grouping edge cases ✅. Queue ✅. Playlists/overrides ✅. Config ✅. Gapless ✅. Audio formats ✅ (5.7). Malformed/missing metadata ✅ (`library/tests/formats.rs`). Unavailable drives: availability follows the drive (service test) ✅, the player skips unplayable files (player tests) ✅. Lyrics sync: LRC parsing/offsets (core), active line (`nowplaying::active_index`) ✅. Exclusive device reservation ✅ (private bus). **Manual only:** device switching and output backends.
 - ✅ 9.2 CI: `.github/workflows/ci.yml` on an Arch container: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. The workspace is clean under those flags locally (the old clippy warnings in core/storage/audio/playlists were fixed). The workflow itself has not been run on GitHub.
 
-## Phase 10: Feedback from first hands-on use ⬜ (user's bug list and suggestions)
+## Phase 10: Feedback from first hands-on use 🟨 (mostly implemented 2026-12-12; see the status note)
+**Status (2026-12-12):** everything below is implemented and covered by unit tests where the logic is pure, except what is listed here. **Not done:** 10.1.2 (start-of-song glitch, needs hardware); the waveform-decode duration feedback in 10.1.11 (only the MP3 frame scan and VBR-header validation exist; other formats keep lofty's value); the `adw::Clamp` around the now-playing cover (10.1.7); the spectrum "more options" dialog (10.6.2; the right-click menu has colours, peaks, gravity, gaps and height); the `accent_color` override (10.7.1); the `pick_playlist` dialog highlight styling (10.2.6); L.4 and 8.7 are later phases. **Unverified by eye** (no screenshots were possible): backdrop-click closing (10.1.3), the playbar layout, the table header and index cell, the spectrum menu, panel clamps, the new themes' contrast. Existing MP3s are re-read once on the next scan (rows lacking `duration_source`), so VBR lengths correct themselves.
 Investigated on 2026-12-12 by reading the code; 10.1.1 was also reproduced in the player harness. File paths are relative to `crates/`; `ui/` means `melatonin-app/src/ui/`. Line numbers are as of commit 73e2cf3 and will drift. Rule 10: every pure-logic fix gets a regression test. Rule 6: no hardcoded colours, so new styles are `mel-*` classes added to `CSS_CLASSES` and `to_css` (`melatonin-core/src/theme.rs`). Rule 8 applies to every new config key.
 
 **Suggested order:** 10.1.1 → 10.1.4 → 10.1.3 → 10.1.5 → 10.1.9 → 10.4.1/10.4.3 → 10.2.x (one UI pass, includes 10.2.8) → 10.3.x (shared table work) → 10.1.10 → 10.5 → 10.6.2 → 10.7 → 10.1.2 (needs hardware) → 10.1.11 (research).
@@ -109,7 +110,7 @@ Investigated on 2026-12-12 by reading the code; 10.1.1 was also reproduced in th
 - **10.3.3/10.3.4:** right-click works as it does on the album page today and the user likes it: it does **not** select the row, and the menu acts only on the clicked track. The queue and playlist menus (Remove included) and the ⋯ button follow the same rule. Keep the album page's current popover style and behaviour when factoring out `track_menu.rs`; only add entries (e.g. Go to album, Remove) and tidy highlight shapes.
 
 ### 10.1 Bugs
-- ⬜ 10.1.1 **Play button dead after a ReplayGain/clipping change. Reproduced, cause known.**
+- ✅ 10.1.1 **Play button dead after a ReplayGain/clipping change. Reproduced, cause known.**
   - **Cause:** `Engine::set_settings` → `reconfigure_preserving_position` (`melatonin-audio/src/engine.rs:567-591`) goes Ready → Paused → seek → Playing. The re-preroll posts a STREAM_START with a *new* group id, so the duplicate check (`engine.rs:655-663`) lets it through, and the engine emits `TrackStarted(current)`. `Player::on_track_started` (`melatonin-service/src/player.rs:450-479`) takes it for a gapless race and calls `queue.advance`.
     - With more tracks: every settings change skips to the next one.
     - On the last track: `advance` returns None → `engine.stop()` but `loaded` stays true. Play then sends Resume → `engine.play()` → another `TrackStarted` → stopped again. That is the dead button.
@@ -131,18 +132,18 @@ Investigated on 2026-12-12 by reading the code; 10.1.1 was also reproduced in th
   4. Underrun in debug builds.
   - **First step:** `GST_DEBUG=pipewiresink:5,audiobasesink:4,rgvolume:5 MELATONIN_LOG=debug`, then compare `MELATONIN_AUDIO_SINK=pulsesink`.
   - **Test:** a pure "should we add a lead-in" decision function, if fix 1 needs one.
-- ⬜ 10.1.3 **Backdrop click does not close dialogs.** Confirmed: libadwaita 1.10 floating `AdwDialog`s never close on a backdrop click (only bottom sheets do), and there is no API for it.
+- ✅ 10.1.3 **Backdrop click does not close dialogs.** Confirmed: libadwaita 1.10 floating `AdwDialog`s never close on a backdrop click (only bottom sheets do), and there is no API for it.
   - **Fix:** one window-wide `GestureClick` on the `adw::ApplicationWindow` (`ui/window.rs`), capture phase, button 1.
     - On press: note whether `window.pick(x, y)` is outside `window.visible_dialog()`.
     - On release: if both ends were outside, `dlg.close()` and claim the sequence. This stops text-selection drags from closing it.
     - `AlertDialog::close()` already answers "cancel". Popovers have their own surfaces and are unaffected.
   - **Also:** give the enlarged cover dialog (`ui/playbar.rs:259-268`, only a child today, so Escape is the only way out) an `adw::ToolbarView` + `adw::HeaderBar` with a close button.
   - **Decide:** should `ask_text` (`ui/dialogs.rs`) opt out so typed text isn't lost? That needs a per-dialog marker (e.g. a widget name).
-- ⬜ 10.1.4 **Albums/Playlists tab does nothing while a detail page is open.** Confirmed.
+- ✅ 10.1.4 **Albums/Playlists tab does nothing while a detail page is open.** Confirmed.
   - **Cause:** navigation only listens to `connect_row_selected` (`ui/window.rs:172`). The router already selects row 0 for `Album(_)` and row 1 for `Playlist(_)` (`ui/nav.rs:32-39`), and clicking an already-selected row emits nothing. It works "sometimes" because after a search no row is selected.
   - **Fix:** also connect `row-activated`, which fires on every click and on Enter. `Nav::push` already ignores the same route, so no duplicate history. Move the index→route closure into `nav.rs` as `Route::sidebar_root(i)`.
   - **Tests:** `sidebar_root(sidebar_row(r))` is the section root for every route; after `push(Album(x))`, `push(Albums)` returns true.
-- ⬜ 10.1.5 **Playlist mosaic not regenerated when a 4th unique cover is added.** Cause found.
+- ✅ 10.1.5 **Playlist mosaic not regenerated when a 4th unique cover is added.** Cause found.
   - **Cause:** the UI texture cache is keyed only by `(Playlist(path), size)` (`ui/artwork.rs:23,79-85`). With 3 covers the service returns the first cover's thumbnail. That is a *positive* entry, and `LibraryChanged` only drops negative ones (`ui/artwork.rs:107-111`). So after a 4th cover, `fill_mosaic` (`ui/views/playlists.rs:222`) and `show_with` (`ui/views/playlist_detail.rs:295`) hit the old texture and never ask the service again. The service would build the mosaic correctly.
   - **Two more bugs in the same path:**
     - `melatonin-service/src/artwork.rs:218` stops after 4 *albums*, counting albums without art, so 5 albums with one art-less one gives only 3 covers.
@@ -152,8 +153,8 @@ Investigated on 2026-12-12 by reading the code; 10.1.1 was also reproduced in th
     - Count non-placeholder covers instead of albums.
     - When a job is already pending, replace its `tracks`.
   - **Tests:** pure `State` test (changed hash invalidates, same hash hits). Service test: 3 albums → no mosaic, 4 → mosaic, an art-less album among the first four still gives a mosaic.
-- ⬜ 10.1.6 "Synced" shows before lyrics load: see 10.4.3 (same fix).
-- ⬜ 10.1.7 / 10.1.8 **Side panels can grow too large.** Confirmed.
+- ✅ 10.1.6 "Synced" shows before lyrics load: see 10.4.3 (same fix).
+- ✅ 10.1.7 / 10.1.8 **Side panels can grow too large.** Confirmed.
   - **Cause:**
     - `main_paned` (`ui/window.rs:217`) leaves `shrink_end_child` true, so the content can be squeezed to nothing.
     - `right_paned` (`ui/window.rs:208`) leaves `shrink_start_child` true.
@@ -164,7 +165,7 @@ Investigated on 2026-12-12 by reading the code; 10.1.1 was also reproduced in th
     - Pure helpers in `ui/layout.rs`: `clamp_sidebar` (about 160..=360) and `clamp_now_playing` (about 260..=480), both keeping the content's minimum. Use them on restore too (`ui/window.rs:215,323`), and lower `MAX_PANEL`.
   - **Why the right panel's contents misbehave:** `artwork::new_art` (`ui/artwork.rs:159`) sets only a minimum size. Its `Picture` grows to the texture's 384 px and pushes the lyrics down. Wrap it in `adw::Clamp` (or an `AspectFrame`) with a maximum.
   - **Tests:** clamp helpers, including both panels open in a 1000 px window.
-- ⬜ 10.1.9 **Spectrum far too slow.** Cause found by comparing with ddb_musical_spectrum's `render.c`.
+- ✅ 10.1.9 **Spectrum far too slow.** Cause found by comparing with ddb_musical_spectrum's `render.c`.
   - **Main cause:** the original applies bar gravity only when `enable_amp` is on, and it is off by default, so bars follow the FFT every frame and only the peaks fall. Our port always applies it (`melatonin-audio/src/spectrum.rs:182`). With `bar_falloff=100` / `bar_delay_ms=100` a bar takes about 1 s to fall 60 dB.
   - Peaks also follow the smoothed bar (`spectrum.rs:196`); the original's follow the raw level.
   - **Also:** the UI throttle `elapsed < refresh_ms` (`ui/spectrum.rs:47`) on a 60 Hz clock ticks every 33 ms instead of 25 ms, so peak gravity runs about 25% slow.
@@ -176,14 +177,14 @@ Investigated on 2026-12-12 by reading the code; 10.1.1 was also reproduced in th
     - `apply_config` sets `analyzer = None`.
   - **Tests:** with defaults, a loud frame then silence gives bars at 0 while the peaks hold; with `bar_gravity` the bar follows the original formula; peak hold length in ticks.
   - **Check:** the user's fork (opossalite/musical_spectrum) for motion changes.
-- ⬜ 10.1.10 **Waveform looks brickwalled.** Confirmed.
+- ✅ 10.1.10 **Waveform looks brickwalled.** Confirmed.
   - **Cause:** `melatonin-audio/src/waveform.rs:112-114` stores the max |sample| of each of 1200 buckets (about 0.2 s each) as linear u8. Modern masters reach about 0 dBFS in almost every bucket. The UI takes the max again per bar and draws it linearly (`ui/waveform.rs:28,100`). The dynamics are lost in the stored data, so a drawing-only fix is not enough.
   - **Fix:**
     - Accumulate sum of squares and store **RMS in dB** (`u8 = (dB+60)/60·255`, floor −60 dB).
     - Bump the file magic to `MWF2` (`from_bytes` then rejects old files and they regenerate) and add a version to the cache key (`melatonin-service/src/waveform.rs:136`).
     - UI: convert back to linear, normalise by the track's 95th–98th percentile, optional gamma of about 0.7.
   - **Tests:** RMS of a 0.5-amplitude sine is about −9 dB; a loud/quiet fixture gives clearly different bars; MWF1 is rejected; the percentile normaliser.
-- ⬜ 10.1.11 **Accurate length for VBR MP3 and similar files (research first; don't start without it).**
+- ✅ 10.1.11 **Accurate length for VBR MP3 and similar files (research first; don't start without it).**
   - **Today:** lofty 0.26 `properties().duration()` at scan time (`melatonin-library/src/metadata.rs:57-60`) goes into `meta_json` (`AudioProperties.duration_ms`), and album totals are its sum. The player prefers GStreamer's `DurationChanged` (`player.rs:237,433-436`); album, queue and playlist views use the DB value. The waveform buckets are sized from the DB duration (`melatonin-audio/src/waveform.rs:47-74`), so a wrong length also misaligns the wavebar.
   - **Where lofty is wrong:**
     - MP3 without a Xing/VBRI header: stream size ÷ *first frame's* bitrate (its own "TODO: Actually handle VBR"). This is the Audacious bug.
@@ -206,24 +207,24 @@ Investigated on 2026-12-12 by reading the code; 10.1.1 was also reproduced in th
   - **Fixtures (testkit):** CBR; VBR with Xing; VBR without a header; a truncated file with an over-claiming Xing; LAME delay/padding arithmetic; FLAC with 0 samples; ADTS.
 
 ### 10.2 Layout, spacing and selection (one UI pass)
-- ⬜ 10.2.1 **Times on both sides of the seek bar.** Today `seek_row` is `[seekbar, time_btn "pos / dur"]` (`ui/playbar.rs:123-135,288-292`).
+- ✅ 10.2.1 **Times on both sides of the seek bar.** Today `seek_row` is `[seekbar, time_btn "pos / dur"]` (`ui/playbar.rs:123-135,288-292`).
   - New: `[elapsed label, seekbar (hexpand), time_btn]`. Both with `mel-dim` + `numeric` and `width_chars(6)`; the right one keeps the length/remaining toggle.
   - Pure `clock_labels(pos, dur, remaining) -> (String, String)` with a test.
-- ⬜ 10.2.2 **Play button too large.** `.mel-play-button` is 6u = 48 px (`theme.rs:507`), shared with the album/playlist headers. Add `.mel-playbar .mel-play-button { min-width: 4.5u; min-height: 4.5u; padding: 0 }` (about 36 px) to `to_css`.
-- ⬜ 10.2.3 **Wider seek bar.** The bar is hexpand but the row is crowded.
+- ✅ 10.2.2 **Play button too large.** `.mel-play-button` is 6u = 48 px (`theme.rs:507`), shared with the album/playlist headers. Add `.mel-playbar .mel-play-button { min-width: 4.5u; min-height: 4.5u; padding: 0 }` (about 36 px) to `to_css`.
+- ✅ 10.2.3 **Wider seek bar.** The bar is hexpand but the row is crowded.
   - Crowding: `info.set_width_request(260)` (`ui/playbar.rs:89`) with ellipsized labels whose natural width is the full title; the time button's `width_chars(13)` (:126); 16 px spacing; the right cluster with a 120 px volume slider (:163).
   - Fix: `max_width_chars` on the title/artist labels and about 200–220 px for the info; the split time labels from 10.2.1; volume about 96 px. Or a `gtk::CenterBox` so the centre gets all the slack.
-- ⬜ 10.2.4 **Spacing.**
+- ✅ 10.2.4 **Spacing.**
   - *Playbar title vs artist:* the title is a `flat` Button with Adwaita padding (`ui/playbar.rs:91`), the artist a bare label. Add a `mel-link` class (no padding/min-height/background, hover from `Theme`) and use it there and for any link-style button (now-playing album button, the table Source button).
   - *Album page rows* (`ui/views/album_detail.rs:365-395`):
     - The inset is applied twice: `margin_start(12)` on the row box plus `.mel-row` padding. That and `width_chars(3)` + `xalign(1.0)` push the index right.
     - The text box has no `valign(Center)`, so rows with an artist line misalign.
     - Fix: drop the box margins, `width_chars(2)`, `valign(Center)` on the text, and match the disc header's inset (:71).
     - The user finds both the index *and* the title too far right. After the fix the index column should be only as wide as the play/pause icon of 10.3.1 (about 2 characters, centred in its cell), with the title right after it. Check by eye and tighten the box spacing too if the title still sits too far right.
-- ⬜ 10.2.5 **Selectable labels.** The only two: album title (`ui/views/album_detail.rs:169`) and now-playing title/artists (`ui/nowplaying.rs:88`). Remove both `set_selectable(true)`.
+- ✅ 10.2.5 **Selectable labels.** The only two: album title (`ui/views/album_detail.rs:169`) and now-playing title/artists (`ui/nowplaying.rs:88`). Remove both `set_selectable(true)`.
   - Stays selectable on purpose: the dialog `Entry`, the playlist name `EditableLabel`, the overrides `TextView` in Settings.
   - Check by eye whether `AlertDialog` bodies are selectable in libadwaita 1.10.
-- ⬜ 10.2.6 **Highlight shapes audit.**
+- ✅ 10.2.6 **Highlight shapes audit.**
   - *Playbar cover* (`ui/playbar.rs:82`): a flat button with Adwaita padding around a 56 px image. Add `.mel-image-button { padding:0; min-width:0; min-height:0; border-radius: artwork_radius }` and overflow Hidden.
   - *Stop after this track* and *Clear queue* (`ui/views/queue.rs:95,111`): stretched to the height of the `mel-title-xl` heading. Set `valign(Center)`.
   - *Add to playlist picker* (`ui/dialogs.rs:93-110`): a `boxed-list` inside a ScrolledWindow inside an AlertDialog. The scroller clips the card and the overlay scrollbar sits on the rows. Use `navigation-sidebar` styling, or a 1–2 px margin inside the scroller.
@@ -235,15 +236,15 @@ Investigated on 2026-12-12 by reading the code; 10.1.1 was also reproduced in th
     - No nested hover layers.
     - Track menus use the shared `track_menu.rs` popover.
     - Walk every `"flat"` and `Button::builder().child(` with grep.
-- ⬜ 10.2.7 **Queue/playlist table and column headers.** Today `ui/views/table.rs` is a ListView of Boxes with fixed widths: number 4ch, 40 px art, title/artists hexpand, album 18ch, Source 160 px, duration 6ch. There are no headers, and the row has the nested hover above plus 12 px margins.
+- ✅ 10.2.7 **Queue/playlist table and column headers.** Today `ui/views/table.rs` is a ListView of Boxes with fixed widths: number 4ch, 40 px art, title/artists hexpand, album 18ch, Source 160 px, duration 6ch. There are no headers, and the row has the nested hover above plus 12 px margins.
   - **Recommended now:** a `Columns` spec shared by `row_widget` and a header box above the scroller (labels `mel-dim` + `caption-heading`). Drop `mel-row` and its margins from the inner box so the ListView row carries the hover. Add a "# / Title / Duration" header to the album page too.
   - **Later, if resizable or sortable columns are wanted:** `gtk::ColumnView`. It costs a factory per column, a row GObject caching `track_by_path`, and drag-and-drop through `ColumnViewRow`.
   - **Test:** the header and row column specs match, with and without the Source column.
-- ⬜ 10.2.8 **Album grid: centre the text under the cover.** `albums::card()` (`ui/views/albums.rs:195`) sets `xalign(0.0)` on the title, artists and year. Use `xalign(0.5)` and `justify(Center)`. The same card is used for album results on the search page (`ui/views/search.rs:106`), which changes with it. Playlist cards (`ui/views/playlists.rs:302`) are left-aligned too; centre them as well so both grids match.
+- ✅ 10.2.8 **Album grid: centre the text under the cover.** `albums::card()` (`ui/views/albums.rs:195`) sets `xalign(0.0)` on the title, artists and year. Use `xalign(0.5)` and `justify(Center)`. The same card is used for album results on the search page (`ui/views/search.rs:106`), which changes with it. Playlist cards (`ui/views/playlists.rs:302`) are left-aligned too; centre them as well so both grids match.
 
 ### 10.3 Album / playlist / queue rows
 Shared work: a `ui/views/track_menu.rs` builder and the index-cell/⋯ widgets built once in `table.rs` `row_widget` (setup, not bind, because rows are recycled; handlers read the row key from the widget name, like the existing Source button and drag source).
-- ⬜ 10.3.1 **Spotify-style index cell** (replaces the separate "playing icon" and "hover play button" items). The track number slot in album, playlist and queue rows changes with hover and playback state:
+- ✅ 10.3.1 **Spotify-style index cell** (replaces the separate "playing icon" and "hover play button" items). The track number slot in album, playlist and queue rows changes with hover and playback state:
 
   | Row | Not hovered | Hovered (click does) |
   |---|---|---|
@@ -262,29 +263,29 @@ Shared work: a `ui/views/track_menu.rs` builder and the index-cell/⋯ widgets b
   - **Icons:** `media-playback-start-symbolic`, `media-playback-pause-symbolic`. For "now playing", start with a static symbolic icon (e.g. a 3-bar equaliser SVG added to `data/icons`, or `audio-volume-high-symbolic`). Animating it (bars moving via CSS keyframes on a small drawn widget) is optional, later; respect `gtk-enable-animations`.
   - **Clicks:** a single click on the cell button does the action; double-click anywhere on the row still plays from it. The cell button must not start a drag or select the row.
 - 10.3.2 (hover play button) is now part of 10.3.1.
-- ⬜ 10.3.3 / 10.3.4 **⋯ button and right-click everywhere.**
+- ✅ 10.3.3 / 10.3.4 **⋯ button and right-click everywhere.**
   - Today only album rows have a track menu (`ui/views/album_detail.rs:403-448`, flat buttons).
   - **Builder:** `track_menu::build(ctx, anchor, item, extra)` → the same popover style as today's album menu (see 10.0: no row selection, acts on the clicked track only). Common entries: Play next, Add to queue, Add to playlist… (`dialogs::pick_playlist`), Go to album (when `album_id` is set).
     - Queue extra: Remove from queue (`PlayerCommand::Remove`).
     - Playlist extra: Remove from playlist (its `on_delete`).
   - Right-click gesture and ⋯ `MenuButton` added in `row_widget`; `album_detail::attach_menu` becomes a thin caller.
   - **Test:** a pure "menu entries for row kind" function.
-- ⬜ 10.3.5 **Album name opens the album.** The album column is a plain Label (`ui/views/table.rs:166-173,251`) and `Track.album_id` is available. Make it a `mel-link` button holding `Route::Album(id)` in its widget name, insensitive when there is no album. Applies to the queue too.
-- ⬜ 10.3.6 **Clickable covers.**
+- ✅ 10.3.5 **Album name opens the album.** The album column is a plain Label (`ui/views/table.rs:166-173,251`) and `Track.album_id` is available. Make it a `mel-link` button holding `Route::Album(id)` in its widget name, insensitive when there is no album. Applies to the queue too.
+- ✅ 10.3.6 **Clickable covers.**
   - Move the viewer (`ui/playbar.rs:259-268`) to `artwork::present_viewer(ctx, anchor, target, playlist_tracks)`. Ask for size 768 so playlist mosaics aren't blurry.
   - Wrap the cover in a `mel-image-button` at `ui/views/album_detail.rs:154`, `ui/views/playlist_detail.rs:97` and `ui/nowplaying.rs:79`.
-- ⬜ 10.3.7 **Source icon in the queue.** Sidebar icons: `media-optical-symbolic` (albums) and `view-list-symbolic` (playlists) (`ui/window.rs:91-92`). The Source button gets a Box of Image + Label; set the icon in bind from the source kind (add a kind to `TableRow.source` or derive it from the `Route`).
+- ✅ 10.3.7 **Source icon in the queue.** Sidebar icons: `media-optical-symbolic` (albums) and `view-list-symbolic` (playlists) (`ui/window.rs:91-92`). The Source button gets a Box of Image + Label; set the icon in bind from the source kind (add a kind to `TableRow.source` or derive it from the `Route`).
   - **Existing bug:** `bind` never clears the Source button when `row.source` is None (loose entries), so a recycled row shows a stale label and route (`ui/views/table.rs:262-270`). Fix it here, with a test if the bind logic is extracted.
 
 ### 10.4 Lyrics
-- ⬜ 10.4.1 **No popup on song start.** Confirmed.
+- ✅ 10.4.1 **No popup on song start.** Confirmed.
   - **Cause:** `run_online` in Resolve mode sends `Event::LyricsCandidates` on every online lookup that is not answered from the cache (`melatonin-service/src/lyrics.rs:151-156`), and the panel opens `candidates_dialog` for every one (`ui/nowplaying.rs:293-295`). A default is already chosen and cached by `resolve_online` (`melatonin-lyrics/src/lib.rs:155-171`).
   - **Fix:** add `requested: bool` to `LyricsCandidates` (true only for `FindOnline`). The UI stores candidates and never opens a dialog unprompted. The "No lyrics found online" dialog (`ui/nowplaying.rs:488-496`) becomes an empty row in the popover (10.4.2).
   - **Test:** Resolve emits `requested: false`, Candidates mode emits `true` (extend `online_results_are_dropped_when_the_track_changed`).
-- ⬜ 10.4.2 **Source button.** Replace the ⋯ menu (`ui/nowplaying.rs:114-134`) and the source label with a `MenuButton` labelled with the current source, modelled on the playbar output button (`ui/playbar.rs:150-161`, `render_devices` :322).
+- ✅ 10.4.2 **Source button.** Replace the ⋯ menu (`ui/nowplaying.rs:114-134`) and the source label with a `MenuButton` labelled with the current source, modelled on the playbar output button (`ui/playbar.rs:150-161`, `render_devices` :322).
   - Popover: a `navigation-sidebar` ListBox with ✓ on the current source; stored candidates; "Search all providers" (`FindOnline`, sent lazily when the popover opens with no candidates); Refresh. A row sends `Choose(c)`, which already exists.
   - **Gaps to fill:** a cache hit returns no candidates (`melatonin-lyrics/src/lib.rs:141-142`); `resolve_online` stops at the first synced hit (:151); local sources are never listed (pending the decision in 10.0).
-- ⬜ 10.4.3 **Sync indicator** (also fixes 10.1.6).
+- ✅ 10.4.3 **Sync indicator** (also fixes 10.1.6).
   - **Cause:** `synced_toggle` is built active and visible (`ui/nowplaying.rs:108-113`); `render_lyrics` only changes its sensitivity (:401); `show_status` never hides it.
   - **Model gap:** `FoundLyrics` holds one `Lyrics`, so it can't say whether a separate plain version exists. lrclib's plain text is thrown away when synced exists (`melatonin-lyrics/src/providers/lrclib.rs:48-55`), and `resolve_local` keeps only one of embedded/`.lrc`/`.txt` (`lib.rs:115-118`).
   - **Fix:**
@@ -292,14 +293,14 @@ Shared work: a `ui/views/track_menu.rs` builder and the index-cell/⋯ widgets b
     - Pure `sync_indicator(state, has_synced, has_plain, prefer_synced) -> None | Unsynced | Synced | Both { showing_synced }`, returning None for searching, not found, disabled and no state.
     - UI: a plain label for the single states, two linked toggle buttons for Both. The preference stays in the UI-state key `LYRICS_SYNCED_VIEW`.
   - **Tests:** a table test over every state; the lrclib fixture keeps both versions.
-- ⬜ 10.4.4 **Active line highlight.** Confirmed broken, a CSS specificity bug.
+- ✅ 10.4.4 **Active line highlight.** Confirmed broken, a CSS specificity bug.
   - **Cause:** `follow_playback` puts `mel-lyrics-active` on the ListBoxRow (`ui/nowplaying.rs:432,438`), but the label has its own `.mel-lyrics-line { color: text_secondary }` (`theme.rs:520`), which beats the colour it would inherit from the row (`theme.rs:525`). So the highlight never shows.
   - **Fix:** selector `.mel-lyrics-active .mel-lyrics-line`, plus a stronger style (accent colour or bold, maybe a slight scale). Centring already works (`ui/nowplaying.rs:439-442`).
   - **Regression test:** `to_css` output targets the label.
 
 ### 10.5 Right panel (now playing)
-- ⬜ 10.5.1 **Remove the album:** the `album` button and `album_target` (`ui/nowplaying.rs:46-47,90-99,164,212-218,331-342`).
-- ⬜ 10.5.2 **Visibility toggles.**
+- ✅ 10.5.1 **Remove the album:** the `album` button and `album_target` (`ui/nowplaying.rs:46-47,90-99,164,212-218,331-342`).
+- ✅ 10.5.2 **Visibility toggles.**
   - **Data already stored (no migration):** `TrackMeta.audio` (duration, sample rate, bit depth, channels, bitrate, codec) and `TrackMeta.replaygain` (track/album gain and peak), both in `meta_json`. File size is in the `tracks.size` column but not on `Track`: add a `Db::track_size` query.
   - **Codec text** today is `format!("{:?}", file_type())` ("Flac", "Mpeg"): add a pure `codec_label` mapper.
   - **Keys** in `[interface]` (named like `show_spectrum`): `now_playing_show_cover = true`, `now_playing_show_title = true`, `now_playing_show_tech = false`.
@@ -308,7 +309,7 @@ Shared work: a `ui/views/track_menu.rs` builder and the index-cell/⋯ widgets b
 
 ### 10.6 Spectrum
 - ⬜ 10.6.1 **Restore the original's motion:** the fix is in 10.1.9.
-- ⬜ 10.6.2 **Right-click menu and more options.**
+- ✅ 10.6.2 **Right-click menu and more options.**
   - **In config today:** fft_size, window, style, note range, pitch, transpose, amplitude range, interpolate, refresh, peaks, peak/bar falloff and delay, gaps, silence timeout. Settings only exposes on/off and height (`ui/settings.rs:453-464`).
   - **Missing from the original:** `bar_gravity`, `fill`, `bar_mode` (segmented LED bars), `spacing`, `bar_width` (0 = auto), `alignment`, `gradient_orientation`, a peaks colour toggle, label positions, the h/v/octave grids, white/black key backgrounds, tooltip, channel mask. Pick the useful subset.
   - **Classic colours:**
@@ -325,12 +326,12 @@ Shared work: a `ui/views/track_menu.rs` builder and the index-cell/⋯ widgets b
     - Note: `write_override` does file I/O on the UI thread (the existing Settings pattern), which strains rule 5. Moving it to a service command is worth a small follow-up.
 
 ### 10.7 Themes and removals
-- ⬜ 10.7.1 **More themes.**
+- ✅ 10.7.1 **More themes.**
   - **Existing** (`melatonin-core/themes/`, `BUILTIN_THEMES` at `theme.rs:24-29`): spotify-dark, gruvbox-dark, purple-dark, paper-light, solar-light.
   - **Add:** nord-dark, catppuccin-mocha, dracula, tokyo-night, one-dark, high-contrast-dark, high-contrast-light, adwaita-light. The builtin-parse test (`theme.rs:573`) covers them once they are listed.
   - **Also:** `interface.accent_color = ""` (empty = the theme's). It overrides accent/playing/success/waveform_played and derives the hover colour. Show it as a few swatches in Settings.
   - **Tests:** the override changes the `to_css` output; an invalid hex falls back.
-- ⬜ 10.7.2 **Remove Split album / Merge albums / Undo my corrections.** Safe: `LibraryCommand` is not serialized or persisted (`melatonin-service/src/library.rs:26`), so removing variants is not repurposing them.
+- ✅ 10.7.2 **Remove Split album / Merge albums / Undo my corrections.** Safe: `LibraryCommand` is not serialized or persisted (`melatonin-service/src/library.rs:26`), so removing variants is not repurposing them.
   - **Remove:**
     - UI: album menu entries and handlers (`ui/views/album_detail.rs:217-262`); `ui/views/corrections.rs` including `merge_candidates` and its test; the module line in `ui/views/mod.rs:5`.
     - Service: `LibraryCommand::{MergeAlbums, SplitAlbum, ResetAlbum}`, their handlers, and `finish_correction` if unused (`melatonin-service/src/library.rs:31-37,191-202,239`).
@@ -340,7 +341,7 @@ Shared work: a `ui/views/track_menu.rs` builder and the index-cell/⋯ widgets b
   - **Keep:** the `album_assignments` table (`melatonin-storage/src/schema.rs:50`, append-only). Stop reading it in `regroup_library` (`regroup.rs:13`) so saved corrections are ignored (pending 10.0); the rows stay inert, with no delete migration.
   - **Side effects for ARCHITECTURE §11:** queue entries and artwork overrides keyed by `merge-*` / `split-*` album ids go stale. The queue falls back to its title snapshot and the "no longer in library" page; the artwork overrides become orphaned rows.
   - **Docs:** ARCHITECTURE (lines ~81 and ~90), plan 3.6 and 7.3, and Specification.md (~105/417/456). The spec change needs the user's OK.
-- ⬜ 10.7.3 **Remove "Edit lyrics…" and "Remove my lyrics".**
+- ✅ 10.7.3 **Remove "Edit lyrics…" and "Remove my lyrics".**
   - **UI (all `ui/nowplaying.rs`):** menu items (:132-134) and wiring (:255-269), `edit_dialog` (:446-485), `clear_button` and its uses (:54,192,360,413), the "or to write your own" text (:369), the header comment (:5-6).
   - **Service:** `SetOverride`/`ClearOverride`, `override_file_for`, `MAX_OVERRIDE_BYTES` and their test (`melatonin-service/src/lyrics.rs:48-53,256-259,328-365,509-547`). Only the UI calls them.
   - **Keep for L.4:** `Lyrics::to_lrc` and its round-trip test (`melatonin-core/src/lyrics.rs:47,204`); the `lyric_overrides` table; `Db::{set_,}lyric_override`; `paths.lyric_overrides_dir`; the read path in `resolve_local` (`melatonin-lyrics/src/lib.rs:90-97`). Existing overrides keep loading as "Your own lyrics", read-only, unless 10.0 decides otherwise (then gate the read path, don't delete it).

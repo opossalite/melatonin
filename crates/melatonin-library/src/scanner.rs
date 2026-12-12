@@ -229,6 +229,7 @@ pub fn scan_root(
         if let Some(s) = stamps.get(&path)
             && s.size == size
             && s.mtime_ns == mtime
+            && !s.outdated
         {
             summary.unchanged += 1;
             continue;
@@ -305,7 +306,10 @@ fn flush_pending(
     for ((path, size, mtime_ns), meta) in pending.drain(..).zip(metas) {
         let meta = meta.unwrap_or_else(|e| {
             on_event(ScanEvent::Warning(e));
-            Default::default()
+            // Marked as read, so an unreadable file is not retried on every scan.
+            let mut m = TrackMeta::default();
+            m.audio.duration_source = Some(melatonin_core::model::DurationSource::Reader);
+            m
         });
         batch.push(ScannedTrack {
             root_id: root.id,

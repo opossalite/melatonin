@@ -179,7 +179,7 @@ impl SpectrumAnalyzer {
     fn set_band(&mut self, b: usize, level: f64) {
         let refresh = self.cfg.refresh_ms.max(1) as f64;
         // Bars.
-        if self.cfg.bar_falloff >= 0.0 {
+        if self.cfg.bar_gravity && self.cfg.bar_falloff >= 0.0 {
             gravity(
                 &mut self.bars_db[b],
                 level,
@@ -192,8 +192,8 @@ impl SpectrumAnalyzer {
         } else {
             self.bars_db[b] = level;
         }
-        // Peaks follow the (smoothed) bar.
-        let bar = self.bars_db[b];
+        // Peaks follow the raw level, as in the original (not the gravity-smoothed bar).
+        let bar = level;
         if self.cfg.peak_falloff >= 0.0 {
             gravity(
                 &mut self.peaks_db[b],
@@ -324,6 +324,34 @@ mod tests {
             a.decay();
         }
         assert!(a.is_silent());
+    }
+
+    /// Regression: bars used to fall with gravity by default, which made the spectrum look sluggish.
+    /// By default bars follow the music every frame and only the peaks hold.
+    #[test]
+    fn bars_snap_down_by_default_but_peaks_hold() {
+        let cfg = SpectrumConfig::default();
+        assert!(!cfg.bar_gravity);
+        let mut a = SpectrumAnalyzer::new(&cfg, 44100, 0);
+        let s = sine(1000.0, 44100, a.fft_size(), 0.9);
+        a.process(&[&s]);
+        assert!(a.bars().any(|b| b > 0.5));
+        a.decay();
+        assert!(a.bars().all(|b| b == 0.0), "bars follow the (silent) input at once");
+        assert!(a.peaks().any(|p| p > 0.5), "peaks are still held");
+    }
+
+    #[test]
+    fn bars_fall_slowly_with_bar_gravity_on() {
+        let cfg = SpectrumConfig {
+            bar_gravity: true,
+            ..Default::default()
+        };
+        let mut a = SpectrumAnalyzer::new(&cfg, 44100, 0);
+        let s = sine(1000.0, 44100, a.fft_size(), 0.9);
+        a.process(&[&s]);
+        a.decay();
+        assert!(a.bars().any(|b| b > 0.5), "the bar is held for the delay");
     }
 
     #[test]

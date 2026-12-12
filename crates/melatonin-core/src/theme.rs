@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::config::deep_merge;
+use crate::config::{SpectrumColorScheme, deep_merge};
 
 pub const DEFAULT_THEME: &str = "spotify-dark";
 
@@ -27,6 +27,17 @@ pub const BUILTIN_THEMES: &[(&str, &str)] = &[
     ("purple-dark", include_str!("../themes/purple-dark.toml")),
     ("paper-light", include_str!("../themes/paper-light.toml")),
     ("solar-light", include_str!("../themes/solar-light.toml")),
+    ("nord-dark", include_str!("../themes/nord-dark.toml")),
+    ("catppuccin-mocha", include_str!("../themes/catppuccin-mocha.toml")),
+    ("dracula", include_str!("../themes/dracula.toml")),
+    ("tokyo-night", include_str!("../themes/tokyo-night.toml")),
+    ("one-dark", include_str!("../themes/one-dark.toml")),
+    ("high-contrast-dark", include_str!("../themes/high-contrast-dark.toml")),
+    (
+        "high-contrast-light",
+        include_str!("../themes/high-contrast-light.toml"),
+    ),
+    ("adwaita-light", include_str!("../themes/adwaita-light.toml")),
 ];
 
 /// CSS classes the generated stylesheet styles. The UI must use these, not inline colours.
@@ -46,6 +57,10 @@ pub const CSS_CLASSES: &[&str] = &[
     "mel-subtitle",
     "mel-dim",
     "mel-play-button",
+    "mel-link",
+    "mel-image-button",
+    "mel-icon-button",
+    "mel-row-hover",
     "mel-artwork",
     "mel-lyrics-line",
     "mel-lyrics-active",
@@ -198,6 +213,36 @@ pub struct SpectrumColors {
     pub waveform_played: Color,
     pub waveform_unplayed: Color,
     pub waveform_cursor: Color,
+}
+
+/// The spectrum-only colours of the classic palette (`themes/spectrum-classic.toml`).
+#[derive(Deserialize)]
+struct SpectrumPalette {
+    background: Color,
+    gradient: Vec<Color>,
+    peak: Color,
+    grid: Color,
+    labels: Color,
+}
+
+/// The spectrum colours to draw with: the theme's, or the classic palette laid over them (the seek
+/// bar's waveform colours always come from the theme).
+pub fn spectrum_colors(theme: &SpectrumColors, scheme: SpectrumColorScheme) -> SpectrumColors {
+    match scheme {
+        SpectrumColorScheme::Theme => theme.clone(),
+        SpectrumColorScheme::Classic => {
+            let p: SpectrumPalette = toml::from_str(include_str!("../themes/spectrum-classic.toml"))
+                .expect("the embedded classic palette is valid");
+            SpectrumColors {
+                background: p.background,
+                gradient: p.gradient,
+                peak: p.peak,
+                grid: p.grid,
+                labels: p.labels,
+                ..theme.clone()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -515,6 +560,40 @@ pub fn to_css(t: &Theme) -> String {
             ".mel-play-button:hover {{ background-color: {}; }}",
             c.accent_hover.to_css()
         ),
+        // The playbar's play button is smaller than the big one in album/playlist headers.
+        format!(
+            ".mel-playbar .mel-play-button {{ min-width: {}px; min-height: {}px; padding: 0; }}",
+            u * 4.5,
+            u * 4.5
+        ),
+        // A text button that looks like a label (no padding, so it lines up with the labels around it).
+        r(
+            ".mel-link { padding: 0; min-width: 0; min-height: 0; background: none; border: none; box-shadow: none; } \
+             .mel-link:hover { background: none; text-decoration: underline; }",
+        ),
+        // A button around an image: the highlight is exactly the image's shape.
+        format!(
+            "button.mel-image-button {{ padding: 0; min-width: 0; min-height: 0; border-radius: {}px; }} \
+             button.mel-image-button .mel-artwork {{ border-radius: {}px; }}",
+            sh.artwork_radius, sh.artwork_radius
+        ),
+        format!(
+            "button.mel-icon-button {{ padding: {}px; min-width: 0; min-height: 0; border-radius: {}px; }}",
+            u * 0.5,
+            sh.button_radius
+        ),
+        // Revealed when the row is hovered or has keyboard focus; takes no extra room when hidden.
+        r(".mel-row-hover { opacity: 0; transition: opacity 100ms ease; } \
+             row:hover .mel-row-hover, .mel-row:hover .mel-row-hover, .mel-row-hover:focus { opacity: 1; }"),
+        // Track tables (queue, playlist): the list's own row carries the one hover/selection highlight.
+        format!(
+            "listview.mel-content > row {{ border-radius: {}px; }} \
+             listview.mel-content > row:hover {{ background-color: {}; }} \
+             listview.mel-content > row:selected {{ background-color: {}; }}",
+            sh.radius_small,
+            c.hover.to_css(),
+            c.selection.to_css()
+        ),
         format!(".mel-artwork {{ border-radius: {}px; }}", sh.artwork_radius),
         format!(
             ".mel-lyrics-line {{ color: {}; font-size: {}pt; font-weight: {}; transition: color 200ms ease; }}",
@@ -522,7 +601,12 @@ pub fn to_css(t: &Theme) -> String {
             ty.base_size_pt * ty.lyrics_scale,
             ty.bold_weight
         ),
-        format!(".mel-lyrics-active {{ color: {}; }}", c.text.to_css()),
+        // The class sits on the row, the colour on the label inside it: target the label so it wins.
+        format!(
+            ".mel-lyrics-active, .mel-lyrics-active .mel-lyrics-line {{ color: {}; font-weight: {}; }}",
+            c.accent.to_css(),
+            ty.bold_weight
+        ),
         format!(
             ".mel-badge {{ background-color: {}; color: {}; border-radius: {}px; padding: 0 {}px; }}",
             c.accent.to_css(),
@@ -575,6 +659,30 @@ mod tests {
             assert!(!th.spectrum.gradient.is_empty());
             assert!(to_css(&th).contains("--accent-bg-color"));
         }
+    }
+
+    /// Regression: the active-line colour was set on the row but overridden by the label's own colour.
+    #[test]
+    fn active_lyric_line_style_targets_the_label() {
+        let t = tempfile::tempdir().unwrap();
+        let css = to_css(&load_theme(&dirs(&t), "spotify-dark").unwrap());
+        assert!(css.contains(".mel-lyrics-active .mel-lyrics-line"), "css: {css}");
+    }
+
+    #[test]
+    fn the_classic_spectrum_palette_replaces_only_the_spectrum_colours() {
+        let t = tempfile::tempdir().unwrap();
+        let th = load_theme(&dirs(&t), "spotify-dark").unwrap();
+        assert_eq!(spectrum_colors(&th.spectrum, SpectrumColorScheme::Theme), th.spectrum);
+        let c = spectrum_colors(&th.spectrum, SpectrumColorScheme::Classic);
+        assert_eq!(c.gradient.len(), 6);
+        assert_eq!(c.gradient[0], Color::parse("#002064").unwrap(), "bottom is dark blue");
+        assert_eq!(c.gradient[5], Color::parse("#FF0000").unwrap(), "top is red");
+        assert_eq!(c.background, Color::parse("#000000").unwrap());
+        assert_eq!(
+            c.waveform_played, th.spectrum.waveform_played,
+            "the seek bar keeps the theme"
+        );
     }
 
     #[test]

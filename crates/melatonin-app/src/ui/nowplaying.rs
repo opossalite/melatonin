@@ -1,9 +1,14 @@
-//! Now-playing panel (plan 7.7): cover, title, artists, album link and the lyrics.
+//! Now-playing panel (plan 7.7, 10.4, 10.5): cover, title and artists, optional technical details
+//! and the lyrics.
+//!
+//! What the panel shows is up to the user (cover, title and artists, technical details): the ⋯
+//! menu toggles each, stored in the `interface.now_playing_*` settings.
 //!
 //! Synced lyrics highlight the line being sung and keep it in the middle of the panel (a 100 ms
-//! timer that only does work while the panel is on screen); clicking a line seeks there. The
-//! toggle switches to the plain text of the same lyrics. The ⋯ menu re-reads the lyrics, lets you
-//! pick another online result, or write your own (stored by Melatonin, never in your files).
+//! timer that only does work while the panel is on screen); clicking a line seeks there. The sync
+//! indicator reads None / Unsynced / Synced, or two buttons to switch when both versions exist.
+//! The source button (like the output button in the playbar) lists where the lyrics can come from.
+//! Nothing here asks which lyrics to use: a default is picked automatically.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -12,14 +17,15 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use melatonin_core::lyrics::Lyrics;
+use melatonin_core::model::TrackMeta;
 use melatonin_service::{
-    ArtworkTarget, Candidate, Event, LyricsCommand, LyricsSource, LyricsState, PlayerCommand, PlayerSnapshot,
+    ArtworkTarget, Candidate, Event, FoundLyrics, LyricsCommand, LyricsSource, LyricsState, PlayerCommand,
+    PlayerSnapshot,
 };
 use melatonin_storage::state_keys;
 
 use super::artwork;
-use super::ctx::Ctx;
-use super::nav::Route;
+use super::ctx::{Ctx, fmt_clock};
 
 const ART: i32 = 280;
 
@@ -32,6 +38,120 @@ struct Lines {
     active: Option<usize>,
 }
 
+/// What the sync indicator in the lyrics header shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncIndicator {
+    /// No lyrics (also while they load or are turned off).
+    None,
+    /// Only plain text exists (not clickable).
+    Unsynced,
+    /// Only synced lyrics exist (not clickable).
+    Synced,
+    /// Both exist: two buttons, the shown one is active.
+    Both { synced_shown: bool },
+}
+
+pub fn sync_indicator(found: Option<&FoundLyrics>, prefer_synced: bool) -> SyncIndicator {
+    match found {
+        None => SyncIndicator::None,
+        Some(f) if !f.lyrics.synced => SyncIndicator::Unsynced,
+        Some(f) if f.plain.is_some() => SyncIndicator::Both {
+            synced_shown: prefer_synced,
+        },
+        Some(_) => SyncIndicator::Synced,
+    }
+}
+
+/// The version of the lyrics to show.
+pub fn lyrics_to_show(f: &FoundLyrics, prefer_synced: bool) -> &Lyrics {
+    match (&f.plain, prefer_synced) {
+        (Some(plain), false) if f.lyrics.synced => plain,
+        _ => &f.lyrics,
+    }
+}
+
+/// Short name of a lyrics source for the source button and its popover.
+pub fn source_name(source: &LyricsSource) -> String {
+    match source {
+        LyricsSource::Override => "Your own lyrics".to_string(),
+        LyricsSource::Embedded => "File tags".to_string(),
+        LyricsSource::LocalFile(p) => p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Lyrics file".into()),
+        LyricsSource::Online { provider, .. } => provider.clone(),
+    }
+}
+
+/// The technical details of a track as (label, value) lines; unknown values are left out.
+pub fn tech_lines(meta: &TrackMeta) -> Vec<(&'static str, String)> {
+    let a = &meta.audio;
+    let mut out = Vec::new();
+    if let Some(c) = a.codec.as_ref().filter(|c| !c.is_empty()) {
+        out.push(("Format", c.clone()));
+    }
+    if let Some(r) = a.sample_rate {
+        let khz = f64::from(r) / 1000.0;
+        out.push((
+            "Sample rate",
+            if (khz - khz.round()).abs() < 0.05 {
+                format!("{khz:.0} kHz")
+            } else {
+                format!("{khz:.1} kHz")
+            },
+        ));
+    }
+    if let Some(b) = a.bit_depth {
+        out.push(("Bit depth", format!("{b}-bit")));
+    }
+    if let Some(c) = a.channels {
+        out.push((
+            "Channels",
+            match c {
+                1 => "Mono".to_string(),
+                2 => "Stereo".to_string(),
+                n => format!("{n} channels"),
+            },
+        ));
+    }
+    if let Some(b) = a.bitrate_kbps {
+        out.push(("Bitrate", format!("{b} kbps")));
+    }
+    if let Some(d) = a.duration_ms {
+        out.push(("Length", fmt_clock(d)));
+    }
+    let rg = &meta.replaygain;
+    if let Some(g) = rg.track_gain_db {
+        out.push((
+            "Track gain",
+            match rg.track_peak {
+                Some(p) => format!("{g:+.1} dB (peak {p:.2})"),
+                None => format!("{g:+.1} dB"),
+            },
+        ));
+    }
+    if let Some(g) = rg.album_gain_db {
+        out.push((
+            "Album gain",
+            match rg.album_peak {
+                Some(p) => format!("{g:+.1} dB (peak {p:.2})"),
+                None => format!("{g:+.1} dB"),
+            },
+        ));
+    }
+    out
+}
+
+/// What a row of the source popover does when activated.
+#[derive(Clone)]
+enum RowAction {
+    None,
+    Local(FoundLyrics),
+    Choose(Candidate),
+    Search,
+    Refresh,
+}
+
 #[derive(Clone)]
 pub struct NowPlaying {
     root: gtk::Box,
@@ -41,24 +161,41 @@ pub struct NowPlaying {
 struct Inner {
     ctx: Ctx,
     art: gtk::Stack,
+    /// The track whose cover is shown (the enlarged view opens it).
+    art_track: Rc<RefCell<Option<PathBuf>>>,
     title: gtk::Label,
     artists: gtk::Label,
-    album: gtk::Button,
-    album_target: RefCell<Option<Route>>,
-    source_label: gtk::Label,
+    tech_box: gtk::Box,
+    has_tech: Cell<bool>,
+    view_checks: [gtk::CheckButton; 3],
+    /// Set while the checks are being synced from the config (so that does not write it back).
+    applying: Cell<bool>,
     stack: gtk::Stack,
     status: adw::StatusPage,
     list: gtk::ListBox,
     scroller: gtk::ScrolledWindow,
-    synced_toggle: gtk::ToggleButton,
-    clear_button: gtk::Button,
+    sync_label: gtk::Label,
+    sync_buttons: gtk::Box,
+    synced_btn: gtk::ToggleButton,
+    plain_btn: gtk::ToggleButton,
+    source_button: gtk::MenuButton,
+    source_pop: gtk::Popover,
+    source_list: gtk::ListBox,
+    source_actions: RefCell<Vec<RowAction>>,
     entry: Cell<Option<u64>>,
     track: RefCell<Option<PathBuf>>,
-    lyrics: RefCell<Option<(Lyrics, LyricsSource)>>,
+    found: RefCell<Option<FoundLyrics>>,
+    local_sources: RefCell<Vec<FoundLyrics>>,
+    candidates: RefCell<Vec<Candidate>>,
+    /// An online search the user asked for is running.
+    searching: Cell<bool>,
+    /// An online search finished for this track (so an empty list means "nothing found").
+    searched: Cell<bool>,
     lines: RefCell<Lines>,
     /// Lyrics that arrived before the player said the track changed (the services run in
     /// parallel, so the order of their events is not fixed).
     early: RefCell<Option<(PathBuf, LyricsState)>>,
+    early_local: RefCell<Option<(PathBuf, Vec<FoundLyrics>)>>,
     prefer_synced: Cell<bool>,
 }
 
@@ -78,6 +215,15 @@ impl NowPlaying {
 
         let art = artwork::new_art(ART);
         art.set_halign(gtk::Align::Center);
+        let art_track: Rc<RefCell<Option<PathBuf>>> = Rc::default();
+        {
+            let (ctx, art_track) = (ctx.clone(), art_track.clone());
+            artwork::on_click(&art, move |w| {
+                if let Some(p) = art_track.borrow().clone() {
+                    artwork::present_viewer(&ctx.art, w, ArtworkTarget::Track(p), None);
+                }
+            });
+        }
         let title = gtk::Label::new(None);
         title.add_css_class("mel-title");
         let artists = gtk::Label::new(None);
@@ -85,59 +231,65 @@ impl NowPlaying {
         for l in [&title, &artists] {
             l.set_wrap(true);
             l.set_xalign(0.0);
-            l.set_selectable(true);
         }
-        let album = gtk::Button::builder()
-            .css_classes(["flat"])
-            .halign(gtk::Align::Start)
-            .build();
-        let album_label = gtk::Label::new(None);
-        album_label.set_xalign(0.0);
-        album_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        album_label.add_css_class("mel-dim");
-        album.set_child(Some(&album_label));
-        album.set_visible(false);
+        let tech_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        tech_box.set_visible(false);
 
-        // Lyrics header.
+        // Panel options: what the panel shows.
+        let view_col = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let view_pop = gtk::Popover::new();
+        view_pop.set_child(Some(&view_col));
+        let view_checks = ["Cover", "Title and artists", "Technical details"].map(|label| {
+            let c = gtk::CheckButton::with_label(label);
+            c.set_margin_start(6);
+            c.set_margin_end(6);
+            c.set_margin_top(3);
+            c.set_margin_bottom(3);
+            view_col.append(&c);
+            c
+        });
+        let view_button = gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text("What this panel shows")
+            .popover(&view_pop)
+            .css_classes(["flat"])
+            .build();
+        view_button.update_property(&[gtk::accessible::Property::Label("What this panel shows")]);
+
+        // Lyrics header: heading, sync indicator, source button, panel options.
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         header.set_margin_top(8);
         let heading = gtk::Label::new(Some("Lyrics"));
         heading.add_css_class("mel-title");
         heading.set_hexpand(true);
         heading.set_xalign(0.0);
-        let synced_toggle = gtk::ToggleButton::builder()
-            .label("Synced")
-            .tooltip_text("Follow the song line by line")
+        let sync_label = gtk::Label::new(Some("None"));
+        sync_label.add_css_class("mel-dim");
+        let synced_btn = gtk::ToggleButton::with_label("Synced");
+        let plain_btn = gtk::ToggleButton::with_label("Unsynced");
+        plain_btn.set_group(Some(&synced_btn));
+        let sync_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        sync_buttons.add_css_class("linked");
+        sync_buttons.append(&synced_btn);
+        sync_buttons.append(&plain_btn);
+        sync_buttons.set_visible(false);
+        let source_list = gtk::ListBox::new();
+        source_list.set_selection_mode(gtk::SelectionMode::None);
+        source_list.add_css_class("navigation-sidebar");
+        let source_pop = gtk::Popover::new();
+        source_pop.set_child(Some(&source_list));
+        let source_button = gtk::MenuButton::builder()
+            .label("Source")
+            .tooltip_text("Where the lyrics come from")
+            .popover(&source_pop)
             .css_classes(["flat"])
-            .active(true)
             .build();
-        let menu_col = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let pop = gtk::Popover::new();
-        pop.set_child(Some(&menu_col));
-        let menu = gtk::MenuButton::builder()
-            .icon_name("view-more-symbolic")
-            .tooltip_text("Lyrics options")
-            .popover(&pop)
-            .css_classes(["flat"])
-            .build();
-        menu.update_property(&[gtk::accessible::Property::Label("Lyrics options")]);
-        let item = |label: &str| {
-            let b = gtk::Button::with_label(label);
-            b.add_css_class("flat");
-            menu_col.append(&b);
-            b
-        };
-        let refresh = item("Refresh lyrics");
-        let choose = item("Choose another result…");
-        let edit = item("Edit lyrics…");
-        let clear_button = item("Remove my lyrics");
-        clear_button.set_visible(false);
+        source_button.update_property(&[gtk::accessible::Property::Label("Lyrics source")]);
         header.append(&heading);
-        header.append(&synced_toggle);
-        header.append(&menu);
-        let source_label = gtk::Label::new(None);
-        source_label.add_css_class("mel-dim");
-        source_label.set_xalign(0.0);
+        header.append(&sync_label);
+        header.append(&sync_buttons);
+        header.append(&source_button);
+        header.append(&view_button);
 
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::None);
@@ -161,9 +313,8 @@ impl NowPlaying {
             art.upcast_ref::<gtk::Widget>(),
             title.upcast_ref(),
             artists.upcast_ref(),
-            album.upcast_ref(),
+            tech_box.upcast_ref(),
             header.upcast_ref(),
-            source_label.upcast_ref(),
             stack.upcast_ref(),
         ] {
             root.append(w);
@@ -175,30 +326,45 @@ impl NowPlaying {
             .ok()
             .flatten()
             .unwrap_or(true);
-        synced_toggle.set_active(prefer_synced);
         let inner = Rc::new(Inner {
             ctx: ctx.clone(),
             art,
+            art_track,
             title,
             artists,
-            album,
-            album_target: RefCell::default(),
-            source_label,
+            tech_box,
+            has_tech: Cell::new(false),
+            view_checks,
+            applying: Cell::new(false),
             stack,
             status,
             list,
             scroller,
-            synced_toggle: synced_toggle.clone(),
-            clear_button: clear_button.clone(),
+            sync_label,
+            sync_buttons,
+            synced_btn,
+            plain_btn,
+            source_button,
+            source_pop,
+            source_list,
+            source_actions: RefCell::default(),
             entry: Cell::new(None),
             track: RefCell::default(),
-            lyrics: RefCell::default(),
+            found: RefCell::default(),
+            local_sources: RefCell::default(),
+            candidates: RefCell::default(),
+            searching: Cell::new(false),
+            searched: Cell::new(false),
             lines: RefCell::default(),
             early: RefCell::default(),
+            early_local: RefCell::default(),
             prefer_synced: Cell::new(prefer_synced),
         });
         let this = NowPlaying { root, inner };
-        this.wire(&pop, &refresh, &choose, &edit);
+        this.wire();
+        this.apply_config();
+        this.inner.update_sync_indicator();
+        this.inner.render_sources();
         this
     }
 
@@ -206,24 +372,49 @@ impl NowPlaying {
         &self.root
     }
 
-    fn wire(&self, pop: &gtk::Popover, refresh: &gtk::Button, choose: &gtk::Button, edit: &gtk::Button) {
+    /// Re-read what the panel shows from the settings.
+    pub fn apply_config(&self) {
         let i = &self.inner;
-        {
-            let (ctx, target) = (i.ctx.clone(), self.inner.clone());
-            i.album.connect_clicked(move |_| {
-                if let Some(r) = target.album_target.borrow().clone() {
-                    ctx.navigate(r);
+        let cfg = i.ctx.state.borrow().config.interface.clone();
+        i.applying.set(true);
+        for (check, on) in i.view_checks.iter().zip([
+            cfg.now_playing_show_cover,
+            cfg.now_playing_show_title,
+            cfg.now_playing_show_tech,
+        ]) {
+            check.set_active(on);
+        }
+        i.applying.set(false);
+        i.art.set_visible(cfg.now_playing_show_cover);
+        i.title.set_visible(cfg.now_playing_show_title);
+        i.artists.set_visible(cfg.now_playing_show_title);
+        i.tech_box.set_visible(cfg.now_playing_show_tech && i.has_tech.get());
+    }
+
+    fn wire(&self) {
+        let i = &self.inner;
+        // Panel options write the settings (the reload then calls `apply_config`).
+        for (check, key) in i.view_checks.iter().zip([
+            "now_playing_show_cover",
+            "now_playing_show_title",
+            "now_playing_show_tech",
+        ]) {
+            let inner = i.clone();
+            check.connect_toggled(move |c| {
+                if !inner.applying.get() {
+                    inner.ctx.set_config_bool(&["interface", key], c.is_active());
                 }
             });
         }
-        {
+        // Sync buttons (only visible when both versions exist).
+        for (btn, synced) in [(&i.synced_btn, true), (&i.plain_btn, false)] {
             let inner = i.clone();
-            i.synced_toggle.connect_toggled(move |b| {
-                inner.prefer_synced.set(b.is_active());
-                inner
-                    .ctx
-                    .handle
-                    .save_ui_state(state_keys::LYRICS_SYNCED_VIEW, &b.is_active());
+            btn.connect_toggled(move |b| {
+                if !b.is_active() || inner.applying.get() {
+                    return;
+                }
+                inner.prefer_synced.set(synced);
+                inner.ctx.handle.save_ui_state(state_keys::LYRICS_SYNCED_VIEW, &synced);
                 inner.render_lyrics();
             });
         }
@@ -238,32 +429,42 @@ impl NowPlaying {
                 }
             });
         }
+        // The source popover: opening it looks for online alternatives once per track.
         {
-            let (inner, pop) = (i.clone(), pop.clone());
-            refresh.connect_clicked(move |_| {
-                pop.popdown();
-                inner.ctx.handle.lyrics(LyricsCommand::Refresh);
-            });
-        }
-        {
-            let (inner, pop) = (i.clone(), pop.clone());
-            choose.connect_clicked(move |_| {
-                pop.popdown();
-                inner.ctx.handle.lyrics(LyricsCommand::FindOnline);
-            });
-        }
-        {
-            let (inner, pop, root) = (i.clone(), pop.clone(), self.root.clone());
-            edit.connect_clicked(move |_| {
-                pop.popdown();
-                inner.edit_dialog(&root);
+            let inner = i.clone();
+            i.source_pop.connect_show(move |_| {
+                if !inner.searched.get() && !inner.searching.get() && inner.track.borrow().is_some() {
+                    inner.searching.set(true);
+                    inner.ctx.handle.lyrics(LyricsCommand::FindOnline);
+                }
+                inner.render_sources();
             });
         }
         {
             let inner = i.clone();
-            i.clear_button.connect_clicked(move |_| {
-                if let Some(t) = inner.track.borrow().clone() {
-                    inner.ctx.handle.lyrics(LyricsCommand::ClearOverride(t));
+            i.source_list.connect_row_activated(move |_, row| {
+                let action = inner.source_actions.borrow().get(row.index() as usize).cloned();
+                match action {
+                    Some(RowAction::Local(f)) => {
+                        inner.source_pop.popdown();
+                        inner.ctx.handle.lyrics(LyricsCommand::UseLocal(f));
+                    }
+                    Some(RowAction::Choose(c)) => {
+                        inner.source_pop.popdown();
+                        inner.ctx.handle.lyrics(LyricsCommand::Choose(c));
+                    }
+                    Some(RowAction::Search) => {
+                        inner.searching.set(true);
+                        inner.ctx.handle.lyrics(LyricsCommand::FindOnline);
+                        inner.render_sources();
+                    }
+                    Some(RowAction::Refresh) => {
+                        inner.source_pop.popdown();
+                        inner.searched.set(false);
+                        inner.candidates.borrow_mut().clear();
+                        inner.ctx.handle.lyrics(LyricsCommand::Refresh);
+                    }
+                    Some(RowAction::None) | None => {}
                 }
             });
         }
@@ -290,8 +491,28 @@ impl NowPlaying {
                     *i.early.borrow_mut() = Some((track.clone(), state.clone()));
                 }
             }
-            Event::LyricsCandidates { track, candidates } if i.track.borrow().as_ref() == Some(track) => {
-                i.candidates_dialog(&self.root, candidates.clone());
+            Event::LyricsLocal { track, sources } => {
+                if i.track.borrow().as_ref() == Some(track) {
+                    *i.local_sources.borrow_mut() = sources.clone();
+                    i.render_sources();
+                } else {
+                    *i.early_local.borrow_mut() = Some((track.clone(), sources.clone()));
+                }
+            }
+            Event::LyricsCandidates {
+                track,
+                candidates,
+                requested,
+            } if i.track.borrow().as_ref() == Some(track) => {
+                if *requested {
+                    i.searching.set(false);
+                    i.searched.set(true);
+                    *i.candidates.borrow_mut() = candidates.clone();
+                } else if i.candidates.borrow().is_empty() {
+                    // An automatic lookup's alternatives: kept for the popover, nothing opens.
+                    *i.candidates.borrow_mut() = candidates.clone();
+                }
+                i.render_sources();
             }
             _ => {}
         }
@@ -310,13 +531,18 @@ impl Inner {
             return;
         }
         self.entry.set(id);
-        *self.lyrics.borrow_mut() = None;
+        *self.found.borrow_mut() = None;
         *self.lines.borrow_mut() = Lines::default();
+        self.local_sources.borrow_mut().clear();
+        self.candidates.borrow_mut().clear();
+        self.searching.set(false);
+        self.searched.set(false);
         let Some(e) = &s.current else {
             *self.track.borrow_mut() = None;
+            *self.art_track.borrow_mut() = None;
             self.title.set_text("");
             self.artists.set_text("");
-            self.album.set_visible(false);
+            self.set_tech(None);
             self.art.set_visible_child_name("none");
             self.show_status("Nothing playing", "");
             return;
@@ -328,59 +554,110 @@ impl Inner {
                 self.title.set_text(&t.display_title());
                 self.artists
                     .set_text(&t.meta.artists.join(&self.ctx.artist_separator()));
-                let album = t.meta.album.clone().filter(|a| !a.is_empty());
-                self.album.set_visible(album.is_some());
-                if let (Some(a), Some(l)) = (&album, self.album.child().and_downcast::<gtk::Label>()) {
-                    l.set_text(a);
-                }
-                *self.album_target.borrow_mut() = t.album_id.clone().map(Route::Album);
-                self.album.set_sensitive(t.album_id.is_some());
+                self.set_tech(Some(&t.meta));
             }
             None => {
                 self.title.set_text(&melatonin_core::model::file_stem_lossy(&e.path));
                 self.artists.set_text("");
-                self.album.set_visible(false);
+                self.set_tech(None);
             }
         }
+        *self.art_track.borrow_mut() = Some(e.path.clone());
         artwork::show(&self.ctx.art, &self.art, ArtworkTarget::Track(e.path.clone()), 384);
         self.show_status("Looking for lyrics…", "");
+        if let Some((track, sources)) = self.early_local.borrow_mut().take()
+            && track == e.path
+        {
+            *self.local_sources.borrow_mut() = sources;
+        }
         let early = self.early.borrow_mut().take();
         if let Some((track, state)) = early
             && track == e.path
         {
             self.on_lyrics(&state);
         }
+        self.render_sources();
+    }
+
+    /// Fill the technical details (`None`: nothing to show).
+    fn set_tech(&self, meta: Option<&TrackMeta>) {
+        while let Some(c) = self.tech_box.first_child() {
+            self.tech_box.remove(&c);
+        }
+        let lines = meta.map(tech_lines).unwrap_or_default();
+        for (label, value) in &lines {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let l = gtk::Label::new(Some(label));
+            l.add_css_class("mel-dim");
+            l.set_xalign(0.0);
+            l.set_hexpand(true);
+            let v = gtk::Label::new(Some(value));
+            v.set_xalign(1.0);
+            v.set_wrap(true);
+            v.add_css_class("numeric");
+            row.append(&l);
+            row.append(&v);
+            self.tech_box.append(&row);
+        }
+        self.has_tech.set(!lines.is_empty());
+        let show = self.ctx.state.borrow().config.interface.now_playing_show_tech;
+        self.tech_box.set_visible(show && !lines.is_empty());
     }
 
     fn show_status(&self, title: &str, description: &str) {
         self.status.set_title(title);
         self.status.set_description(Some(description));
         self.stack.set_visible_child_name("status");
-        self.source_label.set_text("");
-        self.clear_button.set_visible(false);
+        *self.found.borrow_mut() = None;
+        self.update_sync_indicator();
+        self.source_button.set_label("Source");
     }
 
     fn on_lyrics(&self, state: &LyricsState) {
         match state {
             LyricsState::Disabled => self.show_status("Lyrics are turned off", "You can turn them on in the settings."),
             LyricsState::Searching => self.show_status("Looking for lyrics…", "Asking the online providers."),
-            LyricsState::NotFound => self.show_status(
-                "No lyrics found",
-                "Use the ⋯ menu to choose another result or to write your own.",
-            ),
+            LyricsState::NotFound => self.show_status("No lyrics found", "Try the source button to search again."),
             LyricsState::Found(f) => {
-                *self.lyrics.borrow_mut() = Some((f.lyrics.clone(), f.source.clone()));
+                *self.found.borrow_mut() = Some(f.clone());
                 self.render_lyrics();
             }
         }
+        self.render_sources();
+    }
+
+    /// The indicator in the header: None, Unsynced, Synced, or both as buttons.
+    fn update_sync_indicator(&self) {
+        let found = self.found.borrow();
+        let ind = sync_indicator(found.as_ref(), self.prefer_synced.get());
+        self.applying.set(true);
+        match ind {
+            SyncIndicator::None | SyncIndicator::Unsynced | SyncIndicator::Synced => {
+                self.sync_buttons.set_visible(false);
+                self.sync_label.set_visible(true);
+                self.sync_label.set_text(match ind {
+                    SyncIndicator::Unsynced => "Unsynced",
+                    SyncIndicator::Synced => "Synced",
+                    _ => "None",
+                });
+            }
+            SyncIndicator::Both { synced_shown } => {
+                self.sync_label.set_visible(false);
+                self.sync_buttons.set_visible(true);
+                self.synced_btn.set_active(synced_shown);
+                self.plain_btn.set_active(!synced_shown);
+            }
+        }
+        self.applying.set(false);
     }
 
     fn render_lyrics(&self) {
-        let Some((lyrics, source)) = self.lyrics.borrow().clone() else {
+        let Some(found) = self.found.borrow().clone() else {
             return;
         };
         self.list.remove_all();
-        let synced = lyrics.synced && self.prefer_synced.get();
+        let lyrics = lyrics_to_show(&found, self.prefer_synced.get()).clone();
+        let synced = lyrics.synced;
         let mut lines = Lines {
             synced,
             ..Default::default()
@@ -389,6 +666,7 @@ impl Inner {
             let label = gtk::Label::new(Some(if l.text.is_empty() { " " } else { &l.text }));
             label.set_wrap(true);
             label.set_xalign(0.0);
+            label.set_selectable(false);
             label.add_css_class("mel-lyrics-line");
             let row = gtk::ListBoxRow::new();
             row.set_child(Some(&label));
@@ -398,21 +676,62 @@ impl Inner {
             lines.times.push(l.time_ms);
         }
         *self.lines.borrow_mut() = lines;
-        self.synced_toggle.set_sensitive(lyrics.synced);
-        self.source_label.set_text(&match &source {
-            LyricsSource::Override => "Your own lyrics".to_string(),
-            LyricsSource::Embedded => "From the file's tags".to_string(),
-            LyricsSource::LocalFile(p) => format!(
-                "From {}",
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            ),
-            LyricsSource::Online { provider, .. } => format!("From {provider}"),
-        });
-        self.clear_button.set_visible(source == LyricsSource::Override);
+        self.update_sync_indicator();
+        self.source_button.set_label(&source_name(&found.source));
         self.stack.set_visible_child_name("lyrics");
         self.scroller.vadjustment().set_value(0.0);
+    }
+
+    /// Rebuild the source popover: local sources, online alternatives, and the actions.
+    fn render_sources(&self) {
+        self.source_list.remove_all();
+        let mut actions = Vec::new();
+        let current = self.found.borrow().as_ref().map(|f| f.source.clone());
+        let row = |text: &str, checked: bool, sensitive: bool| {
+            let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let tick = gtk::Image::from_icon_name("object-select-symbolic");
+            tick.set_opacity(if checked { 1.0 } else { 0.0 });
+            let l = gtk::Label::new(Some(text));
+            l.set_xalign(0.0);
+            l.set_hexpand(true);
+            b.append(&tick);
+            b.append(&l);
+            let r = gtk::ListBoxRow::new();
+            r.set_child(Some(&b));
+            r.set_activatable(sensitive);
+            r.set_sensitive(sensitive);
+            r
+        };
+        for f in self.local_sources.borrow().iter() {
+            let kind = if f.lyrics.synced { "synced" } else { "plain text" };
+            let text = format!("{} · {kind}", source_name(&f.source));
+            self.source_list
+                .append(&row(&text, current.as_ref() == Some(&f.source), true));
+            actions.push(RowAction::Local(f.clone()));
+        }
+        for c in self.candidates.borrow().iter() {
+            let is_current = matches!(&current, Some(LyricsSource::Online { provider, id })
+                if *provider == c.provider && *id == c.id);
+            let kind = if c.synced { "synced" } else { "plain text" };
+            self.source_list
+                .append(&row(&format!("{} · {kind}", c.provider), is_current, true));
+            actions.push(RowAction::Choose(c.clone()));
+        }
+        if self.searching.get() {
+            self.source_list.append(&row("Searching…", false, false));
+            actions.push(RowAction::None);
+        } else if self.searched.get() && self.candidates.borrow().is_empty() && self.local_sources.borrow().is_empty() {
+            self.source_list.append(&row("Nothing found online", false, false));
+            actions.push(RowAction::None);
+        }
+        if self.track.borrow().is_some() {
+            self.source_list
+                .append(&row("Search online again", false, !self.searching.get()));
+            actions.push(RowAction::Search);
+            self.source_list.append(&row("Refresh lyrics", false, true));
+            actions.push(RowAction::Refresh);
+        }
+        *self.source_actions.borrow_mut() = actions;
     }
 
     /// Highlight the line being sung and centre it.
@@ -442,97 +761,25 @@ impl Inner {
             adj.set_value(target.clamp(0.0, (adj.upper() - adj.page_size()).max(0.0)));
         }
     }
-
-    fn edit_dialog(&self, anchor: &gtk::Box) {
-        let Some(track) = self.track.borrow().clone() else {
-            return;
-        };
-        let current = self
-            .lyrics
-            .borrow()
-            .as_ref()
-            .map(|(l, _)| l.to_lrc())
-            .unwrap_or_default();
-        let text = gtk::TextView::new();
-        text.buffer().set_text(&current);
-        text.set_monospace(true);
-        text.set_wrap_mode(gtk::WrapMode::WordChar);
-        let scroller = gtk::ScrolledWindow::builder()
-            .child(&text)
-            .min_content_height(300)
-            .min_content_width(420)
-            .build();
-        let dialog = adw::AlertDialog::new(
-            Some("Edit lyrics"),
-            Some(
-                "Plain text, or LRC with [mm:ss.xx] time stamps. Stored by Melatonin; your music file is not changed. Saving empty text removes your lyrics.",
-            ),
-        );
-        dialog.set_extra_child(Some(&scroller));
-        dialog.add_responses(&[("cancel", "Cancel"), ("save", "Save")]);
-        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
-        dialog.set_close_response("cancel");
-        let ctx = self.ctx.clone();
-        dialog.connect_response(Some("save"), move |_, _| {
-            let buf = text.buffer();
-            let body = buf.text(&buf.start_iter(), &buf.end_iter(), false).to_string();
-            ctx.handle.lyrics(LyricsCommand::SetOverride {
-                track: track.clone(),
-                text: body,
-            });
-        });
-        dialog.present(Some(anchor));
-    }
-
-    fn candidates_dialog(&self, anchor: &gtk::Box, candidates: Vec<Candidate>) {
-        if candidates.is_empty() {
-            let d = adw::AlertDialog::new(
-                Some("No lyrics found online"),
-                Some("None of the providers had a match for this song."),
-            );
-            d.add_response("ok", "OK");
-            d.present(Some(anchor));
-            return;
-        }
-        let dialog = adw::AlertDialog::new(Some("Choose lyrics"), Some("Pick the version that matches the song."));
-        let list = gtk::ListBox::new();
-        list.add_css_class("boxed-list");
-        list.set_selection_mode(gtk::SelectionMode::None);
-        for c in &candidates {
-            let row = adw::ActionRow::builder()
-                .title(gtk::glib::markup_escape_text(&format!("{} — {}", c.artist, c.title)))
-                .subtitle(gtk::glib::markup_escape_text(&format!(
-                    "{} · {}",
-                    c.provider,
-                    if c.synced { "synced" } else { "plain text" }
-                )))
-                .activatable(true)
-                .build();
-            list.append(&row);
-        }
-        let scroller = gtk::ScrolledWindow::builder()
-            .child(&list)
-            .min_content_height(120)
-            .max_content_height(360)
-            .propagate_natural_height(true)
-            .build();
-        dialog.set_extra_child(Some(&scroller));
-        dialog.add_response("cancel", "Cancel");
-        dialog.set_close_response("cancel");
-        let (ctx, d) = (self.ctx.clone(), dialog.clone());
-        list.connect_row_activated(move |_, row| {
-            if let Some(c) = candidates.get(row.index() as usize) {
-                ctx.handle.lyrics(LyricsCommand::Choose(c.clone()));
-            }
-            d.close();
-        });
-        dialog.present(Some(anchor));
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::active_index;
+    use melatonin_core::model::{AudioProperties, ReplayGainInfo};
+
+    use super::*;
+
+    fn found(synced: bool, plain: bool) -> FoundLyrics {
+        FoundLyrics {
+            lyrics: if synced {
+                melatonin_core::lyrics::parse_lrc("[00:01.00]a")
+            } else {
+                Lyrics::from_plain("a")
+            },
+            source: LyricsSource::Embedded,
+            plain: plain.then(|| Lyrics::from_plain("a")),
+        }
+    }
 
     #[test]
     fn the_active_line_is_the_last_one_started() {
@@ -541,5 +788,76 @@ mod tests {
         assert_eq!(active_index(&t, 1000), Some(0));
         assert_eq!(active_index(&t, 8999), Some(1));
         assert_eq!(active_index(&t, 60_000), Some(2));
+    }
+
+    /// Regression: "Synced" used to show before any lyrics had loaded.
+    #[test]
+    fn the_sync_indicator_follows_what_was_found() {
+        for prefer in [true, false] {
+            assert_eq!(
+                sync_indicator(None, prefer),
+                SyncIndicator::None,
+                "loading or not found"
+            );
+            assert_eq!(
+                sync_indicator(Some(&found(false, false)), prefer),
+                SyncIndicator::Unsynced
+            );
+            assert_eq!(sync_indicator(Some(&found(true, false)), prefer), SyncIndicator::Synced);
+            assert_eq!(
+                sync_indicator(Some(&found(true, true)), prefer),
+                SyncIndicator::Both { synced_shown: prefer }
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_real_second_version_can_be_switched_to() {
+        let both = found(true, true);
+        assert!(lyrics_to_show(&both, true).synced);
+        assert!(!lyrics_to_show(&both, false).synced);
+        // Synced only: the preference never turns it into stripped text.
+        let synced = found(true, false);
+        assert!(lyrics_to_show(&synced, false).synced);
+        assert!(!lyrics_to_show(&found(false, false), true).synced);
+    }
+
+    #[test]
+    fn technical_details_skip_what_is_unknown() {
+        let mut m = TrackMeta {
+            audio: AudioProperties {
+                duration_ms: Some(185_000),
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                channels: Some(2),
+                bitrate_kbps: Some(900),
+                codec: Some("FLAC".into()),
+                duration_source: None,
+            },
+            replaygain: ReplayGainInfo {
+                track_gain_db: Some(-6.5),
+                track_peak: Some(0.98),
+                album_gain_db: Some(2.0),
+                album_peak: None,
+            },
+            ..Default::default()
+        };
+        let lines = tech_lines(&m);
+        let get = |k: &str| lines.iter().find(|(l, _)| *l == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("Format"), Some("FLAC"));
+        assert_eq!(get("Sample rate"), Some("44.1 kHz"));
+        assert_eq!(get("Bit depth"), Some("16-bit"));
+        assert_eq!(get("Channels"), Some("Stereo"));
+        assert_eq!(get("Bitrate"), Some("900 kbps"));
+        assert_eq!(get("Length"), Some("3:05"));
+        assert_eq!(get("Track gain"), Some("-6.5 dB (peak 0.98)"));
+        assert_eq!(get("Album gain"), Some("+2.0 dB"));
+        m.audio.sample_rate = Some(48_000);
+        m.audio.bit_depth = None;
+        m.replaygain = ReplayGainInfo::default();
+        let lines = tech_lines(&m);
+        assert!(lines.iter().any(|(l, v)| *l == "Sample rate" && v == "48 kHz"));
+        assert!(!lines.iter().any(|(l, _)| *l == "Bit depth" || l.contains("gain")));
+        assert!(tech_lines(&TrackMeta::default()).is_empty());
     }
 }

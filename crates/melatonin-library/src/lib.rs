@@ -6,6 +6,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod artwork;
+pub mod duration;
 pub mod metadata;
 pub mod regroup;
 pub mod scanner;

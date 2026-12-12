@@ -47,6 +47,20 @@ pub struct AudioProperties {
     pub bitrate_kbps: Option<u32>,
     /// Container/codec description, e.g. "FLAC", "MPEG-1 Layer 3", "AAC (M4A)".
     pub codec: Option<String>,
+    /// How `duration_ms` was found (`None`: read by an older version, i.e. possibly an estimate).
+    #[serde(default)]
+    pub duration_source: Option<DurationSource>,
+}
+
+/// Where a track's length came from (plan 10.1.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DurationSource {
+    /// A VBR header that agrees with the file.
+    Header,
+    /// Every frame was counted.
+    Scanned,
+    /// The tag reader's own figure (exact for most formats).
+    Reader,
 }
 
 /// Everything read from one audio file. Read-only: there is no tag writing (spec §13).

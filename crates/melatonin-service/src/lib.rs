@@ -101,10 +101,18 @@ pub enum Event {
         size: u32,
         path: Option<PathBuf>,
     },
-    /// Alternatives from the online providers, for "choose another result".
+    /// Alternatives from the online providers, for the lyrics source popover. `requested` is true
+    /// only when the user asked to search (the UI must never open anything for an unrequested one).
     LyricsCandidates {
         track: PathBuf,
         candidates: Vec<Candidate>,
+        requested: bool,
+    },
+    /// Every local lyrics source of the current track (embedded tag, `.lrc`, `.txt`), the one in
+    /// use first. Sent after a lookup that found local lyrics.
+    LyricsLocal {
+        track: PathBuf,
+        sources: Vec<FoundLyrics>,
     },
     /// Short user-facing message.
     Toast(String),

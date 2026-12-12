@@ -1,0 +1,38 @@
+# Built-in theme: Light, close to the GNOME default.
+[meta]
+name = "Adwaita Light"
+variant = "light"
+
+[colors]
+window_bg = "#ebebeb"
+sidebar_bg = "#fafafa"
+content_bg = "#fafafa"
+nowplaying_bg = "#fafafa"
+playbar_bg = "#ebebeb"
+topbar_bg = "#ebebeb"
+card_bg = "#ffffff"
+card_hover_bg = "#f0f0f0"
+popover_bg = "#ffffff"
+text = "#241f31"
+text_secondary = "#5e5c64"
+text_disabled = "#9a9996"
+accent = "#3584e4"
+accent_hover = "#1c71d8"
+on_accent = "#ffffff"
+border = "#241f3122"
+hover = "#241f3112"
+selection = "#3584e444"
+playing = "#3584e4"
+error = "#e01b24"
+warning = "#e5a50a"
+success = "#26a269"
+
+[spectrum]
+background = "#ebebeb"
+gradient = ["#1c71d8", "#26a269", "#e5a50a", "#e01b24"]
+peak = "#241f31"
+grid = "#241f3112"
+labels = "#5e5c64"
+waveform_played = "#3584e4"
+waveform_unplayed = "#c0bfbc"
+waveform_cursor = "#241f31"

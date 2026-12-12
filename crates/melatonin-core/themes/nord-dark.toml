@@ -1,0 +1,38 @@
+# Built-in theme: Cool blue-grey dark.
+[meta]
+name = "Nord Dark"
+variant = "dark"
+
+[colors]
+window_bg = "#2e3440"
+sidebar_bg = "#3b4252"
+content_bg = "#3b4252"
+nowplaying_bg = "#3b4252"
+playbar_bg = "#2e3440"
+topbar_bg = "#2e3440"
+card_bg = "#434c5e"
+card_hover_bg = "#4c566a"
+popover_bg = "#434c5e"
+text = "#eceff4"
+text_secondary = "#d8dee9"
+text_disabled = "#7b88a1"
+accent = "#88c0d0"
+accent_hover = "#8fbcbb"
+on_accent = "#2e3440"
+border = "#eceff41a"
+hover = "#eceff414"
+selection = "#88c0d055"
+playing = "#88c0d0"
+error = "#bf616a"
+warning = "#ebcb8b"
+success = "#a3be8c"
+
+[spectrum]
+background = "#2e3440"
+gradient = ["#5e81ac", "#88c0d0", "#8fbcbb", "#eceff4"]
+peak = "#eceff4"
+grid = "#eceff414"
+labels = "#d8dee9"
+waveform_played = "#88c0d0"
+waveform_unplayed = "#4c566a"
+waveform_cursor = "#eceff4"

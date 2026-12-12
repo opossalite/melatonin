@@ -18,6 +18,7 @@ use super::search::SearchModel;
 /// Returns `false` to unsubscribe (its widget is gone).
 type Subscriber = Box<dyn FnMut(&Event) -> bool>;
 type Navigator = Rc<dyn Fn(Route)>;
+type ConfigWriter = Rc<dyn Fn(&[&str], toml_edit::Item)>;
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -28,6 +29,8 @@ pub struct Ctx {
     pub db: Rc<Db>,
     /// File of the track playing right now (for highlighting rows).
     pub now_playing: Rc<RefCell<Option<std::path::PathBuf>>>,
+    /// Whether that track is playing, paused or stopped.
+    pub play_state: Rc<std::cell::Cell<melatonin_audio::PlayState>>,
     /// The play queue as last announced, and the index of the current entry.
     pub queue: Rc<RefCell<(Vec<QueueEntry>, Option<usize>)>>,
     /// The playlist tree (managed + external roots) as last announced.
@@ -35,6 +38,8 @@ pub struct Ctx {
     /// Search index, rebuilt in the background when something it covers changes.
     pub search: SearchModel,
     subscribers: Rc<RefCell<Vec<Subscriber>>>,
+    /// Writes one setting to the overrides file and reloads (set by the window).
+    config_writer: Rc<RefCell<Option<ConfigWriter>>>,
     navigate: Rc<RefCell<Option<Navigator>>>,
 }
 
@@ -54,10 +59,12 @@ impl Ctx {
             state,
             db: Rc::new(db),
             now_playing: Rc::default(),
+            play_state: Rc::new(std::cell::Cell::new(melatonin_audio::PlayState::Stopped)),
             queue: Rc::default(),
             tree: Rc::default(),
             search: SearchModel::default(),
             subscribers: Rc::default(),
+            config_writer: Rc::default(),
             navigate: Rc::default(),
         }
     }
@@ -73,6 +80,7 @@ impl Ctx {
         match ev {
             Event::Player(snap) => {
                 *self.now_playing.borrow_mut() = snap.current.as_ref().map(|e| e.path.clone());
+                self.play_state.set(snap.state);
             }
             Event::Queue { entries, current } => *self.queue.borrow_mut() = (entries.clone(), *current),
             Event::PlaylistsTree(tree) => {
@@ -88,6 +96,22 @@ impl Ctx {
         let mut subs = self.subscribers.borrow_mut();
         current.append(&mut subs);
         *subs = current;
+    }
+
+    /// Let views change a setting (installed by the window once the reloader exists).
+    pub fn set_config_writer(&self, f: impl Fn(&[&str], toml_edit::Item) + 'static) {
+        *self.config_writer.borrow_mut() = Some(Rc::new(f));
+    }
+
+    pub fn set_config_item(&self, key: &[&str], value: toml_edit::Item) {
+        let f = self.config_writer.borrow().clone();
+        if let Some(f) = f {
+            f(key, value);
+        }
+    }
+
+    pub fn set_config_bool(&self, key: &[&str], value: bool) {
+        self.set_config_item(key, toml_edit::value(value));
     }
 
     pub fn set_navigator(&self, f: impl Fn(Route) + 'static) {

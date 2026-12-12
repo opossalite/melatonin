@@ -16,6 +16,9 @@ use crate::ui::artwork;
 use crate::ui::ctx::{Ctx, fmt_clock, fmt_total};
 use crate::ui::dialogs;
 use crate::ui::router::Page;
+use crate::ui::views::index_cell::{Action, IndexCell};
+use crate::ui::views::track_menu::{self, TrackMenu};
+use melatonin_audio::PlayState;
 
 const HEADER_ART: i32 = 384;
 
@@ -57,7 +60,7 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
     list.set_activate_on_single_click(false);
     // Row index → index into `items` (None for headers and unavailable tracks).
     let mut row_target: Vec<Option<usize>> = Vec::new();
-    let rows: Rc<RefCell<Vec<(PathBuf, gtk::ListBoxRow)>>> = Rc::default();
+    let rows: Rc<RefCell<Vec<TrackRowRef>>> = Rc::default();
     let mut last_disc = None;
     let mut play_index = 0usize;
     for t in &tracks {
@@ -77,18 +80,44 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
             list.append(&row);
             row_target.push(None);
         }
-        let row = track_row(t, &album, &sep);
+        let start = play_index;
+        let on_action = {
+            let (ctx, items) = (ctx.clone(), items.clone());
+            move |a: Action| match a {
+                Action::PlayFrom => ctx.handle.player(PlayerCommand::Play {
+                    items: items.to_vec(),
+                    start,
+                }),
+                Action::TogglePlayPause => ctx.handle.player(PlayerCommand::TogglePlayPause),
+            }
+        };
+        let (row, cell, number) = track_row(t, &album, &sep, on_action);
         list.append(&row);
         if t.available {
             row_target.push(Some(play_index));
             play_index += 1;
-            attach_menu(&row, ctx, (t.path.clone(), source.clone()));
+            cell.follow_hover(&row);
+            let (menu_path, menu_source) = (t.path.clone(), source.clone());
+            track_menu::attach(ctx, &row, move || {
+                Some(TrackMenu {
+                    path: menu_path.clone(),
+                    source: menu_source.clone(),
+                    // The page is already that album: no "Go to album".
+                    album: None,
+                    extra: Vec::new(),
+                })
+            });
             let item = (t.path.clone(), source.clone());
             row.add_controller(crate::ui::dnd::drag_source(move || vec![item.clone()]));
         } else {
             row_target.push(None);
         }
-        rows.borrow_mut().push((t.path.clone(), row));
+        rows.borrow_mut().push(TrackRowRef {
+            path: t.path.clone(),
+            row,
+            cell,
+            number,
+        });
     }
     {
         let (ctx, items) = (ctx.clone(), items.clone());
@@ -103,20 +132,22 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
     }
     page.append(&list);
 
-    // ---- highlight the playing track ----
+    // ---- highlight the playing track; the number cell follows playback ----
     let mark = {
         let rows = rows.clone();
-        move |current: Option<&PathBuf>| {
-            for (path, row) in rows.borrow().iter() {
-                if current == Some(path) {
-                    row.add_css_class("mel-row-playing");
+        move |current: Option<&PathBuf>, state: PlayState| {
+            for r in rows.borrow().iter() {
+                let is_current = current == Some(&r.path);
+                if is_current {
+                    r.row.add_css_class("mel-row-playing");
                 } else {
-                    row.remove_css_class("mel-row-playing");
+                    r.row.remove_css_class("mel-row-playing");
                 }
+                r.cell.set(&r.number, is_current, state);
             }
         }
     };
-    mark(ctx.now_playing.borrow().as_ref());
+    mark(ctx.now_playing.borrow().as_ref(), ctx.play_state.get());
     {
         let weak = list.downgrade();
         ctx.subscribe(move |ev| {
@@ -124,7 +155,7 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
                 return false;
             }
             if let Event::Player(snap) = ev {
-                mark(snap.current.as_ref().map(|e| &e.path));
+                mark(snap.current.as_ref().map(|e| &e.path), snap.state);
             }
             true
         });
@@ -157,6 +188,12 @@ fn header(
         ArtworkTarget::Album(album.id.clone()),
         HEADER_ART as u32,
     );
+    {
+        let (ctx, id) = (ctx.clone(), album.id.clone());
+        artwork::on_click(&art, move |w| {
+            artwork::present_viewer(&ctx.art, w, ArtworkTarget::Album(id.clone()), None)
+        });
+    }
     h.append(&art);
 
     let info = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -166,7 +203,6 @@ fn header(
     title.add_css_class("mel-title-xl");
     title.set_xalign(0.0);
     title.set_wrap(true);
-    title.set_selectable(true);
     let artists = gtk::Label::new(Some(&album.artists.join(sep)));
     artists.add_css_class("mel-title");
     artists.set_xalign(0.0);
@@ -215,51 +251,9 @@ fn header(
     menu.append(&add_all);
     menu.append(&set_cover);
     menu.append(&reset_cover);
-    let split = gtk::Button::with_label("Split album…");
-    let merge = gtk::Button::with_label("Merge with another album…");
-    let undo = gtk::Button::with_label("Undo my corrections");
-    for b in [&split, &merge, &undo] {
-        b.add_css_class("flat");
-        menu.append(b);
-    }
     let pop = gtk::Popover::new();
     pop.set_child(Some(&menu));
     more.set_popover(Some(&pop));
-    split.set_sensitive(tracks.len() > 1);
-    {
-        let (ctx, id, tracks, pop) = (ctx.clone(), album.id.clone(), tracks.to_vec(), pop.clone());
-        split.connect_clicked(move |b| {
-            pop.popdown();
-            super::corrections::split_dialog(&ctx, b, &id, &tracks);
-        });
-    }
-    {
-        let (ctx, album2, first, pop) = (
-            ctx.clone(),
-            album.clone(),
-            tracks.first().map(|t| t.path.clone()),
-            pop.clone(),
-        );
-        merge.connect_clicked(move |b| {
-            pop.popdown();
-            super::corrections::merge_dialog(&ctx, b, &album2, first.clone());
-        });
-    }
-    {
-        let (ctx, id, pop) = (ctx.clone(), album.id.clone(), pop.clone());
-        undo.connect_clicked(move |b| {
-            pop.popdown();
-            let (ctx, id) = (ctx.clone(), id.clone());
-            dialogs::confirm(
-                b,
-                "Undo the corrections of this album?",
-                "Splits and merges that involve this album are removed and the album is grouped automatically again.",
-                "Undo",
-                false,
-                move || ctx.handle.library(LibraryCommand::ResetAlbum { album: id.clone() }),
-            );
-        });
-    }
     for b in [&play, &shuffle] {
         actions.append(b);
     }
@@ -361,24 +355,31 @@ fn header(
     h
 }
 
-fn track_row(t: &Track, album: &Album, sep: &str) -> gtk::ListBoxRow {
+/// One row of the track list. The index cell (number / playing icon / play / pause) is returned
+/// so the page can update it as playback changes.
+fn track_row(
+    t: &Track,
+    album: &Album,
+    sep: &str,
+    on_action: impl Fn(Action) + 'static,
+) -> (gtk::ListBoxRow, IndexCell, String) {
     let row = gtk::ListBoxRow::new();
     row.add_css_class("mel-row");
     if !t.available {
         row.add_css_class("mel-row-unavailable");
         row.set_activatable(false);
     }
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    b.set_margin_top(6);
-    b.set_margin_bottom(6);
-    b.set_margin_start(12);
-    b.set_margin_end(12);
-    let num = gtk::Label::new(Some(&t.meta.track_number.map(|n| n.to_string()).unwrap_or_default()));
-    num.add_css_class("mel-dim");
-    num.set_width_chars(3);
-    num.set_xalign(1.0);
+    // The row's own padding (`.mel-row`) is the only inset: no extra margins, so the index and the
+    // title sit close to the left edge.
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    b.set_margin_top(2);
+    b.set_margin_bottom(2);
+    let number = t.meta.track_number.map(|n| n.to_string()).unwrap_or_default();
+    let cell = IndexCell::new(on_action);
+    cell.set(&number, false, PlayState::Stopped);
     let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
     text.set_hexpand(true);
+    text.set_valign(gtk::Align::Center);
     let title = gtk::Label::new(Some(&t.display_title()));
     title.set_xalign(0.0);
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -393,56 +394,18 @@ fn track_row(t: &Track, album: &Album, sep: &str) -> gtk::ListBoxRow {
     }
     let dur = gtk::Label::new(Some(&t.meta.audio.duration_ms.map(fmt_clock).unwrap_or_default()));
     dur.add_css_class("mel-dim");
-    b.append(&num);
+    dur.set_valign(gtk::Align::Center);
+    b.append(cell.widget());
     b.append(&text);
     b.append(&dur);
     row.set_child(Some(&b));
-    row
+    (row, cell, number)
 }
 
-/// Right-click: Play next / Add to queue.
-fn attach_menu(row: &gtk::ListBoxRow, ctx: &Ctx, item: (PathBuf, PlaybackSource)) {
-    let click = gtk::GestureClick::new();
-    click.set_button(gtk::gdk::BUTTON_SECONDARY);
-    let (ctx, row_weak) = (ctx.clone(), row.downgrade());
-    click.connect_pressed(move |_, _, x, y| {
-        let Some(row) = row_weak.upgrade() else { return };
-        let pop = gtk::Popover::new();
-        pop.set_parent(&row);
-        pop.set_has_arrow(false);
-        pop.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        let col = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        for (label, next) in [("Play next", true), ("Add to queue", false)] {
-            let b = gtk::Button::with_label(label);
-            b.add_css_class("flat");
-            let (ctx, item, pop) = (ctx.clone(), item.clone(), pop.clone());
-            b.connect_clicked(move |_| {
-                let items = vec![item.clone()];
-                ctx.handle.player(if next {
-                    PlayerCommand::PlayNext(items)
-                } else {
-                    PlayerCommand::AddToQueue(items)
-                });
-                pop.popdown();
-            });
-            col.append(&b);
-        }
-        let add = gtk::Button::with_label("Add to playlist…");
-        add.add_css_class("flat");
-        {
-            let (ctx, path, pop, row) = (ctx.clone(), item.0.clone(), pop.clone(), row.clone());
-            add.connect_clicked(move |_| {
-                pop.popdown();
-                dialogs::pick_playlist(&ctx, &row, vec![path.clone()]);
-            });
-        }
-        col.append(&add);
-        pop.set_child(Some(&col));
-        pop.connect_closed(|p| {
-            let p = p.clone();
-            gtk::glib::idle_add_local_once(move || p.unparent());
-        });
-        pop.popup();
-    });
-    row.add_controller(click);
+/// What the page keeps of each track row to update it while playing.
+struct TrackRowRef {
+    path: PathBuf,
+    row: gtk::ListBoxRow,
+    cell: IndexCell,
+    number: String,
 }
