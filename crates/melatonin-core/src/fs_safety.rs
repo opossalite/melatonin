@@ -881,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn app_temp_files_are_recognised() {
+    fn app_temp_files_are_recognized() {
         assert!(is_app_temp_file(".a.flac.melatonin-12-3.tmp"));
         assert!(is_app_temp_file(".x.m3u8.melatonin-tmp-1-2"));
         assert!(!is_app_temp_file("a.flac"));

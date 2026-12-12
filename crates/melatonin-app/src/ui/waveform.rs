@@ -1,5 +1,5 @@
 //! The waveform seek bar (spec §9, plan 7.8): peaks drawn as mirrored bars, played part and the
-//! rest in the theme's waveform colours. Click or drag to seek (the seek is sent when the button
+//! rest in the theme's waveform colors. Click or drag to seek (the seek is sent when the button
 //! is released, so dragging does not flood the player), ←/→ jump 5 s. Without peaks (not decoded
 //! yet, or undecodable) it falls back to a thin progress line.
 

@@ -7,7 +7,7 @@ This is the authoritative design. `Specification.md` says *what*. This file says
 | Area | Choice | Why (and what was rejected) |
 |---|---|---|
 | Language | Rust 2024 edition | Spec preference. Memory safety for a long-running daemon-like app. |
-| UI | GTK 4 (≥ 4.16) + libadwaita (≥ 1.6), **plain gtk4-rs** (no Relm4) | Native Linux integration, accessibility (AT-SPI), virtualised list and grid views for 100k-track libraries, and CSS that can be generated from theme TOML and hot-reloaded. libadwaita ≥ 1.6 exposes its colours as CSS custom properties, so themes recolour the whole stack. Rejected: Relm4 (macro-heavy, churn), iced and Slint (weak list virtualisation and a11y), Electron (forbidden). |
+| UI | GTK 4 (≥ 4.16) + libadwaita (≥ 1.6), **plain gtk4-rs** (no Relm4) | Native Linux integration, accessibility (AT-SPI), virtualised list and grid views for 100k-track libraries, and CSS that can be generated from theme TOML and hot-reloaded. libadwaita ≥ 1.6 exposes its colors as CSS custom properties, so themes recolor the whole stack. Rejected: Relm4 (macro-heavy, churn), iced and Slint (weak list virtualisation and a11y), Electron (forbidden). |
 | Audio | GStreamer 1.x via gstreamer-rs (`playbin`) | The only mature option that covers WavPack + FLAC + MP3 + M4A + WAV + everything else, gapless (`about-to-finish`), ReplayGain (`rgvolume`/`rglimiter`), PipeWire, ALSA and Pulse sinks, and device enumeration including Bluetooth and USB (`GstDeviceMonitor`). Rejected: symphonia + cpal (no WavPack, weak device and Bluetooth enumeration, gapless and RG all hand-written), Tauon's PHAzOR (C, Python-bound, FFmpeg subprocess fallback), mpv/libmpv (playlist-centric, awkward sample tap). Details in `AUDIO.md`. |
 | Tags | `lofty` (read-only) | Pure Rust, multi-value aware, all priority formats. Write APIs are never called. |
 | DB | SQLite via `rusqlite` (bundled) + `rusqlite_migration`, WAL | Spec requirement. Bundled build means no system dependency. |
@@ -30,10 +30,10 @@ melatonin-core        pure logic, no GTK/GStreamer/SQLite/network
   ├─ config           layered TOML, override writer, embedded documented defaults
   ├─ fs_safety        AppFs: the ONLY filesystem mutation gate (§18)
   ├─ model            Track/Album/PlaybackSource/… types
-  ├─ text             fold() normalisation, artist splitting
+  ├─ text             fold() normalization, artist splitting
   ├─ grouping         deterministic album grouping (§5)
   ├─ artwork          cover-file precedence rules (§6)
-  ├─ m3u              M3U/M3U8 parse/serialise/resolve (§7)
+  ├─ m3u              M3U/M3U8 parse/serialize/resolve (§7)
   ├─ queue            queue semantics (§8)
   ├─ lyrics           LRC parsing, active-line lookup (§10)
   ├─ search           in-memory ranked search (§14)
@@ -205,7 +205,7 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Waveform cache from before the RMS change | `MWF1` files fail to parse and the cache key has `rms2`, so they are regenerated; bars are scaled per track by the 95th percentile and a 20 dB window |
 | Settings change while a track plays | The engine restarts the pipeline with the `restarting` flag so the new `StreamStart` is not treated as a track change; the queued next track is put back |
 | Backdrop click on a dialog | A capture-phase click on the window closes the visible dialog only if both press and release were outside it |
-| Spectrum colours "classic" | Only the spectrum's own colours change; the seek bar keeps the theme's waveform colours |
+| Spectrum colors "classic" | Only the spectrum's own colors change; the seek bar keeps the theme's waveform colors |
 | Saved album corrections / lyrics overrides | Corrections are ignored. Lyrics overrides still load read-only until L.4 |
 | A profile name in a library does not exist | The `default` profile is used and `Config::unknown_profiles` reports it (shown on the Libraries page) |
 | The same album in two libraries with different profiles | Two albums: non-default profiles salt the group key (`GroupingOptions::key_salt`), so ids never collide |
@@ -221,3 +221,8 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Hard-linked, read-only, other-owner or outside-library file | `replace_verified` refuses; the batch reports it and continues (fs_safety.rs) |
 | Audio or file changed between opening the editor and Save, or during the save | Payload baseline compared at step 3; size+mtime re-checked before the rename (save.rs, fs_safety.rs) |
 | External cover file changed since the editor showed it | Replace/remove compare its SHA-256 first; removal goes to the Trash (save.rs) |
+| Album tracks disagree on year or genre | Not an issue: the year and genre belong to each track. The album's year is the latest of its tracks (grouping.rs, issues.rs) |
+| One tag value holds several names ("A; B") | Split on the profile's `split_separators` (default `;`) when read. Changing them re-reads the folders that use that profile (`split_rules_applied`, library.rs) |
+| Several artists saved to a file | Written as the profile says for the file type: separate values, one joined value, or joined plus a Picard `ARTISTS` list. ID3v2.3 cannot hold separate values, so it joins or (profile `id3v23 = "upgrade"`) becomes v2.4 (edit_session.rs, formats/id3.rs) |
+| Profile sets only some keys | The rest are defaults. The profile editor writes the whole table (profile.rs) |
+| Gapless change between files of different bit depth | Outside bit-perfect mode the filter bin converts to F32LE before the sink, so the sink sees one format (engine.rs; test `gapless_between_bit_depths_keeps_one_output_format`). The reported noise could not be reproduced with generated files |

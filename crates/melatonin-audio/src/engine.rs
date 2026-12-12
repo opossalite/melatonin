@@ -91,7 +91,7 @@ pub enum EngineEvent {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
-    #[error("GStreamer initialisation failed: {0}")]
+    #[error("GStreamer initialization failed: {0}")]
     Init(String),
     #[error("missing GStreamer element `{0}`. Install the matching gst-plugins package")]
     MissingElement(&'static str),
@@ -102,6 +102,9 @@ pub enum EngineError {
 struct Inner {
     playbin: gst::Element,
     tap: Arc<SpectrumTap>,
+    /// The caps (format, rate, channels) the sink received, each new one once. In normal
+    /// playback mode this must stay one entry: a format change mid-stream is what made the sink play noise.
+    output_formats: Arc<Mutex<Vec<String>>>,
     next: Mutex<Option<PathBuf>>,
     /// Set in about-to-finish, consumed at STREAM_START.
     queued: Mutex<Option<PathBuf>>,
@@ -136,7 +139,7 @@ fn make(name: &'static str) -> Result<gst::Element, EngineError> {
 }
 
 impl Engine {
-    /// Honours `MELATONIN_AUDIO_SINK=<element>` (debugging: e.g. `fakesink`).
+    /// Honors `MELATONIN_AUDIO_SINK=<element>` (debugging: e.g. `fakesink`).
     pub fn new(settings: EngineSettings, device_id: &str, events: Sender<EngineEvent>) -> Result<Self, EngineError> {
         Self::with_sink_override(settings, device_id, events, std::env::var("MELATONIN_AUDIO_SINK").ok())
     }
@@ -154,6 +157,7 @@ impl Engine {
         let inner = Arc::new(Inner {
             playbin,
             tap,
+            output_formats: Arc::new(Mutex::new(Vec::new())),
             next: Mutex::new(None),
             queued: Mutex::new(None),
             current: Mutex::new(None),
@@ -193,6 +197,12 @@ impl Engine {
 
     pub fn spectrum_tap(&self) -> Arc<SpectrumTap> {
         Arc::clone(&self.inner.tap)
+    }
+
+    /// The distinct formats the sink received since the engine started, e.g. `"F32LE 44100 Hz 2 ch"`. Outside
+    /// bit-perfect mode there is exactly one per rate and channel layout, whatever files play.
+    pub fn output_formats(&self) -> Vec<String> {
+        self.inner.output_formats.lock().clone()
     }
 
     /// Load and (optionally) start a file, replacing whatever plays.
@@ -385,10 +395,38 @@ impl Inner {
         self.playbin.set_property_from_str("flags", flags);
         self.playbin.set_property("audio-filter", &self.build_filter(&s)?);
         let sink = self.build_sink(&s)?;
+        self.watch_sink_formats(&sink);
         self.playbin.set_property("audio-sink", &sink);
         let vol = if s.bit_perfect { 1.0 } else { *self.user_volume.lock() };
         self.playbin.set_property("volume", vol);
         Ok(())
+    }
+
+    /// Record every distinct caps the sink receives (see `output_formats`).
+    fn watch_sink_formats(&self, sink: &gst::Element) {
+        let Some(pad) = sink.static_pad("sink") else {
+            return;
+        };
+        let seen = Arc::clone(&self.output_formats);
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(ev)) = &info.data
+                && let gst::EventView::Caps(c) = ev.view()
+                && let Some(st) = c.caps().structure(0)
+            {
+                let text = format!(
+                    "{} {} Hz {} ch",
+                    st.get::<&str>("format").unwrap_or("?"),
+                    st.get::<i32>("rate").unwrap_or(0),
+                    st.get::<i32>("channels").unwrap_or(0)
+                );
+                let mut seen = seen.lock();
+                if seen.last() != Some(&text) {
+                    tracing::debug!("audio sink format: {text}");
+                    seen.push(text);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
     }
 
     fn build_filter(&self, s: &EngineSettings) -> Result<gst::Element, EngineError> {
@@ -408,6 +446,23 @@ impl Inner {
                 }
                 _ => tracing::warn!("rgvolume/rglimiter unavailable (gst-plugins-good): ReplayGain disabled"),
             }
+        }
+        if !s.bit_perfect {
+            // Always hand the sink 32-bit float, whatever the file's depth (16/24-bit FLAC, MP3, ...). Without
+            // this, the format the sink negotiated for one file could be reused for the next file at a gapless
+            // boundary. Bit-perfect mode must keep the file's own format, so it is left alone.
+            let convert = make("audioconvert")?;
+            let caps = gst::ElementFactory::make("capsfilter")
+                .property(
+                    "caps",
+                    gst_audio::AudioCapsBuilder::new_interleaved()
+                        .format(gst_audio::AUDIO_FORMAT_F32)
+                        .build(),
+                )
+                .build()
+                .map_err(|_| EngineError::MissingElement("capsfilter"))?;
+            chain.push(convert);
+            chain.push(caps);
         }
         let tee = make("tee")?;
         chain.push(tee.clone());

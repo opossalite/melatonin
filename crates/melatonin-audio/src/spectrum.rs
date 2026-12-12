@@ -5,13 +5,13 @@
 //!
 //! Pure DSP, no GStreamer and no drawing. The UI feeds it sample windows from
 //! [`crate::tap::SpectrumTap`] every `refresh_ms`, then draws `bars()` and `peaks()`
-//! (normalised 0..=1) with theme colours.
+//! (normalized 0..=1) with theme colors.
 //!
 //! Deviations from the original are documented inline (search "DEVIATION").
 
 use std::sync::Arc;
 
-use melatonin_core::config::{SpectrumConfig, SpectrumStyle, SpectrumWindow};
+use melatonin_core::config::{SpectrumAlign, SpectrumConfig, SpectrumStyle, SpectrumWindow};
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
 
 /// A4 index in the original's note table (C0 = 0).
@@ -29,7 +29,7 @@ pub struct SpectrumAnalyzer {
     spectrum: Vec<f64>,
     /// FFT bin per band.
     keys: Vec<usize>,
-    /// Centre frequency per band (hover tooltips, grid lines).
+    /// Center frequency per band (hover tooltips, grid lines).
     pub frequencies: Vec<f64>,
     /// Current band level in dB above `amp_min` (0 = floor).
     bars_db: Vec<f64>,
@@ -125,13 +125,13 @@ impl SpectrumAnalyzer {
         self.bars_db.iter().chain(&self.peaks_db).all(|v| *v <= 0.0)
     }
 
-    /// Normalised 0..=1 bar heights.
+    /// Normalized 0..=1 bar heights.
     pub fn bars(&self) -> impl Iterator<Item = f64> + '_ {
         let r = self.range_db();
         self.bars_db.iter().map(move |v| (v / r).clamp(0.0, 1.0))
     }
 
-    /// Normalised 0..=1 peak positions (empty iterator when peaks are disabled).
+    /// Normalized 0..=1 peak positions (empty iterator when peaks are disabled).
     pub fn peaks(&self) -> impl Iterator<Item = f64> + '_ {
         let r = self.range_db();
         let on = self.cfg.peaks;
@@ -141,7 +141,7 @@ impl SpectrumAnalyzer {
             .map(move |v| (v / r).clamp(0.0, 1.0))
     }
 
-    /// `spectrum_get_value`: max over the bins between the midpoints to the neighbour keys.
+    /// `spectrum_get_value`: max over the bins between the midpoints to the neighbor keys.
     fn band_value(&self, b: usize) -> f64 {
         let k1 = self.keys[b] as f64;
         let k0 = if b > 0 { self.keys[b - 1] as f64 } else { k1 };
@@ -251,7 +251,7 @@ pub fn window_table(kind: SpectrumWindow, n: usize) -> Vec<f32> {
         .collect()
 }
 
-/// `create_frequency_table`: centre frequency and FFT bin of every band.
+/// `create_frequency_table`: center frequency and FFT bin of every band.
 pub fn frequency_table(cfg: &SpectrumConfig, sample_rate: u32, n: usize, solid_bands: usize) -> (Vec<f64>, Vec<usize>) {
     let note_min = cfg.note_min.clamp(0, 143);
     let note_max = cfg.note_max.clamp(note_min, 143);
@@ -272,6 +272,163 @@ pub fn frequency_table(cfg: &SpectrumConfig, sample_rate: u32, n: usize, solid_b
         .map(|f| ((f * n as f64 / sample_rate as f64).round() as usize).min(nyquist_bin))
         .collect();
     (freqs, keys)
+}
+
+/// Where the bars go horizontally: the same numbers for drawing and for finding the bar under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Layout {
+    /// Number of bars.
+    pub bands: usize,
+    /// Left edge of the first bar's slot.
+    pub x0: f64,
+    /// Distance from one bar's slot to the next.
+    pub pitch: f64,
+    /// Where the visible bar starts inside its slot (the spacing).
+    pub bar_x: f64,
+    /// Width of the visible bar.
+    pub bar_w: f64,
+}
+
+impl Layout {
+    pub fn new(cfg: &SpectrumConfig, bands: usize, width: f64) -> Self {
+        let bands = bands.max(1);
+        let fit = width / bands as f64;
+        let fixed = cfg.style == SpectrumStyle::Musical && cfg.bar_width_px > 0;
+        let pitch = if fixed {
+            // A fixed width that does not fit shrinks to fit.
+            f64::from(cfg.bar_width_px.clamp(1, 64)).min(fit)
+        } else {
+            fit
+        };
+        let total = pitch * bands as f64;
+        let x0 = match cfg.align {
+            _ if !fixed => 0.0,
+            SpectrumAlign::Left => 0.0,
+            SpectrumAlign::Center => (width - total) / 2.0,
+            SpectrumAlign::Right => width - total,
+        };
+        let gap = if cfg.gaps && pitch > 2.0 {
+            f64::from(cfg.gap_px).min(pitch - 1.0)
+        } else {
+            0.0
+        };
+        let spacing = if cfg.spacing_px > 0 && pitch - gap > 4.0 {
+            f64::from(cfg.spacing_px).min((pitch - gap - 1.0) / 2.0)
+        } else {
+            0.0
+        };
+        Self {
+            bands,
+            x0,
+            pitch,
+            bar_x: spacing,
+            bar_w: (pitch - gap - 2.0 * spacing).max(1.0),
+        }
+    }
+
+    /// Left edge of band `i`'s slot.
+    pub fn slot_x(&self, i: usize) -> f64 {
+        self.x0 + i as f64 * self.pitch
+    }
+
+    /// The band whose slot contains `x`.
+    pub fn band_at(&self, x: f64) -> Option<usize> {
+        let i = ((x - self.x0) / self.pitch).floor();
+        (i >= 0.0 && (i as usize) < self.bands).then_some(i as usize)
+    }
+}
+
+/// Whether the note `index` (semitones from C0) is a black piano key.
+pub fn is_black_key(index: i32) -> bool {
+    matches!(index.rem_euclid(12), 1 | 3 | 6 | 8 | 10)
+}
+
+/// Whether the note `index` is a C.
+pub fn is_c(index: i32) -> bool {
+    index.rem_euclid(12) == 0
+}
+
+/// Name of note `index` counted from C0 ("C#4").
+pub fn index_name(index: i32) -> String {
+    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    let index = index.max(0);
+    format!("{}{}", NAMES[(index % 12) as usize], index / 12)
+}
+
+/// Bands (not notes) at which the octave lines go for a hover over band `band`: every 12 notes, in both
+/// directions. Only for the musical style, where a band is a note.
+pub fn octave_bands(band: usize, bands: usize) -> Vec<usize> {
+    (0..bands).filter(|b| b % 12 == band % 12).collect()
+}
+
+/// What is under the mouse pointer on the spectrum.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hover {
+    /// Index of the bar under the pointer.
+    pub band: usize,
+    /// That bar's center frequency in Hz.
+    pub frequency: f64,
+    /// Nearest note, e.g. "G5".
+    pub note: String,
+    /// Level at the pointer's height, in dBFS.
+    pub db: f64,
+}
+
+impl Hover {
+    /// "784 Hz (G5) / -47.51 dB", the readout of the original plugin.
+    pub fn readout(&self) -> String {
+        let hz = if self.frequency >= 100.0 {
+            format!("{:.0}", self.frequency)
+        } else {
+            format!("{:.1}", self.frequency)
+        };
+        format!("{hz} Hz ({}) / {:.2} dB", self.note, self.db)
+    }
+}
+
+/// Name of the note nearest to `frequency` ("A4" for `pitch_hz`), counted in semitones from C0 like the
+/// analyzer's note table. `transpose` shifts the table as the analyzer does.
+pub fn note_name(frequency: f64, pitch_hz: f64, transpose: i32) -> String {
+    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    if frequency <= 0.0 || pitch_hz <= 0.0 {
+        return String::new();
+    }
+    let index = (12.0 * (frequency / pitch_hz).log2()).round() as i64 + A4_INDEX as i64 + i64::from(transpose);
+    let index = index.max(0);
+    format!("{}{}", NAMES[(index % 12) as usize], index / 12)
+}
+
+/// The bar, frequency, note and level under pixel (`x`, `y`) of a `width` × `height` plot.
+/// `frequencies` is [`SpectrumAnalyzer::frequencies`]. None outside the bars or without bars.
+pub fn hover_at(cfg: &SpectrumConfig, frequencies: &[f64], x: f64, y: f64, width: f64, height: f64) -> Option<Hover> {
+    if frequencies.is_empty() || width <= 0.0 || height <= 0.0 || !(0.0..=height).contains(&y) {
+        return None;
+    }
+    let band = Layout::new(cfg, frequencies.len(), width).band_at(x)?;
+    let frequency = frequencies[band];
+    let db = cfg.amp_max_db - y / height * (cfg.amp_max_db - cfg.amp_min_db);
+    Some(Hover {
+        band,
+        frequency,
+        note: note_name(frequency, cfg.pitch_hz, 0),
+        db,
+    })
+}
+
+/// Heights (0 = top, as pixels from the top) of the horizontal grid lines, one every `step_db`, for a
+/// `height`-pixel spectrum showing `amp_min_db..amp_max_db`. Each is paired with its dB value.
+pub fn grid_lines(cfg: &SpectrumConfig, height: f64, step_db: f64) -> Vec<(f64, f64)> {
+    let range = cfg.amp_max_db - cfg.amp_min_db;
+    if step_db <= 0.0 || range <= 0.0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut db = (cfg.amp_max_db / step_db).floor() * step_db;
+    while db >= cfg.amp_min_db {
+        out.push(((cfg.amp_max_db - db) / range * height, db));
+        db -= step_db;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -362,5 +519,94 @@ mod tests {
         };
         let a = SpectrumAnalyzer::new(&cfg, 44100, 300);
         assert_eq!(a.band_count(), 300);
+    }
+    #[test]
+    fn hover_reads_frequency_note_and_level() {
+        let cfg = SpectrumConfig::default();
+        let (f, _) = frequency_table(&cfg, 44100, 8192, 0);
+        // The middle of the 126 bars' 70th one (index 69 = A5 = 880 Hz), halfway down a 0..-60 dB range.
+        let width = 1260.0;
+        let h = hover_at(&cfg, &f, 69.5 * 10.0, 50.0, width, 100.0).unwrap();
+        assert_eq!(h.band, 69);
+        assert!((h.frequency - 880.0).abs() < 1e-6);
+        assert_eq!(h.note, "A5");
+        assert!((h.db - -30.0).abs() < 1e-9);
+        assert_eq!(h.readout(), "880 Hz (A5) / -30.00 dB");
+        assert!(hover_at(&cfg, &f, -1.0, 10.0, width, 100.0).is_none());
+        assert!(hover_at(&cfg, &f, width, 10.0, width, 100.0).is_none());
+        assert!(hover_at(&cfg, &[], 1.0, 1.0, width, 100.0).is_none());
+    }
+
+    #[test]
+    fn note_names_follow_the_tuning() {
+        assert_eq!(note_name(440.0, 440.0, 0), "A4");
+        assert_eq!(note_name(261.63, 440.0, 0), "C4");
+        assert_eq!(note_name(784.0, 440.0, 0), "G5");
+        assert_eq!(note_name(16.35, 440.0, 0), "C0");
+        // A band that is exactly the 432 Hz reference is still called A4 when the reference says so.
+        assert_eq!(note_name(432.0, 432.0, 0), "A4");
+        assert_eq!(note_name(0.0, 440.0, 0), "");
+    }
+
+    #[test]
+    fn grid_lines_every_ten_db() {
+        let cfg = SpectrumConfig::default(); // 0 .. -60 dB
+        let lines = grid_lines(&cfg, 120.0, 10.0);
+        assert_eq!(lines.len(), 7);
+        assert_eq!(lines[0], (0.0, 0.0));
+        assert_eq!(lines[3], (60.0, -30.0));
+        assert_eq!(lines[6], (120.0, -60.0));
+        assert!(grid_lines(&cfg, 120.0, 0.0).is_empty());
+    }
+    #[test]
+    fn layout_fits_or_places_fixed_bars() {
+        let mut cfg = SpectrumConfig::default();
+        let l = Layout::new(&cfg, 100, 1000.0);
+        assert_eq!((l.x0, l.pitch, l.bar_w), (0.0, 10.0, 9.0));
+        assert_eq!(l.band_at(25.0), Some(2));
+        assert_eq!(l.band_at(1000.0), None);
+        // Fixed 4 px bars: centered, right, left; too wide shrinks to fit.
+        cfg.bar_width_px = 4;
+        cfg.align = SpectrumAlign::Center;
+        let l = Layout::new(&cfg, 100, 1000.0);
+        assert_eq!((l.x0, l.pitch), (300.0, 4.0));
+        assert_eq!(l.band_at(299.0), None);
+        assert_eq!(l.band_at(300.0), Some(0));
+        cfg.align = SpectrumAlign::Right;
+        assert_eq!(Layout::new(&cfg, 100, 1000.0).x0, 600.0);
+        cfg.align = SpectrumAlign::Left;
+        assert_eq!(Layout::new(&cfg, 100, 1000.0).x0, 0.0);
+        cfg.bar_width_px = 20;
+        assert_eq!(Layout::new(&cfg, 100, 1000.0).pitch, 10.0);
+        // The solid style ignores the fixed width.
+        cfg.style = SpectrumStyle::Solid;
+        cfg.bar_width_px = 4;
+        assert_eq!(Layout::new(&cfg, 1000, 1000.0).pitch, 1.0);
+    }
+
+    #[test]
+    fn layout_gap_and_spacing() {
+        let mut cfg = SpectrumConfig {
+            gap_px: 2,
+            spacing_px: 1,
+            ..Default::default()
+        };
+        let l = Layout::new(&cfg, 50, 1000.0); // pitch 20
+        assert_eq!((l.bar_x, l.bar_w), (1.0, 20.0 - 2.0 - 2.0));
+        cfg.gaps = false;
+        assert_eq!(Layout::new(&cfg, 50, 1000.0).bar_w, 18.0);
+        // Narrow bars get neither gap nor spacing.
+        let l = Layout::new(&cfg, 500, 1000.0); // pitch 2
+        assert_eq!((l.bar_x, l.bar_w), (0.0, 2.0));
+    }
+
+    #[test]
+    fn piano_keys_and_octaves() {
+        let black: Vec<i32> = (0..12).filter(|i| is_black_key(*i)).collect();
+        assert_eq!(black, vec![1, 3, 6, 8, 10]);
+        assert!(is_c(0) && is_c(60) && !is_c(61));
+        assert_eq!(index_name(57), "A4");
+        assert_eq!(index_name(0), "C0");
+        assert_eq!(octave_bands(2, 30), vec![2, 14, 26]);
     }
 }

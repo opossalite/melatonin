@@ -96,6 +96,7 @@ fn fill(ctx: &Ctx, body: &gtk::Box, data: &Rc<SearchData>, query: &str) {
         body.append(&heading("Albums"));
         let flow = gtk::FlowBox::new();
         flow.set_selection_mode(gtk::SelectionMode::None);
+        flow.add_css_class("mel-content");
         flow.set_homogeneous(true);
         flow.set_min_children_per_line(2);
         flow.set_max_children_per_line(12);

@@ -395,7 +395,7 @@ pub fn build(
         let w = window.clone();
         let last = Rc::new(std::cell::Cell::new(0));
         // The saved width of the now-playing panel is applied once the pane has its real size
-        // (a maximised window is wider than the saved, unmaximised width).
+        // (a maximized window is wider than the saved, unmaximized width).
         let (rp, np_width, placed) = (right_paned.clone(), saved_layout.now_playing_width, Cell::new(false));
         window.add_tick_callback(move |_, _| {
             if !placed.get() && rp.width() > 0 {

@@ -133,7 +133,7 @@ impl Model {
             volume: s.volume.clamp(0.0, 1.0),
             track,
             // The controller ignores Next/Previous at the ends, so advertising them whenever a
-            // track exists is safe. (Clients only use these flags to grey out buttons.)
+            // track exists is safe. (Clients only use these flags to gray out buttons.)
             can_play: has_track,
             can_pause: has_track,
             can_go_next: has_track,

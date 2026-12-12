@@ -38,6 +38,8 @@ pub struct FileJob {
     pub baseline: Option<Payload>,
     /// The user saw the embedded-checksum warning in the preview and chose to save anyway.
     pub proceed_despite_warning: bool,
+    /// Save an ID3v2.3 tag as ID3v2.4 (the profile's `id3v23 = "upgrade"`), so several values can be stored.
+    pub upgrade_id3v24: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -137,7 +139,18 @@ pub fn save_file(fs: &AppFs, job: &FileJob, opts: &SaveOptions) -> FileReport {
     if let Some(why) = &latest.read_only_reason {
         return report.skip(format!("this file is not edited: {why}"));
     }
-    let expected = match apply(&latest, &job.ops) {
+    // An upgraded ID3v2.3 tag is a v2.4 tag when the ops are applied (v2.4 allows several values).
+    let mut base = latest.clone();
+    if job.upgrade_id3v24
+        && let Some(b) = base
+            .blocks
+            .iter_mut()
+            .find(|b| b.kind == melatonin_core::tagmodel::TagKind::Id3v2)
+        && b.version == Some(3)
+    {
+        b.version = Some(4);
+    }
+    let expected = match apply(&base, &job.ops) {
         Ok(t) => t,
         Err(e) => return report.fail(e.to_string()),
     };
@@ -178,7 +191,7 @@ pub fn save_file(fs: &AppFs, job: &FileJob, opts: &SaveOptions) -> FileReport {
             if hooks::get() == hooks::Hook::FailWrite {
                 return Err("injected write failure".into());
             }
-            formats::write(tmp, format, &job.ops, &load_staged).map_err(|e| e.to_string())?;
+            formats::write_with(tmp, format, &job.ops, &load_staged, job.upgrade_id3v24).map_err(|e| e.to_string())?;
             #[cfg(test)]
             if hooks::get() == hooks::Hook::CorruptTempAudio {
                 corrupt_audio(tmp, format);

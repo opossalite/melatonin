@@ -217,10 +217,24 @@ pub fn build(ctx: &Ctx, path: &Path) -> Page {
     tools.set_margin_end(24);
     tools.set_margin_top(12);
     tools.set_margin_bottom(4);
+    // The filter is an icon that opens a search box (Ctrl+F too); closing it clears the filter.
     let filter = gtk::SearchEntry::builder()
         .placeholder_text("Filter this playlist")
         .hexpand(true)
+        .width_request(260)
         .build();
+    let filter_toggle = gtk::ToggleButton::builder()
+        .icon_name("system-search-symbolic")
+        .tooltip_text("Filter this playlist (Ctrl+F)")
+        .css_classes(["flat"])
+        .build();
+    filter_toggle.update_property(&[gtk::accessible::Property::Label("Filter this playlist")]);
+    let filter_reveal = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::SlideRight)
+        .child(&filter)
+        .build();
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
     let sort_dd = gtk::DropDown::from_strings(&["Playlist order", "Title", "Artist"]);
     sort_dd.set_tooltip_text(Some("Sort by (drag and drop only works in playlist order)"));
     let reverse = gtk::ToggleButton::builder()
@@ -228,7 +242,9 @@ pub fn build(ctx: &Ctx, path: &Path) -> Page {
         .tooltip_text("Reverse the order")
         .build();
     reverse.add_css_class("flat");
-    tools.append(&filter);
+    tools.append(&filter_toggle);
+    tools.append(&filter_reveal);
+    tools.append(&spacer);
     tools.append(&sort_dd);
     tools.append(&reverse);
 
@@ -342,6 +358,52 @@ pub fn build(ctx: &Ctx, path: &Path) -> Page {
 
     // ---- wiring ----
     {
+        // Open or close the filter box. Closing clears the filter, so no hidden filter hides rows.
+        {
+            let (reveal, entry) = (filter_reveal.clone(), filter.clone());
+            filter_toggle.connect_toggled(move |t| {
+                reveal.set_reveal_child(t.is_active());
+                if t.is_active() {
+                    entry.grab_focus();
+                } else {
+                    entry.set_text("");
+                }
+            });
+            let toggle = filter_toggle.clone();
+            filter.connect_stop_search(move |_| toggle.set_active(false));
+            // Ctrl+F opens it from anywhere on the page.
+            let shortcuts = gtk::ShortcutController::new();
+            shortcuts.set_scope(gtk::ShortcutScope::Local);
+            let toggle = filter_toggle.clone();
+            shortcuts.add_shortcut(gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string("<Control>f"),
+                Some(gtk::CallbackAction::new(move |_, _| {
+                    toggle.set_active(true);
+                    gtk::glib::Propagation::Stop
+                })),
+            ));
+            content.add_controller(shortcuts);
+        }
+        // A click anywhere outside the title ends renaming (clicking blank space does not move focus, so the
+        // editable label would stay in edit mode with its caret).
+        {
+            let name = name.clone();
+            let click = gtk::GestureClick::new();
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            click.connect_pressed(move |g, _, x, y| {
+                if !name.is_editing() {
+                    return;
+                }
+                let inside = g
+                    .widget()
+                    .and_then(|w| w.pick(x, y, gtk::PickFlags::DEFAULT))
+                    .is_some_and(|t| t.is_ancestor(&name) || t == *name.upcast_ref::<gtk::Widget>());
+                if !inside {
+                    name.stop_editing(true);
+                }
+            });
+            content.add_controller(click);
+        }
         {
             let (render_rows, query, filter_w) = (render_rows.clone(), query.clone(), filter.clone());
             filter.connect_search_changed(move |_| {

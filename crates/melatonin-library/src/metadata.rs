@@ -510,6 +510,26 @@ mod tests {
     }
 
     #[test]
+    fn one_tag_value_with_several_names_is_split_on_the_configured_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.flac");
+        // The real case: ARTIST holds both names in ONE value; names with "&" and "/" are single artists.
+        std::fs::write(
+            &path,
+            tiny_flac(&["ARTIST=aldn; glaive", "ALBUMARTIST=Simon & Garfunkel"]),
+        )
+        .unwrap();
+        let split = read_track_meta(&path, &[";".to_string()]).unwrap();
+        assert_eq!(split.artists, ["aldn", "glaive"]);
+        assert_eq!(split.album_artists, ["Simon & Garfunkel"], "\"&\" is not a separator");
+        std::fs::write(&path, tiny_flac(&["ARTIST=AC/DC"])).unwrap();
+        assert_eq!(read_track_meta(&path, &[";".to_string()]).unwrap().artists, ["AC/DC"]);
+        // With no separators the value stays as stored.
+        std::fs::write(&path, tiny_flac(&["ARTIST=aldn; glaive"])).unwrap();
+        assert_eq!(read_track_meta(&path, &[]).unwrap().artists, ["aldn; glaive"]);
+    }
+
+    #[test]
     fn raw_tags_ignore_empty_and_oversized_values() {
         let mut raw = BTreeMap::new();
         push_raw(&mut raw, "K", "  ");

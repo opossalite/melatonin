@@ -280,7 +280,7 @@ impl Worker {
 
     // ------------------------------------------------------------------ watcher
 
-    /// Content signature used to recognise our own writes: file hash, "dir", or "" if absent.
+    /// Content signature used to recognize our own writes: file hash, "dir", or "" if absent.
     fn signature(path: &Path) -> String {
         match std::fs::symlink_metadata(path) {
             Ok(m) if m.is_dir() => "dir".into(),

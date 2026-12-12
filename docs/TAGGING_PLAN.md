@@ -56,8 +56,7 @@ How to use the backend from the UI:
 - `formats::read` and `payload::extract` are blocking: never call them on the UI thread.
 
 Still to do (see the notes under each task): T0.3 rest, T1.6 (a dedicated read-only dialog; the editor's Raw page
-covers it), T2.6 (integrity details beyond the badge), the editor's Disc and Artwork pages and drag and drop, T5.5
-artwork sync, T6.4, T7.2/T7.3, T8. T7.1 is done: `libraries[].lyrics_dirs` are searched by `resolve_local_all_in` and
+covers it), T2.6 (integrity details beyond the badge), T5.5 external artwork files, Extract and sync, T6.4, T7.2/T7.3, T8. T7.1 is done: `libraries[].lyrics_dirs` are searched by `resolve_local_all_in` and
 `libraries[].playlist_dirs` are playlist roots. The WavPack MD5 check also remains. **Everything under `ui/` was
 written without seeing it on screen: the app starts and scans without errors, but open the editor and look.**
 
@@ -287,7 +286,7 @@ Rules that follow from the existing hard rules:
   Wherever lofty loses something, record it:
   - as a limitation in `TAG_FORMATS.md`;
   - as `editable: false` (whole format) or a preview warning (single structure);
-  - in a test named `KNOWN_LIMITATION_<what>` that pins the current behaviour.
+  - in a test named `KNOWN_LIMITATION_<what>` that pins the current behavior.
 
   Don't work around lofty with hand-written writers in this phase. Note the gap and ask the user.
   - **Done when:** the gate test suite runs for all six formats, and the matrix reflects its results.
@@ -503,7 +502,7 @@ Rules that follow from the existing hard rules:
     - a read-only directory → error and untouched;
     - `preserve_mtime` keeps the mtime;
     - `create_library_file` refuses to clobber;
-    - `trash_library_file` moves to a test trash dir (the `trash` crate honours `XDG_DATA_HOME`; set it to the
+    - `trash_library_file` moves to a test trash dir (the `trash` crate honors `XDG_DATA_HOME`; set it to the
       tempdir).
   - Update `safety_tests.rs`: playback, scan, verification and inspect still make no writes.
   - **Done when:** all of the above tests pass.
@@ -740,6 +739,7 @@ Rules that follow from the existing hard rules:
 
   - *Status:* singles are built (D9, D10) with `GroupingOptions::singles`, `AlbumKind` and tests. **Not built:** per-profile grouping, custom signature fields, secondary-field joining. Note that D8 ("upgrading regroups nothing") only holds for libraries without untagged tracks in a folder named like `singles_folder_names` or with conflicting album tags: D9's defaults regroup those on purpose.
   - *Status:* profiles regroup per profile (`regroup_library_with_profiles`, salted ids for non-default profiles), custom signature fields work (`extra_signature`), and the D8 golden test passes for libraries without singles-style folders. Not done: secondary-field joining (D11) and `multi_value_separators` in the scanner.
+- *Update:* year and genre are per track (D11 covers the album signature only); an album's year is the latest of its tracks, and differing years or genres raise no issue. Several artists are saved per file type from the profile (`multi_value`), the profile editor is in Settings, and a profile can copy sections from another profile.
 - ✅ **T4.4 Issue detection (`melatonin-core/src/issues.rs`), pure.**
   - `detect(group: &AlbumGroup, tracks: &[&Track], profile) -> Vec<AlbumIssue>` with `AlbumIssue { kind, detail }`.
     Kinds:
@@ -780,7 +780,7 @@ Rules that follow from the existing hard rules:
   - Card badge (bottom-right overlay on the cover, `mel-badge` class): a warning icon if the album has tag issues or
     integrity problems. Clicking it opens a popover with two sections, "Tags" (issue details) and "Audio integrity"
     (`AlbumIntegrity` counts plus failed track names), and buttons "Edit tags…" and "Verify album".
-  - The album page gets an `AdwBanner`-style info bar with the same content summarised, and a "Details" popover.
+  - The album page gets an `AdwBanner`-style info bar with the same content summarized, and a "Details" popover.
   - **Done when:** checked by eye, and the data functions (`album_badge_state(issues, integrity) -> BadgeState`) are
     unit-tested.
 
@@ -831,7 +831,7 @@ Rules that follow from the existing hard rules:
 - 🟡 **T5.3 Raw page (`ui/tagedit/raw.rs`), TS §3.4.**
   - One section per file (selection > 1 → a file dropdown) and per tag block.
   - Rows: native id, label, values. Values can be added, edited, removed and reordered where `multi_value`.
-  - Rows with `editable: false` are greyed out, with a tooltip "Binary or unknown data, kept as is".
+  - Rows with `editable: false` are grayed out, with a tooltip "Binary or unknown data, kept as is".
   - "Add identifier…" and "Remove identifier".
   - **Done when:** checked by eye.
 
@@ -851,7 +851,8 @@ Rules that follow from the existing hard rules:
   - **Done when:** the numbering tests pass, and drag and drop is checked by eye.
 
   - *Status:* `numbering::renumber` and `for_kind` are done and tested. UI: up/down buttons and "Number by list order". No drag and drop, no discs or lock toggle.
-- ⬜ **T5.5 Artwork page (`ui/tagedit/artwork.rs`), TS §9.**
+  - *Status:* discs live in the same list as the tracks (decision from the user, 2026-12-12): `DiscLayout` (tested) holds tracks grouped into discs; up/down (also across disc edges), drag and drop onto a row or a disc header, "Add disc", "Remove empty discs". Every change calls `apply_numbering`, which stages only the tracks whose disc or track number changed (and clears them again when a track is put back). "Renumber all" forces every file. No lock toggle for manual numbers yet.
+- 🟡 **T5.5 Artwork page (`ui/tagedit/artwork.rs`), TS §9.**
   - For the selection, a grid of picture cards (thumbnail, type, description, mime, dimensions, size, short SHA-256)
     grouped by "Embedded in N tracks" when the SHA-256 is identical across tracks.
   - "External files" section: virtual entries for the album directory's artwork files.
@@ -872,6 +873,7 @@ Rules that follow from the existing hard rules:
     artwork thumbnails, from the bytes, and never written back.
   - **Done when:** checked by eye, and sync proposals are unit-tested.
 
+  - *Status:* the Fields page shows the cover of the first selected track with "Choose cover…" and "Remove cover" (for the selected tracks, or all tracks if none is selected); the Artwork page lists every embedded picture of the selection grouped by content, with Replace…, Remove/Undo and "Add image…" by type. Staging helpers are in `edit_session.rs` (tested). Not done: external files (`cover.jpg`…), Extract, sync proposals, thumbnails of the other pictures.
 - 🟡 **T5.6 Preview dialog (`ui/tagedit/preview.rs`), TS §6.5.**
   - Built from a pure `preview(session) -> Preview` (core, unit-tested). For each file:
     - every id: old values → new values;
@@ -915,7 +917,7 @@ Rules that follow from the existing hard rules:
     Mode::I | Mode::TRUE_PEAK)`. The true peak is the maximum over channels (linear).
   - `analyze_album(tracks) -> AlbumLoudness` uses `EbuR128::loudness_global_multiple` over the tracks' states. If the
     channel counts differ, there is no album result, with reason "tracks have different channel layouts"
-    (mersik's behaviour).
+    (mersik's behavior).
   - Silence (≤ −70 LUFS) and tracks shorter than 0.4 s are unmeasurable and get an error result.
   - Gain = −18 − loudness (ReplayGain 2.0 reference, −18 LUFS). Opus R128 = round((−23 − loudness) × 256) as Q7.8.
   - Tests (synthetic, from `testkit::wav_bytes`-style generators; make a sine generator):
@@ -954,7 +956,7 @@ Rules that follow from the existing hard rules:
   - "Stage results" adds the ops, and they appear in the preview.
   - **Done when:** checked by eye.
 
-  - *Status:* "Analyse ReplayGain" on the Fields page stages the results as edits. The volume-popover slider (T6.4) is not built.
+  - *Status:* "Analyze ReplayGain" on the Fields page stages the results as edits. The volume-popover slider (T6.4) is not built.
 - ⬜ **T6.4 Playback check.**
   - `playback.replaygain_preamp_db` already provides TS §10.4's boost/cut relative to the compensated volume. Add it
     as a slider in the playbar's volume popover next to the ReplayGain mode, labelled "Volume levelling

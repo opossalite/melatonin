@@ -4,11 +4,11 @@
 //! untagged tracks and singles are handled, how tracks are numbered, where artwork comes from, and
 //! which native tag id each *profile field* (`title`, `albumartist`, `edition`, …) has in each tag
 //! format. Every key has a default, so a user profile in the config only lists what differs.
-//! The implicit profile named `default` reproduces the built-in behaviour.
+//! The implicit profile named `default` reproduces the built-in behavior.
 //!
-//! STATUS: structure, built-in fields and field resolution done and tested. Grouping honours
-//! `signature` (extra fields), the singles rules and `multi_value_separators` is stored but not yet
-//! applied by the scanner.
+//! STATUS: structure, built-in fields and field resolution done and tested. Grouping honors
+//! `signature` (extra fields) and the singles rules. `split_separators` is applied per file by the
+//! scanner (`Config::split_rules`). `multi_value` says how the editor WRITES several values per file type.
 
 use std::collections::BTreeMap;
 
@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::grouping::{GroupingOptions, SinglesRules};
 use crate::model::TrackMeta;
-use crate::tagmodel::TagKind;
+use crate::tagmodel::{AudioFormat, TagKind};
+use crate::text::split_multi;
 
 /// The native ids of one profile field, per tag kind. Missing = the field does not exist there.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +58,21 @@ pub const BUILTIN_FIELDS: &[BuiltinRow] = &[
     ),
     ("genre", "GENRE", "TCON", "©gen", "Genre"),
     ("composer", "COMPOSER", "TCOM", "©wrt", "Composer"),
+    // The Picard convention: the real list of artists, next to ARTIST holding a joined display string.
+    (
+        "artists",
+        "ARTISTS",
+        "TXXX:ARTISTS",
+        "----:com.apple.iTunes:ARTISTS",
+        "ARTISTS",
+    ),
+    (
+        "albumartists",
+        "ALBUMARTISTS",
+        "TXXX:ALBUMARTISTS",
+        "----:com.apple.iTunes:ALBUMARTISTS",
+        "ALBUMARTISTS",
+    ),
     (
         "conductor",
         "CONDUCTOR",
@@ -139,7 +155,7 @@ fn builtin(name: &str) -> Option<FieldIds> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UntaggedMode {
-    /// Untagged tracks form their folder's album (the built-in behaviour).
+    /// Untagged tracks form their folder's album (the built-in behavior).
     #[default]
     Folder,
     /// Each untagged track is a single.
@@ -160,8 +176,6 @@ pub struct GroupingProfile {
     pub singles_folder_names: Vec<String>,
     /// A group whose tracks all have a release type containing one of these is a single.
     pub single_release_types: Vec<String>,
-    /// Extra separators that split one stored value into several (e.g. `"; "`). Empty = keep as stored.
-    pub multi_value_separators: Vec<String>,
 }
 
 impl Default for GroupingProfile {
@@ -172,7 +186,6 @@ impl Default for GroupingProfile {
             conflicting_album_tags_make_singles: true,
             singles_folder_names: ["singles", "single", "misc", "loose"].map(String::from).to_vec(),
             single_release_types: vec!["single".into()],
-            multi_value_separators: vec![],
         }
     }
 }
@@ -255,6 +268,113 @@ impl Default for ArtworkProfile {
     }
 }
 
+/// How several values of one field (e.g. two artists) are WRITTEN into a file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiValueStyle {
+    /// One tag entry per value (repeated `ARTIST=`, NUL-separated ID3v2.4 frame, several MP4 data atoms).
+    #[default]
+    Separate,
+    /// One entry, the values joined by `joined_with`.
+    Joined,
+    /// A joined entry for simple players plus an `ARTISTS` / `ALBUMARTISTS` list with each value
+    /// (the MusicBrainz Picard convention). Only artist and album artist have a list; other fields use `Joined`.
+    JoinedWithList,
+}
+
+/// What to do with ID3v2.3 files, which cannot store separate values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Id3v23Policy {
+    /// Stay ID3v2.3 and use `mp3_v23_style`.
+    #[default]
+    Keep,
+    /// Save the file as ID3v2.4 (and use the `mp3` style). Very old players may not read v2.4.
+    Upgrade,
+}
+
+/// How the editor writes several values, per file type (docs/UI_FEEDBACK_2026-12-12.md 1.3, 4b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MultiValueProfile {
+    pub flac: MultiValueStyle,
+    pub ogg: MultiValueStyle,
+    pub opus: MultiValueStyle,
+    pub wavpack: MultiValueStyle,
+    /// MP3 with ID3v2.4.
+    pub mp3: MultiValueStyle,
+    pub mp4: MultiValueStyle,
+    /// Placed between values for the joined styles.
+    pub joined_with: String,
+    pub id3v23: Id3v23Policy,
+    /// The style of ID3v2.3 files that stay v2.3: `joined` or `joined_with_list` (`separate` counts as `joined`).
+    pub mp3_v23_style: MultiValueStyle,
+}
+
+impl Default for MultiValueProfile {
+    fn default() -> Self {
+        Self {
+            flac: MultiValueStyle::Separate,
+            ogg: MultiValueStyle::Separate,
+            opus: MultiValueStyle::Separate,
+            wavpack: MultiValueStyle::Separate,
+            mp3: MultiValueStyle::Separate,
+            mp4: MultiValueStyle::JoinedWithList,
+            joined_with: "; ".into(),
+            id3v23: Id3v23Policy::Keep,
+            mp3_v23_style: MultiValueStyle::JoinedWithList,
+        }
+    }
+}
+
+/// The style to use for one file, after the format's limits are applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedStyle {
+    pub style: MultiValueStyle,
+    /// The file has to become ID3v2.4 to store this style.
+    pub upgrade_to_id3v24: bool,
+}
+
+impl MultiValueProfile {
+    /// The style for a file of `format`; `id3v2_version` is the minor version (3 or 4) of its ID3v2 tag.
+    /// A format that cannot store separate values never gets `Separate`.
+    pub fn style_for(&self, format: AudioFormat, id3v2_version: Option<u8>) -> ResolvedStyle {
+        let plain = |style| ResolvedStyle {
+            style,
+            upgrade_to_id3v24: false,
+        };
+        match format {
+            AudioFormat::Flac => plain(self.flac),
+            AudioFormat::OggVorbis => plain(self.ogg),
+            AudioFormat::Opus => plain(self.opus),
+            AudioFormat::WavPack => plain(self.wavpack),
+            AudioFormat::Mp4 => plain(self.mp4),
+            AudioFormat::Mp3 if id3v2_version == Some(3) => match self.id3v23 {
+                Id3v23Policy::Upgrade => ResolvedStyle {
+                    style: self.mp3,
+                    upgrade_to_id3v24: true,
+                },
+                Id3v23Policy::Keep => plain(match self.mp3_v23_style {
+                    MultiValueStyle::Separate => MultiValueStyle::Joined,
+                    s => s,
+                }),
+            },
+            AudioFormat::Mp3 => plain(self.mp3),
+        }
+    }
+
+    /// Join values for the joined styles.
+    pub fn join(&self, values: &[String]) -> String {
+        values.join(&self.joined_with)
+    }
+
+    /// Whether values joined with `joined_with` split into the same list again when read with `separators`.
+    pub fn round_trips(&self, separators: &[String]) -> bool {
+        let probe = ["A".to_owned(), "B".to_owned()];
+        split_multi(&self.join(&probe), separators) == probe
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
@@ -265,6 +385,11 @@ pub struct Profile {
     /// Fields that belong to a disc.
     pub disc_fields: Vec<String>,
     pub grouping: GroupingProfile,
+    /// Separators that split one stored tag value into several when files are read (e.g. `";"`).
+    /// Only artist, album artist, genre and composer are split. Empty = keep values as stored.
+    pub split_separators: Vec<String>,
+    /// How several values are written when saving in the tag editor, per file type.
+    pub multi_value: MultiValueProfile,
     pub numbering: NumberingProfile,
     pub artwork: ArtworkProfile,
     /// Profile fields and their native ids. Entries here add to or replace the built-in ones.
@@ -298,6 +423,8 @@ impl Default for Profile {
             ]),
             disc_fields: l(&["discsubtitle"]),
             grouping: GroupingProfile::default(),
+            split_separators: vec![";".into()],
+            multi_value: MultiValueProfile::default(),
             numbering: NumberingProfile::default(),
             artwork: ArtworkProfile::default(),
             fields: BTreeMap::new(),
@@ -374,6 +501,74 @@ impl Profile {
             extra_signature: extra,
             key_salt: String::new(),
         }
+    }
+}
+
+/// A part of a profile that can be copied to another profile (docs/UI_FEEDBACK_2026-12-12.md 1.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    /// `split_separators`.
+    ReadingTags,
+    /// `multi_value`.
+    SavingSeveralValues,
+    Numbering,
+    /// `grouping`.
+    Albums,
+    Artwork,
+    /// `editor_fields`, `album_fields`, `disc_fields` and the custom `fields`.
+    EditorFields,
+}
+
+impl Section {
+    pub const ALL: [Section; 6] = [
+        Section::ReadingTags,
+        Section::SavingSeveralValues,
+        Section::Numbering,
+        Section::Albums,
+        Section::Artwork,
+        Section::EditorFields,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::ReadingTags => "Reading tags",
+            Section::SavingSeveralValues => "Saving several values",
+            Section::Numbering => "Numbering",
+            Section::Albums => "Albums",
+            Section::Artwork => "Artwork",
+            Section::EditorFields => "Editor fields",
+        }
+    }
+}
+
+/// `dst` with the chosen `sections` taken from `src`; everything else in `dst` stays.
+pub fn copy_sections(src: &Profile, dst: &Profile, sections: &[Section]) -> Profile {
+    let mut out = dst.clone();
+    for s in sections {
+        match s {
+            Section::ReadingTags => out.split_separators = src.split_separators.clone(),
+            Section::SavingSeveralValues => out.multi_value = src.multi_value.clone(),
+            Section::Numbering => out.numbering = src.numbering.clone(),
+            Section::Albums => out.grouping = src.grouping.clone(),
+            Section::Artwork => out.artwork = src.artwork.clone(),
+            Section::EditorFields => {
+                out.editor_fields = src.editor_fields.clone();
+                out.album_fields = src.album_fields.clone();
+                out.disc_fields = src.disc_fields.clone();
+                out.fields = src.fields.clone();
+            }
+        }
+    }
+    out
+}
+
+impl Profile {
+    /// The whole profile as a TOML table, for `[profiles.<name>]` in the override file. The whole table is
+    /// written (not single keys), so what the settings show is what is in effect.
+    pub fn to_toml_item(&self) -> toml_edit::Item {
+        let text = toml::to_string(self).unwrap_or_default();
+        let doc = text.parse::<toml_edit::DocumentMut>().unwrap_or_default();
+        toml_edit::Item::Table(doc.into_table())
     }
 }
 
@@ -476,5 +671,97 @@ mod tests {
         assert!(o.singles.untagged_as_single);
         assert_eq!(o.extra_signature.len(), 1);
         assert!(o.extra_signature[0].contains(&"TDRC".to_owned()));
+    }
+
+    #[test]
+    fn multi_value_style_respects_format_limits() {
+        let mv = MultiValueProfile::default();
+        let s = mv.style_for(AudioFormat::Flac, None);
+        assert_eq!(s.style, MultiValueStyle::Separate);
+        assert_eq!(
+            mv.style_for(AudioFormat::Mp4, None).style,
+            MultiValueStyle::JoinedWithList
+        );
+        assert_eq!(mv.style_for(AudioFormat::Mp3, Some(4)).style, MultiValueStyle::Separate);
+        // ID3v2.3 never gets separate values; it stays v2.3 by default.
+        let v23 = mv.style_for(AudioFormat::Mp3, Some(3));
+        assert_eq!(v23.style, MultiValueStyle::JoinedWithList);
+        assert!(!v23.upgrade_to_id3v24);
+        let plain = MultiValueProfile {
+            mp3_v23_style: MultiValueStyle::Separate,
+            ..MultiValueProfile::default()
+        };
+        assert_eq!(
+            plain.style_for(AudioFormat::Mp3, Some(3)).style,
+            MultiValueStyle::Joined
+        );
+        // Upgrading saves the file as v2.4 with the MP3 style.
+        let up = MultiValueProfile {
+            id3v23: Id3v23Policy::Upgrade,
+            ..MultiValueProfile::default()
+        };
+        let r = up.style_for(AudioFormat::Mp3, Some(3));
+        assert_eq!((r.style, r.upgrade_to_id3v24), (MultiValueStyle::Separate, true));
+    }
+
+    #[test]
+    fn joined_values_must_split_again() {
+        let mv = MultiValueProfile::default();
+        assert!(mv.round_trips(&[";".into()]));
+        assert!(mv.round_trips(&["; ".into()]));
+        assert!(!mv.round_trips(&[" / ".into()]));
+        assert!(!mv.round_trips(&[]));
+        assert_eq!(mv.join(&["aldn".into(), "glaive".into()]), "aldn; glaive");
+    }
+
+    #[test]
+    fn a_profile_with_only_some_keys_uses_defaults_for_the_rest() {
+        let p: Profile = toml::from_str("[multi_value]\nmp3 = \"joined\"\n").unwrap();
+        assert_eq!(p.multi_value.mp3, MultiValueStyle::Joined);
+        assert_eq!(p.multi_value.flac, MultiValueStyle::Separate);
+        assert_eq!(p.split_separators, [";"]);
+    }
+
+    #[test]
+    fn copying_sections_replaces_only_those_sections() {
+        let mut src = Profile {
+            split_separators: vec![" / ".into()],
+            ..Profile::default()
+        };
+        src.numbering.track_digits = 3;
+        src.multi_value.mp3 = MultiValueStyle::Joined;
+        let mut dst = Profile::default();
+        dst.numbering.automatic = false;
+        let out = copy_sections(&src, &dst, &[Section::ReadingTags, Section::Numbering]);
+        assert_eq!(out.split_separators, [" / "]);
+        assert_eq!(out.numbering.track_digits, 3);
+        assert_eq!(out.multi_value, dst.multi_value, "not copied");
+        let all = copy_sections(&src, &dst, &Section::ALL);
+        assert_eq!(all, src);
+    }
+
+    #[test]
+    fn a_profile_survives_the_trip_through_its_toml_table() {
+        let mut p = Profile {
+            split_separators: vec![";".into(), " & ".into()],
+            ..Profile::default()
+        };
+        p.multi_value.mp4 = MultiValueStyle::Joined;
+        p.multi_value.id3v23 = Id3v23Policy::Upgrade;
+        p.numbering.layout = NumberingLayout::Combined;
+        p.fields.insert(
+            "edition".into(),
+            FieldIds {
+                vorbis: Some("EDITION".into()),
+                ..FieldIds::default()
+            },
+        );
+        let item = p.to_toml_item();
+        let mut doc = toml_edit::DocumentMut::new();
+        doc["profiles"] = toml_edit::Item::Table(toml_edit::Table::new());
+        doc["profiles"]["x"] = item;
+        let back: toml::Table = toml::from_str(&doc.to_string()).unwrap();
+        let q: Profile = back["profiles"]["x"].clone().try_into().unwrap();
+        assert_eq!(q, p);
     }
 }

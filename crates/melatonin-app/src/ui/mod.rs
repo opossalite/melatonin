@@ -7,12 +7,13 @@
 //! Rules for every UI module:
 //! * Never block the main loop: no file I/O, no DB writes, no network here. DB *reads*
 //!   for view population are OK when small (one album, the album list).
-//! * No hardcoded colours: use the CSS classes from `melatonin_core::theme::CSS_CLASSES`.
-//!   Custom drawing reads colours from the current `Theme`.
+//! * No hardcoded colors: use the CSS classes from `melatonin_core::theme::CSS_CLASSES`.
+//!   Custom drawing reads colors from the current `Theme`.
 //! * Every interactive widget gets an accessible label (`update_property(&[Property::Label(..)])`
 //!   or a tooltip).
 
 mod artwork;
+mod chiplist;
 mod ctx;
 mod dialogs;
 mod dnd;
@@ -21,12 +22,14 @@ mod mpris;
 mod nav;
 mod nowplaying;
 mod playbar;
+mod profiles;
 mod reload;
 mod router;
 mod search;
 mod settings;
 mod spectrum;
 mod tagedit;
+mod valuelist;
 mod views;
 mod waveform;
 mod window;

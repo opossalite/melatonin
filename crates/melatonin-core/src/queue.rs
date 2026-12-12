@@ -184,7 +184,7 @@ impl Queue {
         self.entries.insert(to, e);
         self.current = cur_id.and_then(|cid| self.position_of(cid));
         // A manual move while shuffled also defines the new "original" order position
-        // relative to its new neighbour, so unshuffling keeps the user's intent.
+        // relative to its new neighbor, so unshuffling keeps the user's intent.
         if let Some(order) = &mut self.unshuffled {
             order.retain(|&x| x != id);
             let anchor = if to == 0 { None } else { Some(self.entries[to - 1].id) };
@@ -275,7 +275,7 @@ impl Queue {
         }
     }
 
-    /// Fix up a deserialised queue (e.g. after a DB written by an older version).
+    /// Fix up a deserialized queue (e.g. after a DB written by an older version).
     pub fn validate(&mut self) {
         if self.current.is_some_and(|c| c >= self.entries.len()) {
             self.current = if self.entries.is_empty() { None } else { Some(0) };

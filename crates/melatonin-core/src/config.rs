@@ -114,13 +114,38 @@ impl Config {
             .collect()
     }
 
-    /// The profile called `name`; an unknown name gives the `default` profile.
+    /// The profile called `name`; an unknown name gives the `default` profile. With no `[profiles.default]` in
+    /// the config, the built-in default applies, except that the old global `library.artist_split_separators`
+    /// (deprecated) still sets its split list.
     pub fn profile_named(&self, name: &str) -> Profile {
-        self.profiles
-            .get(name)
-            .or_else(|| self.profiles.get(DEFAULT_PROFILE))
-            .cloned()
-            .unwrap_or_default()
+        if let Some(p) = self.profiles.get(name).or_else(|| self.profiles.get(DEFAULT_PROFILE)) {
+            return p.clone();
+        }
+        let mut p = Profile::default();
+        if !self.library.artist_split_separators.is_empty() {
+            p.split_separators = self.library.artist_split_separators.clone();
+        }
+        p
+    }
+
+    /// The separators that split one tag value into several, per folder (see [`SplitRules`]).
+    pub fn split_rules(&self) -> SplitRules {
+        let mut folders: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        for lib in self.libraries_resolved() {
+            let own = self.profile_named(&lib.profile).split_separators;
+            for r in &lib.roots {
+                folders.push((expand_tilde(r), own.clone()));
+            }
+            for (dir, name) in &lib.folder_profiles {
+                folders.push((expand_tilde(dir), self.profile_named(name).split_separators));
+            }
+        }
+        // The longest folder is checked first, so a sub-folder profile beats its library's.
+        folders.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+        SplitRules {
+            default: self.profile_named(DEFAULT_PROFILE).split_separators,
+            folders,
+        }
     }
 
     /// Name of the profile for a file: the longest matching `folder_profiles` entry of its library,
@@ -167,6 +192,38 @@ impl Config {
         self.profile_named(&self.profile_name_for(path))
     }
 
+    /// The libraries and folders that use profile `name`, for the profile editor ("Used by …").
+    pub fn profile_users(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for lib in self.libraries_resolved() {
+            if lib.profile == name {
+                out.push(format!("Library “{}”", lib.name));
+            }
+            for (dir, p) in &lib.folder_profiles {
+                if p == name {
+                    out.push(format!("Folder {} (in “{}”)", dir.display(), lib.name));
+                }
+            }
+        }
+        out
+    }
+
+    /// The libraries with every use of profile `old` changed to `new` (renaming a profile).
+    pub fn libraries_renaming_profile(&self, old: &str, new: &str) -> Vec<LibraryDef> {
+        let mut libs = self.libraries_resolved();
+        for lib in &mut libs {
+            if lib.profile == old {
+                lib.profile = new.to_owned();
+            }
+            for p in lib.folder_profiles.values_mut() {
+                if p == old {
+                    *p = new.to_owned();
+                }
+            }
+        }
+        libs
+    }
+
     /// Profile names used by libraries that are not defined (they fall back to `default`).
     pub fn unknown_profiles(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -175,6 +232,36 @@ impl Config {
                 if n != DEFAULT_PROFILE && !self.profiles.contains_key(n) && !out.contains(n) {
                     out.push(n.clone());
                 }
+            }
+        }
+        out
+    }
+}
+
+/// The split separators of every folder with its own profile; the scanner asks it per file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitRules {
+    /// For files outside every library.
+    pub default: Vec<String>,
+    /// (folder, separators), longest folder first.
+    pub folders: Vec<(PathBuf, Vec<String>)>,
+}
+
+impl SplitRules {
+    pub fn for_path(&self, path: &Path) -> &[String] {
+        self.folders
+            .iter()
+            .find(|(dir, _)| path.starts_with(dir))
+            .map_or(self.default.as_slice(), |(_, s)| s.as_slice())
+    }
+
+    /// The folders (library roots and sub-folders with their own profile, from either set of rules) whose
+    /// files are split differently by `self` and `other`: the files under them have to be read again.
+    pub fn changed_folders(&self, other: &SplitRules) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for (dir, _) in self.folders.iter().chain(other.folders.iter()) {
+            if self.for_path(dir) != other.for_path(dir) && !out.contains(dir) {
+                out.push(dir.clone());
             }
         }
         out
@@ -302,13 +389,34 @@ pub enum SpectrumStyle {
     Solid,
 }
 
-/// Which colours the spectrum uses.
+/// How the bars (musical style) or the curve (solid style) are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpectrumDraw {
+    /// Filled bars, or a filled area under the curve.
+    Fill,
+    /// Only the outline of the bars, or a line along the curve.
+    Outline,
+    /// Bars made of thin horizontal lines, like an LED meter.
+    Led,
+}
+
+/// Where the bars sit when they do not fill the width (`bar_width_px`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpectrumAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Which colors the spectrum uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpectrumColorScheme {
-    /// The active theme's spectrum colours.
+    /// The active theme's spectrum colors.
     Theme,
-    /// The original plugin's colours (red to blue on black).
+    /// The original plugin's colors (red to blue on black).
     Classic,
 }
 
@@ -335,6 +443,31 @@ pub struct SpectrumConfig {
     pub bar_falloff: f64,
     pub bar_delay_ms: u32,
     pub gaps: bool,
+    /// Horizontal lines every 10 dB behind the bars.
+    pub grid: bool,
+    /// Show the frequency, note and level under the mouse pointer.
+    pub hover: bool,
+    /// Gap between bars in pixels, when `gaps` is on.
+    pub gap_px: u32,
+    /// Empty space on both sides of each bar in pixels (only for bars wider than 4 px).
+    pub spacing_px: u32,
+    /// Width of one bar in pixels. 0 fits the bars to the widget.
+    pub bar_width_px: u32,
+    /// Where the bars sit when `bar_width_px` leaves room.
+    pub align: SpectrumAlign,
+    pub draw: SpectrumDraw,
+    /// Shade the columns of the white piano keys.
+    pub white_keys: bool,
+    /// Shade the columns of the black piano keys.
+    pub black_keys: bool,
+    /// A vertical line at every C.
+    pub octave_grid: bool,
+    /// While the pointer is over the spectrum, lines at the octaves of the note under it.
+    pub hover_octaves: bool,
+    /// Note names under the bars.
+    pub note_labels: bool,
+    /// Peak markers in the peak color. Off: they take the bar gradient's color at their height.
+    pub peak_color: bool,
     pub silence_timeout_ms: u32,
 }
 
@@ -446,6 +579,19 @@ impl Default for SpectrumConfig {
             bar_falloff: 100.0,
             bar_delay_ms: 100,
             gaps: true,
+            grid: true,
+            hover: true,
+            gap_px: 1,
+            spacing_px: 0,
+            bar_width_px: 0,
+            align: SpectrumAlign::Center,
+            draw: SpectrumDraw::Fill,
+            white_keys: false,
+            black_keys: false,
+            octave_grid: false,
+            hover_octaves: true,
+            note_labels: false,
+            peak_color: true,
             silence_timeout_ms: 3000,
         }
     }
@@ -514,11 +660,20 @@ pub fn load(paths: &AppPaths) -> Result<LoadedConfig, ConfigError> {
             deep_merge(&mut merged, layer);
         }
     }
+    drop_deleted_profiles(&mut merged);
 
     let config: Config = toml::Value::Table(merged)
         .try_into()
         .map_err(|e: toml::de::Error| ConfigError::Invalid(e.to_string()))?;
     Ok(LoadedConfig { config, warnings })
+}
+
+/// A profile defined in `config.toml` cannot be removed by the override file, which only adds and replaces.
+/// The settings page marks it with `deleted = true` in the override instead, and it is dropped here.
+fn drop_deleted_profiles(merged: &mut toml::Table) {
+    if let Some(toml::Value::Table(profiles)) = merged.get_mut("profiles") {
+        profiles.retain(|_, p| p.get("deleted").and_then(toml::Value::as_bool) != Some(true));
+    }
 }
 
 fn read_layer(path: &Path) -> Result<Option<toml::Table>, ConfigError> {
@@ -558,6 +713,10 @@ fn unknown_keys(known: &toml::Table, layer: &toml::Table, prefix: &str) -> Vec<S
         } else {
             format!("{prefix}.{k}")
         };
+        // `[profiles.<name>]` and `[profiles.<name>.fields.<name>]` have free-form names.
+        if prefix == "profiles" || prefix.ends_with(".fields") {
+            continue;
+        }
         match (known.get(k), v) {
             (None, _) => out.push(full),
             (Some(toml::Value::Table(kt)), toml::Value::Table(vt)) => out.extend(unknown_keys(kt, vt, &full)),
@@ -716,6 +875,28 @@ roots = ["/o"]
     }
 
     #[test]
+    fn a_profile_marked_deleted_in_the_override_is_dropped() {
+        let mut merged: toml::Table = toml::from_str(
+            "[profiles.classical]\nsplit_separators = [\";\"]\n[profiles.jazz]\nsplit_separators = []\n",
+        )
+        .unwrap();
+        let over: toml::Table = toml::from_str("[profiles.classical]\ndeleted = true\n").unwrap();
+        deep_merge(&mut merged, over);
+        drop_deleted_profiles(&mut merged);
+        let c: Config = toml::Value::Table(merged).try_into().unwrap();
+        assert!(!c.profiles.contains_key("classical"));
+        assert!(c.profiles.contains_key("jazz"));
+    }
+
+    #[test]
+    fn profile_and_field_names_are_not_unknown_keys() {
+        let known: toml::Table = toml::from_str("[profiles]\n[library]\nroots = []\n").unwrap();
+        let layer: toml::Table =
+            toml::from_str("[profiles.mine.fields.mood]\nvorbis = \"MOOD\"\n[library]\nbogus = 1\n").unwrap();
+        assert_eq!(unknown_keys(&known, &layer, ""), vec!["library.bogus".to_string()]);
+    }
+
+    #[test]
     fn layers_merge_with_overrides_winning() {
         let t = tempfile::tempdir().unwrap();
         let paths = AppPaths::rooted_at(t.path());
@@ -761,5 +942,79 @@ roots = ["/o"]
         let paths = AppPaths::rooted_at(t.path());
         assert_eq!(load(&paths).unwrap().config, Config::default());
         assert!(!paths.config_dir.exists());
+    }
+
+    #[test]
+    fn split_rules_follow_the_profile_of_each_folder() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [[libraries]]
+            name = "Pop"
+            roots = ["/m/pop"]
+            profile = "pop"
+            [[libraries]]
+            name = "Jazz"
+            roots = ["/m/jazz"]
+            folder_profiles = { "/m/jazz/live" = "live" }
+            [profiles.pop]
+            split_separators = [";", " & "]
+            [profiles.live]
+            split_separators = []
+            "#,
+        )
+        .unwrap();
+        let r = cfg.split_rules();
+        assert_eq!(r.for_path(Path::new("/m/pop/a/1.flac")), [";", " & "]);
+        assert_eq!(
+            r.for_path(Path::new("/m/jazz/b/1.flac")),
+            [";"],
+            "built-in default profile"
+        );
+        assert!(
+            r.for_path(Path::new("/m/jazz/live/1.flac")).is_empty(),
+            "the folder profile wins"
+        );
+        let mut other = cfg.clone();
+        other.profiles.get_mut("pop").unwrap().split_separators = vec![";".into()];
+        let changed = r.changed_folders(&other.split_rules());
+        assert_eq!(changed, [PathBuf::from("/m/pop")], "only the pop library is read again");
+    }
+
+    #[test]
+    fn the_old_global_split_list_still_applies_without_a_default_profile() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.profile_named("default").split_separators, [";"]);
+        cfg.library.artist_split_separators = vec![" / ".into()];
+        assert_eq!(cfg.profile_named("default").split_separators, [" / "]);
+        cfg.profiles.insert("default".into(), Profile::default());
+        assert_eq!(
+            cfg.profile_named("default").split_separators,
+            [";"],
+            "a real profile wins"
+        );
+    }
+
+    #[test]
+    fn profile_users_and_renaming_follow_libraries_and_folders() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [[libraries]]
+            name = "Jazz"
+            roots = ["/m/jazz"]
+            profile = "jazz"
+            folder_profiles = { "/m/jazz/live" = "jazz" }
+            [[libraries]]
+            name = "Pop"
+            roots = ["/m/pop"]
+            [profiles.jazz]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.profile_users("jazz").len(), 2);
+        assert!(cfg.profile_users("nobody").is_empty());
+        let libs = cfg.libraries_renaming_profile("jazz", "swing");
+        assert_eq!(libs[0].profile, "swing");
+        assert_eq!(libs[0].folder_profiles.values().next().unwrap(), "swing");
+        assert_eq!(libs[1].profile, "default", "other libraries are not touched");
     }
 }

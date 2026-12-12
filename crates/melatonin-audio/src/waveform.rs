@@ -163,7 +163,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serialisation_round_trip() {
+    fn serialization_round_trip() {
         let w = Waveform {
             peaks: vec![0, 10, 255],
         };

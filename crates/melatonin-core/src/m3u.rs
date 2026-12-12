@@ -1,4 +1,4 @@
-//! M3U / M3U8 parsing and serialisation (spec §7).
+//! M3U / M3U8 parsing and serialization (spec §7).
 //!
 //! Design goals:
 //! * Lossless enough to round-trip external playlists: unknown directives and comments
@@ -139,7 +139,7 @@ fn parse_extinf(rest: &str) -> ExtInf {
     }
 }
 
-/// Serialise with LF line endings and a leading `#EXTM3U`.
+/// Serialize with LF line endings and a leading `#EXTM3U`.
 pub fn serialize(pl: &M3uPlaylist) -> String {
     let mut out = String::from("#EXTM3U\n");
     for h in &pl.header {

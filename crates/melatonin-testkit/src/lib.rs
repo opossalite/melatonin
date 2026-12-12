@@ -14,7 +14,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-/// A solid-colour PNG (embedded cover art, cover files).
+/// A solid-color PNG (embedded cover art, cover files).
 pub fn solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     let img = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
     let mut out = std::io::Cursor::new(Vec::new());
@@ -40,7 +40,7 @@ pub fn noise_png(width: u32, height: u32) -> Vec<u8> {
     out.into_inner()
 }
 
-/// A solid-colour JPEG.
+/// A solid-color JPEG.
 pub fn solid_jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     let img = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
     let mut out = std::io::Cursor::new(Vec::new());
@@ -164,7 +164,7 @@ impl TinyFlac {
                 p.extend(s.as_bytes());
             }
             for v in [1u32, 1, 24, 0] {
-                p.extend(v.to_be_bytes()); // width, height, depth, colours (informational)
+                p.extend(v.to_be_bytes()); // width, height, depth, colors (informational)
             }
             p.extend((data.len() as u32).to_be_bytes());
             p.extend(data);

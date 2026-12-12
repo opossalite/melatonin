@@ -63,6 +63,7 @@ fn set_title(path: &Path, title: &str) -> FileJob {
         }],
         baseline: None,
         proceed_despite_warning: false,
+        upgrade_id3v24: false,
     }
 }
 

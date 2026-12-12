@@ -148,7 +148,12 @@ impl Loaded {
         }
     }
 
-    fn apply(&mut self, ops: &[EditOp], images: &dyn Fn(&StagedImage) -> Result<Vec<u8>>) -> Result<()> {
+    fn apply(
+        &mut self,
+        ops: &[EditOp],
+        images: &dyn Fn(&StagedImage) -> Result<Vec<u8>>,
+        upgrade_id3v24: bool,
+    ) -> Result<()> {
         use lofty::ogg::OggPictureStorage;
         let kinds: std::collections::BTreeSet<TagKind> = ops.iter().map(EditOp::block).collect();
         for kind in kinds {
@@ -170,7 +175,7 @@ impl Loaded {
                 (Self::Opus(f), TagKind::Vorbis) => vorbis::apply_all(f.vorbis_comments_mut(), ops, images)?,
                 (Self::Mpeg(f), TagKind::Id3v2) => {
                     let tag = f.id3v2().cloned().unwrap_or_default();
-                    f.set_id3v2(id3::apply(tag, ops, images)?);
+                    f.set_id3v2(id3::apply(tag, ops, images, upgrade_id3v24)?);
                 }
                 (Self::Mpeg(f), TagKind::Ape) => {
                     let tag = f.ape().cloned().unwrap_or_default();
@@ -272,6 +277,18 @@ pub fn write(
     ops: &[EditOp],
     images: &dyn Fn(&StagedImage) -> Result<Vec<u8>>,
 ) -> Result<()> {
+    write_with(file, format, ops, images, false)
+}
+
+/// [`write`], optionally saving an ID3v2.3 tag as ID3v2.4 (`upgrade_id3v24`, profile `id3v23 = "upgrade"`), which
+/// is what lets it hold several separate values.
+pub fn write_with(
+    file: &mut File,
+    format: AudioFormat,
+    ops: &[EditOp],
+    images: &dyn Fn(&StagedImage) -> Result<Vec<u8>>,
+    upgrade_id3v24: bool,
+) -> Result<()> {
     let mut loaded = Loaded::read(file, format, ParsingMode::BestAttempt).map_err(TagEditError::Write)?;
     if format == AudioFormat::Mp4 && mp4::track_level_tags(file)? {
         return Err(TagEditError::Unsupported {
@@ -279,8 +296,8 @@ pub fn write(
         });
     }
     // Keep ID3v2.3 files at v2.3 (the version is lost once the tag is rebuilt).
-    let id3v23 = loaded.id3v23();
-    loaded.apply(ops, images)?;
+    let id3v23 = loaded.id3v23() && !upgrade_id3v24;
+    loaded.apply(ops, images, upgrade_id3v24)?;
     loaded.save(file, id3v23)
 }
 

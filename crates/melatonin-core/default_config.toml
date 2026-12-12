@@ -44,9 +44,8 @@ playlist_dir_names = ["playlist", "playlists", "Playlist", "Playlists"]
 watch = true
 # How often to rescan network mounts (NFS, SMB, sshfs, ...) in minutes. 0 = never.
 network_rescan_minutes = 30
-# Extra separators used to split single-string ARTIST / ALBUMARTIST values into several
-# artists, e.g. ["; "]. Native multi-value tags are always split. "/" is not a default
-# because it breaks names such as "AC/DC".
+# DEPRECATED: use `split_separators` in a profile instead ([profiles.default] below), which can differ per
+# library. This list is only used while no [profiles.default] exists; the settings never write it.
 artist_split_separators = []
 # Album-artist name used for compilations that have no album-artist tag.
 compilation_artist = "Various Artists"
@@ -123,7 +122,7 @@ timeout_secs = 8
 
 [spectrum]
 # These follow DeaDBeeF Musical Spectrum (ddb_musical_spectrum).
-# Colours: "theme" (the active theme's) or "classic" (the original plugin's red-to-blue on black).
+# Colors: "theme" (the active theme's) or "classic" (the original plugin's red-to-blue on black).
 # Also in the spectrum's right-click menu.
 colors = "theme"
 # FFT size, a power of two from 512 to 32768.
@@ -156,6 +155,29 @@ bar_falloff = 100.0
 bar_delay_ms = 100
 # Leave a 1 px gap between bars.
 gaps = true
+# Horizontal lines every 10 dB behind the bars.
+grid = true
+# Show the frequency, note and level under the mouse pointer, like the original plugin.
+hover = true
+# Gap between bars in pixels (when gaps is on), and empty space on both sides of each bar (only bars wider than 4 px).
+gap_px = 1
+spacing_px = 0
+# Width of one bar in pixels. 0 fits the bars to the widget. Otherwise they are placed by `align`
+# ("left", "center" or "right"). Only for the "musical" style.
+bar_width_px = 0
+align = "center"
+# "fill" (solid bars or area), "outline" (only the edges) or "led" (bars made of thin lines).
+draw = "fill"
+# Shade the columns of the white and the black piano keys behind the bars.
+white_keys = false
+black_keys = false
+# A vertical line at every C. While the pointer is over the spectrum, `hover_octaves` draws lines at the octaves of the note under it.
+octave_grid = false
+hover_octaves = true
+# Note names under the bars.
+note_labels = false
+# Peak markers in the peak color. false: they take the bar gradient's color at their height.
+peak_color = true
 # Clear the bars and stop redrawing after this much silence, in ms.
 silence_timeout_ms = 3000
 
@@ -179,6 +201,10 @@ delay_between_files_ms = 200
 # built-in "default" profile; every key below can be set in `[profiles.<name>]`. Example:
 #
 #   [profiles.classical]
+#   split_separators = [";"]                         # splits ONE tag value such as "aldn; glaive" into two artists (artist,
+#                                                    #   album artist, genre, composer); empty keeps values as stored. "&", "/"
+#                                                    #   and "," are not default: they occur in names ("AC/DC", "Simon & Garfunkel").
+#                                                    #   `joined_with` below must be in this list, or saved values do not split again.
 #   editor_fields = ["title", "artist", "composer", "album", "tracknumber", "discnumber"]
 #   album_fields = ["album", "albumartist", "composer", "date", "label"]
 #   disc_fields = ["discsubtitle"]
@@ -189,7 +215,18 @@ delay_between_files_ms = 200
 #   conflicting_album_tags_make_singles = true       # untagged tracks in a mixed folder become singles
 #   singles_folder_names = ["singles", "single", "misc", "loose"]   # folders whose untagged tracks are singles
 #   single_release_types = ["single"]                # a group whose tracks all have this release type is a single
-#   multi_value_separators = []                      # extra separators that split one value, e.g. ["; "]
+#
+#   [profiles.classical.multi_value]                 # how several values (e.g. two artists) are WRITTEN when you save
+#   flac = "separate"                                # "separate": one tag entry per value (repeated ARTIST=, NUL-separated
+#   ogg = "separate"                                 #   ID3v2.4 frame, several MP4 data atoms)
+#   opus = "separate"                                # "joined": one entry, the values joined with `joined_with`
+#   wavpack = "separate"                             # "joined_with_list": a joined artist entry for simple players PLUS an
+#   mp3 = "separate"                                 #   ARTISTS list with each name (the MusicBrainz Picard convention).
+#   mp4 = "joined_with_list"                         #   Many players show only the first of several M4A values.
+#   joined_with = "; "                               # placed between values for the joined styles
+#   id3v23 = "keep"                                  # ID3v2.3 cannot store separate values: "keep" it (see mp3_v23_style)
+#                                                    #   or "upgrade" the file to ID3v2.4 when saving (old players may not read v2.4)
+#   mp3_v23_style = "joined_with_list"               # style of ID3v2.3 files that stay v2.3: "joined" or "joined_with_list"
 #
 #   [profiles.classical.numbering]
 #   layout = "separate"                              # "separate" or "combined" (one field)

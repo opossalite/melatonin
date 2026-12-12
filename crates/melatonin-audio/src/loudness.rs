@@ -38,7 +38,7 @@ pub enum LoudnessError {
     TooShort,
     #[error("tracks have different channel layouts, so there is no album loudness")]
     MixedChannels,
-    #[error("could not analyse the audio: {0}")]
+    #[error("could not analyze the audio: {0}")]
     Failed(String),
 }
 

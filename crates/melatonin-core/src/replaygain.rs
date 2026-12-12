@@ -215,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_analysed_means_no_edits() {
+    fn nothing_analyzed_means_no_edits() {
         let t = tags(AudioFormat::Flac, &[]);
         assert!(rg_ops(&t, None, None, RgOptions::default()).is_empty());
     }

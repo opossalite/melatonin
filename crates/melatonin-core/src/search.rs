@@ -232,7 +232,7 @@ mod tests {
         i.insert(SearchDoc {
             kind: DocKind::Playlist,
             handle: 4,
-            fields: vec![(Field::Title, "Bjork favourites")],
+            fields: vec![(Field::Title, "Bjork favorites")],
         });
         i.insert(SearchDoc {
             kind: DocKind::Track,

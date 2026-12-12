@@ -28,13 +28,14 @@ pub enum Route {
 }
 
 impl Route {
-    /// Which sidebar row this route belongs to (0 albums, 1 playlists, 2 queue); search has none.
+    /// Which sidebar row is highlighted (0 albums, 1 playlists, 2 queue): only while a tab's principal page is
+    /// shown. Detail pages (an album, a playlist, a playlist folder) and search highlight nothing.
     pub fn sidebar_row(&self) -> Option<i32> {
         match self {
-            Route::Albums | Route::Album(_) => Some(0),
-            Route::Playlists(_) | Route::Playlist(_) => Some(1),
+            Route::Albums => Some(0),
+            Route::Playlists(None) => Some(1),
             Route::Queue => Some(2),
-            Route::Search(_) => None,
+            Route::Album(_) | Route::Playlists(Some(_)) | Route::Playlist(_) | Route::Search(_) => None,
         }
     }
 
@@ -364,7 +365,14 @@ mod tests {
 
     #[test]
     fn sidebar_rows() {
-        assert_eq!(album("x").sidebar_row(), Some(0));
+        assert_eq!(Route::Albums.sidebar_row(), Some(0));
+        assert_eq!(
+            album("x").sidebar_row(),
+            None,
+            "an open album does not highlight the Albums tab"
+        );
+        assert_eq!(Route::Playlist("/p/a.m3u".into()).sidebar_row(), None);
+        assert_eq!(Route::Playlists(Some("/p".into())).sidebar_row(), None);
         assert_eq!(Route::Playlists(None).sidebar_row(), Some(1));
         assert_eq!(Route::Queue.sidebar_row(), Some(2));
         assert_eq!(Route::Search("x".into()).sidebar_row(), None);

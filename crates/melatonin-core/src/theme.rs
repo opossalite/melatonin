@@ -9,7 +9,7 @@
 //! `spotify-dark`), so users only write what they change. `inherits` chains are
 //! followed up to 8 levels, and cycles are rejected.
 //!
-//! The UI never hardcodes colours. Widgets use the CSS classes listed in
+//! The UI never hardcodes colors. Widgets use the CSS classes listed in
 //! [`CSS_CLASSES`]. Custom-drawn widgets (spectrum, waveform) read [`Theme`] directly.
 
 use std::collections::BTreeMap;
@@ -40,7 +40,7 @@ pub const BUILTIN_THEMES: &[(&str, &str)] = &[
     ("adwaita-light", include_str!("../themes/adwaita-light.toml")),
 ];
 
-/// CSS classes the generated stylesheet styles. The UI must use these, not inline colours.
+/// CSS classes the generated stylesheet styles. The UI must use these, not inline colors.
 pub const CSS_CLASSES: &[&str] = &[
     "mel-topbar",
     "mel-sidebar",
@@ -80,15 +80,15 @@ impl Color {
         let h = s
             .trim()
             .strip_prefix('#')
-            .ok_or_else(|| format!("colour `{s}` must start with #"))?;
-        let byte = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| format!("bad colour `{s}`"));
+            .ok_or_else(|| format!("color `{s}` must start with #"))?;
+        let byte = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| format!("bad color `{s}`"));
         let nib = |i: usize| {
             u8::from_str_radix(&h[i..i + 1], 16)
                 .map(|v| v * 17)
-                .map_err(|_| format!("bad colour `{s}`"))
+                .map_err(|_| format!("bad color `{s}`"))
         };
         if !h.is_ascii() {
-            return Err(format!("bad colour `{s}`"));
+            return Err(format!("bad color `{s}`"));
         }
         match h.len() {
             3 => Ok(Color {
@@ -109,7 +109,7 @@ impl Color {
                 b: byte(4)?,
                 a: byte(6)?,
             }),
-            _ => Err(format!("colour `{s}` must be #rgb, #rrggbb or #rrggbbaa")),
+            _ => Err(format!("color `{s}` must be #rgb, #rrggbb or #rrggbbaa")),
         }
     }
     pub fn to_css(self) -> String {
@@ -215,7 +215,7 @@ pub struct SpectrumColors {
     pub waveform_cursor: Color,
 }
 
-/// The spectrum-only colours of the classic palette (`themes/spectrum-classic.toml`).
+/// The spectrum-only colors of the classic palette (`themes/spectrum-classic.toml`).
 #[derive(Deserialize)]
 struct SpectrumPalette {
     background: Color,
@@ -225,8 +225,8 @@ struct SpectrumPalette {
     labels: Color,
 }
 
-/// The spectrum colours to draw with: the theme's, or the classic palette laid over them (the seek
-/// bar's waveform colours always come from the theme).
+/// The spectrum colors to draw with: the theme's, or the classic palette laid over them (the seek
+/// bar's waveform colors always come from the theme).
 pub fn spectrum_colors(theme: &SpectrumColors, scheme: SpectrumColorScheme) -> SpectrumColors {
     match scheme {
         SpectrumColorScheme::Theme => theme.clone(),
@@ -432,7 +432,7 @@ pub fn duplicate_theme_toml(theme: &Theme, new_display_name: &str) -> String {
     t.meta.inherits = None;
     format!(
         "# Duplicated from a Melatonin theme. Edit freely: changes apply immediately.\n{}",
-        toml::to_string_pretty(&t).expect("theme serialises")
+        toml::to_string_pretty(&t).expect("theme serializes")
     )
 }
 
@@ -443,7 +443,7 @@ pub fn to_css(t: &Theme) -> String {
     let sh = &t.shape;
     let u = t.spacing.unit;
     let mut css = String::new();
-    // libadwaita ≥ 1.6 named colours (CSS custom properties).
+    // libadwaita ≥ 1.6 named colors (CSS custom properties).
     css.push_str(":root {\n");
     for (var, col) in [
         ("window-bg-color", c.window_bg),
@@ -520,6 +520,15 @@ pub fn to_css(t: &Theme) -> String {
             u * 1.5
         ),
         format!(".mel-card:hover {{ background-color: {}; }}", c.card_hover_bg.to_css()),
+        // A grid's own child draws a second hover/selection background around the card: the card keeps the one.
+        // Keyboard focus stays visible as an outline.
+        r(
+            "gridview.mel-content > child, gridview.mel-content > child:hover, gridview.mel-content > child:selected, \
+             flowbox.mel-content > flowboxchild, flowbox.mel-content > flowboxchild:hover, \
+             flowbox.mel-content > flowboxchild:selected { background: none; box-shadow: none; padding: 0; } \
+             gridview.mel-content > child:focus-visible, flowbox.mel-content > flowboxchild:focus-visible \
+             { outline: 2px solid currentColor; outline-offset: -2px; }",
+        ),
         format!(
             ".mel-row {{ border-radius: {}px; padding: {}px {}px; }}",
             sh.radius_small,
@@ -596,12 +605,15 @@ pub fn to_css(t: &Theme) -> String {
         ),
         format!(".mel-artwork {{ border-radius: {}px; }}", sh.artwork_radius),
         format!(
-            ".mel-lyrics-line {{ color: {}; font-size: {}pt; font-weight: {}; transition: color 200ms ease; }}",
+            ".mel-lyrics-line {{ color: {}; font-size: {}pt; font-weight: {}; transition: color 200ms ease; \
+             padding: {}px {}px; line-height: 1.25; }}",
             c.text_secondary.to_css(),
             ty.base_size_pt * ty.lyrics_scale,
-            ty.bold_weight
+            ty.bold_weight,
+            u * 0.75,
+            u
         ),
-        // The class sits on the row, the colour on the label inside it: target the label so it wins.
+        // The class sits on the row, the color on the label inside it: target the label so it wins.
         format!(
             ".mel-lyrics-active, .mel-lyrics-active .mel-lyrics-line {{ color: {}; font-weight: {}; }}",
             c.accent.to_css(),
@@ -661,7 +673,7 @@ mod tests {
         }
     }
 
-    /// Regression: the active-line colour was set on the row but overridden by the label's own colour.
+    /// Regression: the active-line color was set on the row but overridden by the label's own color.
     #[test]
     fn active_lyric_line_style_targets_the_label() {
         let t = tempfile::tempdir().unwrap();
@@ -670,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn the_classic_spectrum_palette_replaces_only_the_spectrum_colours() {
+    fn the_classic_spectrum_palette_replaces_only_the_spectrum_colors() {
         let t = tempfile::tempdir().unwrap();
         let th = load_theme(&dirs(&t), "spotify-dark").unwrap();
         assert_eq!(spectrum_colors(&th.spectrum, SpectrumColorScheme::Theme), th.spectrum);
@@ -714,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_colour_is_reported() {
+    fn invalid_color_is_reported() {
         let t = tempfile::tempdir().unwrap();
         let d = dirs(&t);
         std::fs::create_dir_all(&d.user).unwrap();

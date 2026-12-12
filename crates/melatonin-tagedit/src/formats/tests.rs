@@ -305,6 +305,49 @@ fn id3v23_stays_v23_and_unknown_frames_survive() {
     assert_eq!(after.normalized(), expected.normalized(), "{:#?}", after.blocks);
 }
 
+fn two_artists(id: &str) -> Vec<EditOp> {
+    vec![EditOp::SetValues {
+        block: TagKind::Id3v2,
+        id: id.into(),
+        values: vec!["aldn".into(), "glaive".into()],
+    }]
+}
+
+#[test]
+fn id3v24_stores_separate_values_and_id3v23_never_writes_a_slash() {
+    let dir = tempfile::tempdir().unwrap();
+    // ID3v2.4: two NUL-separated values read back as two values.
+    let v24 = dir.path().join("v24.mp3");
+    TinyMp3::new().frame("TIT2", "T").frame("TPE1", "x").write(&v24);
+    let before = read(&v24).unwrap();
+    assert_eq!(before.block(TagKind::Id3v2).unwrap().version, Some(4));
+    write_ops(&v24, &two_artists("TPE1")).unwrap();
+    assert_eq!(read(&v24).unwrap().texts(TagKind::Id3v2, "TPE1"), ["aldn", "glaive"]);
+
+    // ID3v2.3 cannot: the write is refused instead of producing "aldn/glaive".
+    let v23 = dir.path().join("v23.mp3");
+    TinyMp3::new().v23().frame("TIT2", "T").frame("TPE1", "x").write(&v23);
+    let original = std::fs::read(&v23).unwrap();
+    assert!(write_ops(&v23, &two_artists("TPE1")).is_err());
+    assert_eq!(
+        std::fs::read(&v23).unwrap(),
+        original,
+        "a refused write changes nothing"
+    );
+
+    // With the profile's "upgrade" choice the file becomes ID3v2.4 and keeps the values separate.
+    let mut f = OpenOptions::new().read(true).write(true).open(&v23).unwrap();
+    write_with(&mut f, AudioFormat::Mp3, &two_artists("TPE1"), &load_staged, true).unwrap();
+    let after = read(&v23).unwrap();
+    assert_eq!(after.block(TagKind::Id3v2).unwrap().version, Some(4));
+    assert_eq!(after.texts(TagKind::Id3v2, "TPE1"), ["aldn", "glaive"]);
+    assert_eq!(
+        after.texts(TagKind::Id3v2, "TIT2"),
+        ["T"],
+        "other frames survive the upgrade"
+    );
+}
+
 #[test]
 fn mp4_numbers_are_pairs_and_flags_are_typed() {
     let dir = tempfile::tempdir().unwrap();

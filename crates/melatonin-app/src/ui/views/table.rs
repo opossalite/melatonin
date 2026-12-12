@@ -23,10 +23,11 @@ use crate::ui::views::index_cell::{Action, IndexCell};
 use crate::ui::views::track_menu::{self, TrackMenu};
 
 const ART: i32 = 40;
-/// Column widths shared by the rows and the header above them, so the labels line up.
-const ALBUM_CHARS: i32 = 18;
+/// Column widths in PIXELS, shared by the rows and the header above them. Widths in characters differ with the
+/// font (the header is small caption text, the rows are body text), so the columns would drift apart.
+const ALBUM_W: i32 = 150;
 const SOURCE_W: i32 = 160;
-const DURATION_CHARS: i32 = 6;
+const TIME_W: i32 = 56;
 const MORE_W: i32 = 32;
 const INDEX_W: i32 = 28;
 
@@ -210,16 +211,15 @@ fn header(show_source: bool) -> gtk::Box {
     title.set_hexpand(true);
     b.append(&title);
     let album = label("Album");
-    album.set_width_chars(ALBUM_CHARS);
-    album.set_max_width_chars(ALBUM_CHARS);
+    fixed_width(&album, ALBUM_W);
     b.append(&album);
     if show_source {
         let source = label("From");
-        source.set_size_request(SOURCE_W, -1);
+        fixed_width(&source, SOURCE_W);
         b.append(&source);
     }
     let time = label("Time");
-    time.set_width_chars(DURATION_CHARS);
+    fixed_width(&time, TIME_W);
     time.set_xalign(1.0);
     b.append(&time);
     let more = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -235,14 +235,30 @@ fn find_row(store: &gio::ListStore, key: u64) -> Option<TableRow> {
         .find(|r| r.key == key)
 }
 
-/// A link-style button whose child is a label (the album column).
-fn link_button() -> gtk::Button {
+/// Make `w` exactly `width` pixels wide, whatever its text or children ask for.
+fn fixed_width(w: &impl IsA<gtk::Widget>, width: i32) {
+    w.set_size_request(width, -1);
+    w.set_hexpand(false);
+    w.set_halign(gtk::Align::Fill);
+}
+
+/// A label that fills its parent and ellipsizes, instead of asking for the width of its text. (A label with
+/// `max_width_chars(1)` inside a start-aligned parent shrinks to one character and shows only "…".)
+fn filling_label() -> gtk::Label {
     let l = gtk::Label::new(None);
     l.set_xalign(0.0);
     l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    l.set_width_chars(ALBUM_CHARS);
-    l.set_max_width_chars(ALBUM_CHARS);
+    l.set_max_width_chars(1);
+    l.set_hexpand(true);
+    l.set_halign(gtk::Align::Fill);
+    l
+}
+
+/// A link-style button whose child is a label (the album column).
+fn link_button() -> gtk::Button {
+    let l = filling_label();
     let b = gtk::Button::new();
+    fixed_width(&b, ALBUM_W);
     b.set_child(Some(&l));
     b.add_css_class("flat");
     b.add_css_class("mel-link");
@@ -307,16 +323,12 @@ fn row_widget(ctx: &Ctx, opts: &Rc<TableOpts>, store: &gio::ListStore) -> (gtk::
         let source = gtk::Button::new();
         source.add_css_class("flat");
         source.add_css_class("mel-link");
-        source.set_size_request(SOURCE_W, -1);
+        fixed_width(&source, SOURCE_W);
         source.set_valign(gtk::Align::Center);
         let inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        inner.set_halign(gtk::Align::Start);
+        inner.set_halign(gtk::Align::Fill);
         let icon = gtk::Image::new();
-        let label = gtk::Label::new(None);
-        label.set_xalign(0.0);
-        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        label.set_max_width_chars(1);
-        label.set_hexpand(true);
+        let label = filling_label();
         inner.append(&icon);
         inner.append(&label);
         source.set_child(Some(&inner));
@@ -332,7 +344,7 @@ fn row_widget(ctx: &Ctx, opts: &Rc<TableOpts>, store: &gio::ListStore) -> (gtk::
     let dur = gtk::Label::new(None);
     dur.add_css_class("mel-dim");
     dur.add_css_class("numeric");
-    dur.set_width_chars(DURATION_CHARS);
+    fixed_width(&dur, TIME_W);
     dur.set_xalign(1.0);
     dur.set_valign(gtk::Align::Center);
     b.append(&dur);

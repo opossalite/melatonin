@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select, tick};
 use melatonin_core::config::Config;
+use melatonin_core::config::SplitRules;
 use melatonin_core::fs_safety::AppFs;
 use melatonin_core::paths::AppPaths;
 use melatonin_library::regroup::regroup_library_with_profiles;
@@ -118,6 +119,21 @@ struct Worker {
     /// Where cover overrides are stored (set by `spawn`).
     artwork: Option<(AppFs, PathBuf)>,
     scanning: Arc<AtomicBool>,
+    /// Folders whose files are read again during the current `RescanAll` (their split rules changed).
+    reread: Vec<PathBuf>,
+}
+
+/// The database key that remembers the split rules the files were last read with.
+const SPLIT_RULES_KEY: &str = "split_rules_applied";
+
+/// Whether the profiles' album-forming settings (grouping, custom fields) differ.
+fn grouping_settings_changed(a: &Config, b: &Config) -> bool {
+    a.profiles.len() != b.profiles.len()
+        || a.profiles.iter().any(|(name, p)| {
+            b.profiles
+                .get(name)
+                .is_none_or(|q| q.grouping != p.grouping || q.fields != p.fields)
+        })
 }
 
 impl Worker {
@@ -139,6 +155,7 @@ impl Worker {
             cancel: Arc::new(AtomicBool::new(false)),
             artwork: None,
             scanning: Arc::new(AtomicBool::new(false)),
+            reread: Vec::new(),
         }
     }
 
@@ -184,16 +201,40 @@ impl Worker {
         match cmd {
             LibraryCommand::RescanAll => {
                 self.sync_roots();
+                // Files are only read again when their size or time changed. A change of the split separators
+                // changes how the SAME file is read, so the folders whose rules changed since the last scan are
+                // read again (the rules used last time are kept in the database).
+                let current = self.config.split_rules();
+                let before = self
+                    .db
+                    .state::<SplitRules>(SPLIT_RULES_KEY)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        // A database from before profiles had split rules: read with the global list.
+                        SplitRules {
+                            default: self.config.library.artist_split_separators.clone(),
+                            folders: Vec::new(),
+                        }
+                    });
+                self.reread = before.changed_folders(&current);
                 for r in self.configured_roots() {
                     self.scan_one(&r);
+                }
+                self.reread.clear();
+                if !self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = self.db.set_state(SPLIT_RULES_KEY, &current);
                 }
                 self.regroup();
                 self.sink.send(Event::ScanFinished);
             }
             LibraryCommand::ConfigChanged(cfg) => {
+                // Only settings that change what is read from the files or how albums form need a scan.
+                // Numbering, artwork, editor fields and saving styles only matter when the editor opens.
                 let roots_changed = cfg.library != self.config.library
                     || cfg.libraries != self.config.libraries
-                    || cfg.profiles != self.config.profiles;
+                    || grouping_settings_changed(&self.config, &cfg)
+                    || self.config.split_rules() != cfg.split_rules();
                 self.config = *cfg;
                 if roots_changed {
                     self.handle(LibraryCommand::RescanAll);
@@ -205,7 +246,7 @@ impl Worker {
                     if mine.is_empty() {
                         continue;
                     }
-                    let opts = ScanOptions::from_config(&self.config.library, &self.config.all_roots(), &row.path);
+                    let opts = self.scan_opts(&row.path);
                     match rescan_paths_forced(&mut self.db, &row, &mine, &opts, true) {
                         Ok(_) => self.schedule_regroup(),
                         Err(e) => tracing::error!("updating saved files failed: {e}"),
@@ -295,6 +336,13 @@ impl Worker {
         }
     }
 
+    /// The scan options for `root`: exclusions from `[library]`, split separators from the profiles.
+    fn scan_opts(&self, root: &Path) -> ScanOptions {
+        ScanOptions::from_config(&self.config.library, &self.config.all_roots(), root)
+            .with_split_rules(self.config.split_rules())
+            .forcing_under(self.reread.clone())
+    }
+
     fn root_row(&self, path: &PathBuf) -> Option<RootRow> {
         self.db.roots().ok()?.into_iter().find(|r| &r.path == path)
     }
@@ -307,7 +355,7 @@ impl Worker {
 
     fn scan_root_inner(&mut self, root: &PathBuf) {
         let Some(row) = self.root_row(root) else { return };
-        let opts = ScanOptions::from_config(&self.config.library, &self.config.all_roots(), root);
+        let opts = self.scan_opts(root);
         let sink = self.sink.clone();
         let mut playlist_dirs = Vec::new();
         let res = scan_root(&mut self.db, &row, &opts, &self.cancel, |ev| match ev {
@@ -347,7 +395,7 @@ impl Worker {
                     if mine.is_empty() {
                         continue;
                     }
-                    let opts = ScanOptions::from_config(&self.config.library, &self.config.all_roots(), &row.path);
+                    let opts = self.scan_opts(&row.path);
                     match rescan_paths(&mut self.db, &row, &mine, &opts) {
                         Ok(s) if s.changed() => self.schedule_regroup(),
                         Ok(_) => {}

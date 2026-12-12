@@ -1,5 +1,5 @@
-# The colours of the original musical spectrum plugin (ddb_musical_spectrum), selectable with
-# `spectrum.colors = "classic"`. Only the spectrum's own colours: the seek bar keeps the theme's.
+# The colors of the original musical spectrum plugin (ddb_musical_spectrum), selectable with
+# `spectrum.colors = "classic"`. Only the spectrum's own colors: the seek bar keeps the theme's.
 # Gradient stops run bottom to top (the original lists them top to bottom).
 background = "#000000"
 gradient = ["#002064", "#0094A0", "#80FF78", "#FFFF00", "#FF8000", "#FF0000"]

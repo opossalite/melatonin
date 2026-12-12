@@ -22,6 +22,8 @@ use super::waveform::SeekBar;
 type Peaks = (std::path::PathBuf, Vec<u8>);
 
 const ART: i32 = 56;
+/// Width of the two clocks around the seek bar (the same, so the bar is centered between them).
+const CLOCK_W: i32 = 48;
 
 #[derive(Clone)]
 pub struct Playbar {
@@ -85,8 +87,13 @@ pub fn clock_labels(pos_ms: u64, dur_ms: Option<u64>, remaining: bool) -> (Strin
 impl Playbar {
     pub fn new(ctx: &Ctx, state: Shared) -> Self {
         let handle = ctx.handle.clone();
-        let root = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        // A CenterBox keeps the transport and the seek bar at the window's horizontal center, whatever the
+        // widths of the track info on the left and the buttons on the right.
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         root.add_css_class("mel-playbar");
+        let bar = gtk::CenterBox::new();
+        bar.set_hexpand(true);
+        root.append(&bar);
 
         // Left: cover and track info.
         let art = artwork::new_art(ART);
@@ -99,15 +106,18 @@ impl Playbar {
         let info = gtk::Box::new(gtk::Orientation::Vertical, 2);
         info.set_size_request(220, -1);
         info.set_valign(gtk::Align::Center);
+        // The title fills the info column and ellipsizes. (A start-aligned button around a label that may be
+        // one character wide shrinks to "…".) `hexpand` stays off so it does not push the center column.
         let title = gtk::Button::builder()
             .css_classes(["flat", "mel-link"])
-            .halign(gtk::Align::Start)
+            .halign(gtk::Align::Fill)
+            .hexpand(false)
             .build();
         let title_label = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .max_width_chars(1)
-            .hexpand(true)
+            .halign(gtk::Align::Fill)
             .build();
         title_label.add_css_class("mel-title");
         title.set_child(Some(&title_label));
@@ -121,8 +131,10 @@ impl Playbar {
         info.append(&artist);
 
         // Center: transport + seek.
-        let center = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        center.set_hexpand(true);
+        let center = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        center.set_hexpand(false);
+        center.set_size_request(440, -1);
+        center.set_valign(gtk::Align::Center);
         let transport = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         transport.set_halign(gtk::Align::Center);
         let prev = icon_button("media-skip-backward-symbolic", "Previous");
@@ -139,12 +151,13 @@ impl Playbar {
         let elapsed = gtk::Label::new(Some("0:00"));
         elapsed.add_css_class("mel-dim");
         elapsed.add_css_class("numeric");
-        elapsed.set_width_chars(6);
+        // The two clocks have the same pixel width, so the seek bar between them is centered.
+        elapsed.set_size_request(CLOCK_W, -1);
         elapsed.set_xalign(1.0);
         let time = gtk::Label::new(Some("0:00"));
         time.add_css_class("mel-dim");
         time.add_css_class("numeric");
-        time.set_width_chars(6);
+        time.set_size_request(CLOCK_W, -1);
         time.set_xalign(0.0);
         let time_btn = gtk::Button::builder()
             .child(&time)
@@ -196,10 +209,14 @@ impl Playbar {
             right.append(w);
         }
 
-        root.append(&art_button);
-        root.append(&info);
-        root.append(&center);
-        root.append(&right);
+        let left = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        left.set_halign(gtk::Align::Start);
+        left.append(&art_button);
+        left.append(&info);
+        right.set_halign(gtk::Align::End);
+        bar.set_start_widget(Some(&left));
+        bar.set_center_widget(Some(&center));
+        bar.set_end_widget(Some(&right));
 
         let this = Self {
             root,

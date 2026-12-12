@@ -28,7 +28,13 @@ pub struct ScanOptions {
     pub exclude_paths: Vec<PathBuf>,
     pub exclude_hidden: bool,
     pub playlist_dir_names: Vec<String>,
-    pub split_separators: Vec<String>,
+    /// The separators that split one tag value into several, per folder (from the profiles).
+    pub split: melatonin_core::config::SplitRules,
+    /// Read every file again, whatever its size and modification time say (a setting that changes how tags are
+    /// read, like the split separators, changed).
+    pub force_all: bool,
+    /// Like `force_all`, but only for files under these folders (profiles whose reading settings changed).
+    pub force_under: Vec<PathBuf>,
     /// Other configured roots. Nested roots are skipped so each file belongs to exactly one root.
     pub other_roots: Vec<PathBuf>,
     /// Threads reading tags; 0 means [`READ_THREADS`]. Only the benchmark changes it.
@@ -46,10 +52,39 @@ impl ScanOptions {
                 .collect(),
             exclude_hidden: cfg.exclude_hidden,
             playlist_dir_names: cfg.playlist_dir_names.clone(),
-            split_separators: cfg.artist_split_separators.clone(),
+            split: melatonin_core::config::SplitRules {
+                default: cfg.artist_split_separators.clone(),
+                folders: Vec::new(),
+            },
+            force_all: false,
+            force_under: Vec::new(),
             other_roots: all_roots.iter().filter(|p| *p != this_root).cloned().collect(),
             read_threads: 0,
         }
+    }
+}
+
+impl ScanOptions {
+    /// Use the profiles' split separators (`Config::split_rules`) instead of the legacy global list.
+    pub fn with_split_rules(mut self, rules: melatonin_core::config::SplitRules) -> Self {
+        self.split = rules;
+        self
+    }
+
+    /// Read every file again, ignoring the size/modification-time shortcut.
+    pub fn forcing_all(mut self) -> Self {
+        self.force_all = true;
+        self
+    }
+
+    /// Read the files under `folders` again, ignoring the size/modification-time shortcut.
+    pub fn forcing_under(mut self, folders: Vec<PathBuf>) -> Self {
+        self.force_under = folders;
+        self
+    }
+
+    fn forces(&self, path: &Path) -> bool {
+        self.force_all || self.force_under.iter().any(|f| path.starts_with(f))
     }
 }
 
@@ -225,6 +260,7 @@ pub fn scan_root(
             && s.size == size
             && s.mtime_ns == mtime
             && !s.outdated
+            && !opts.forces(&path)
         {
             summary.unchanged += 1;
             continue;
@@ -263,9 +299,13 @@ pub fn scan_root(
 const READ_THREADS: usize = 4;
 
 /// Read the tags of `paths` with up to `threads` threads, keeping the order.
-fn read_many(paths: &[&Path], separators: &[String], threads: usize) -> Vec<Result<TrackMeta, String>> {
+fn read_many(
+    paths: &[&Path],
+    rules: &melatonin_core::config::SplitRules,
+    threads: usize,
+) -> Vec<Result<TrackMeta, String>> {
     let threads = if threads == 0 { READ_THREADS } else { threads };
-    let one = |p: &Path| read_track_meta(p, separators).map_err(|e| e.to_string());
+    let one = |p: &Path| read_track_meta(p, rules.for_path(p)).map_err(|e| e.to_string());
     if paths.len() < 8 {
         return paths.iter().map(|p| one(p)).collect();
     }
@@ -296,7 +336,7 @@ fn flush_pending(
         return Ok(());
     }
     let paths: Vec<&Path> = pending.iter().map(|(p, ..)| p.as_path()).collect();
-    let metas = read_many(&paths, &opts.split_separators, opts.read_threads);
+    let metas = read_many(&paths, &opts.split, opts.read_threads);
     let mut batch = Vec::with_capacity(pending.len());
     for ((path, size, mtime_ns), meta) in pending.drain(..).zip(metas) {
         let meta = meta.unwrap_or_else(|e| {
@@ -382,10 +422,11 @@ pub fn rescan_paths_forced(
         match std::fs::metadata(p) {
             Ok(m) if m.is_file() && is_audio_file(p) => {
                 let mtime = mtime_ns(&m);
-                if !force && stamps.get(p).is_some_and(|s| s.size == m.len() && s.mtime_ns == mtime) {
+                if !force && !opts.forces(p) && stamps.get(p).is_some_and(|s| s.size == m.len() && s.mtime_ns == mtime)
+                {
                     continue;
                 }
-                let meta = read_track_meta(p, &opts.split_separators).unwrap_or_default();
+                let meta = read_track_meta(p, opts.split.for_path(p)).unwrap_or_default();
                 batch.push(ScannedTrack {
                     root_id: root.id,
                     path: p.clone(),
@@ -404,7 +445,7 @@ pub fn rescan_paths_forced(
                             path: e.path().to_path_buf(),
                             size: md.len(),
                             mtime_ns: mtime_ns(&md),
-                            meta: read_track_meta(e.path(), &opts.split_separators).unwrap_or_default(),
+                            meta: read_track_meta(e.path(), opts.split.for_path(e.path())).unwrap_or_default(),
                         });
                     }
                 }
@@ -557,5 +598,60 @@ mod parallel_tests {
                 .unwrap();
             assert_eq!(tr.meta.title.as_deref(), Some(format!("T{i}").as_str()));
         }
+    }
+
+    /// A FLAC with no audio frames and the given comments (hand-built, as in metadata.rs).
+    fn flac_with(comments: &[&str]) -> Vec<u8> {
+        let mut out = b"fLaC".to_vec();
+        out.extend([0x00, 0, 0, 34, 0x10, 0x00, 0x10, 0x00]);
+        out.extend([0; 6]);
+        out.extend(((44100u64 << 44) | (1 << 41) | (15 << 36)).to_be_bytes());
+        out.extend([0; 16]);
+        let mut vc = Vec::new();
+        vc.extend(4u32.to_le_bytes());
+        vc.extend(b"test");
+        vc.extend((comments.len() as u32).to_le_bytes());
+        for c in comments {
+            vc.extend((c.len() as u32).to_le_bytes());
+            vc.extend(c.as_bytes());
+        }
+        out.push(0x80 | 4);
+        out.extend(&(vc.len() as u32).to_be_bytes()[1..]);
+        out.extend(vc);
+        out
+    }
+
+    #[test]
+    fn changed_split_separators_read_unchanged_files_again() {
+        use melatonin_core::config::SplitRules;
+        let t = tempfile::tempdir().unwrap();
+        let root_path = t.path().join("music");
+        std::fs::create_dir_all(&root_path).unwrap();
+        std::fs::write(root_path.join("1.flac"), flac_with(&["TITLE=x", "ARTIST=a; b"])).unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+        db.upsert_root(&root_path).unwrap();
+        let root = db.roots().unwrap().remove(0);
+        let cancel = AtomicBool::new(false);
+        let artists = |db: &Db| db.all_tracks().unwrap()[0].meta.artists.clone();
+
+        let none = ScanOptions::default();
+        scan_root(&mut db, &root, &none, &cancel, |_| {}).unwrap();
+        assert_eq!(artists(&db), ["a; b"]);
+        // The file did not change, so a plain rescan keeps what it read.
+        let rules = SplitRules {
+            default: vec![";".into()],
+            folders: vec![],
+        };
+        let split = ScanOptions::default().with_split_rules(rules);
+        let s = scan_root(&mut db, &root, &split, &cancel, |_| {}).unwrap();
+        assert_eq!(s.added_or_updated, 0);
+        assert_eq!(artists(&db), ["a; b"]);
+        // Forcing a folder reads it again with the new rules; the file itself is untouched.
+        let before = std::fs::read(root_path.join("1.flac")).unwrap();
+        let forced = split.clone().forcing_under(vec![root_path.clone()]);
+        let s = scan_root(&mut db, &root, &forced, &cancel, |_| {}).unwrap();
+        assert_eq!(s.added_or_updated, 1);
+        assert_eq!(artists(&db), ["a", "b"]);
+        assert_eq!(std::fs::read(root_path.join("1.flac")).unwrap(), before);
     }
 }

@@ -500,7 +500,8 @@ fn build_group(prepared: &[Prepared<'_>], key: String, members: &[usize], opts: 
         )
         .unwrap_or_else(|| vec![UNKNOWN_ARTIST.to_string()])
     };
-    let year = mode_by(members.iter().filter_map(|&i| prepared[i].input.meta.year));
+    // The album year is the LATEST year of its tracks (tracks may come from different years).
+    let year = members.iter().filter_map(|&i| prepared[i].input.meta.year).max();
     let directory = mode_by(members.iter().map(|&i| prepared[i].dir.clone())).expect("non-empty");
 
     let mut ordered: Vec<usize> = members.to_vec();
@@ -630,6 +631,26 @@ mod tests {
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].track_ids, vec![0, 1, 2]);
         assert_eq!(g[0].title, "OK Computer");
+    }
+
+    #[test]
+    fn album_year_is_the_latest_of_its_tracks() {
+        let g = run(&[
+            T {
+                year: Some(2021),
+                ..t("/m/a/1.flac", "Greenhouse", &["aldn"], 1)
+            },
+            T {
+                year: Some(2024),
+                ..t("/m/a/2.flac", "Greenhouse", &["aldn"], 2)
+            },
+            T {
+                year: Some(2021),
+                ..t("/m/a/3.flac", "Greenhouse", &["aldn"], 3)
+            },
+        ]);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].year, Some(2024), "the latest year wins even as a minority");
     }
 
     #[test]

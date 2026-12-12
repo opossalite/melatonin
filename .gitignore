@@ -1,2 +1,5 @@
 /target
 *.swp
+
+# Temporary screenshots for UI feedback
+/screenshots/

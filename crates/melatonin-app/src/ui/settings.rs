@@ -11,6 +11,7 @@ use melatonin_core::theme;
 use melatonin_service::LibraryCommand;
 
 use super::ctx::Ctx;
+use super::profiles;
 use super::reload::Reloader;
 use super::{Shared, dialogs, theme_dirs};
 
@@ -97,16 +98,25 @@ fn array(items: &[String]) -> toml_edit::Item {
 }
 
 #[derive(Clone)]
-struct Writer {
-    state: Shared,
+pub(super) struct Writer {
+    pub(super) state: Shared,
     reloader: Rc<Reloader>,
-    toast: Rc<dyn Fn(&str)>,
+    pub(super) toast: Rc<dyn Fn(&str)>,
 }
 
 impl Writer {
-    fn set(&self, key: &[&str], value: toml_edit::Item) {
+    pub(super) fn set(&self, key: &[&str], value: toml_edit::Item) {
         let paths = self.state.borrow().paths.clone();
         match config::write_override(&AppFs::new(&paths), &paths, key, value) {
+            Ok(()) => self.reloader.reload(),
+            Err(e) => (self.toast)(&format!("Could not save the setting: {e}")),
+        }
+    }
+
+    /// Take a key out of the override file (the setting goes back to config.toml or the default).
+    pub(super) fn remove(&self, key: &[&str]) {
+        let paths = self.state.borrow().paths.clone();
+        match config::remove_override(&AppFs::new(&paths), &paths, key) {
             Ok(()) => self.reloader.reload(),
             Err(e) => (self.toast)(&format!("Could not save the setting: {e}")),
         }
@@ -160,6 +170,117 @@ fn spin(
     group.add(&row);
 }
 
+/// The "Artists" group: how a tag with several names is read (a profile setting), and how several artists are shown.
+fn render_artists(
+    group: &adw::PreferencesGroup,
+    shown: &Rc<std::cell::RefCell<Vec<gtk::Widget>>>,
+    w: &Writer,
+    state: &Shared,
+    dialog: &adw::PreferencesDialog,
+    refresh: Rc<dyn Fn()>,
+) {
+    for r in shown.borrow_mut().drain(..) {
+        group.remove(&r);
+    }
+    let cfg = state.borrow().config.clone();
+    let libs = cfg.libraries_resolved();
+    // One library and no folder with its own profile: its settings are right here.
+    let single = (libs.len() == 1 && libs[0].folder_profiles.is_empty()).then(|| libs[0].profile.clone());
+    if let Some(name) = &single {
+        let chips = profiles::split_row(w, name);
+        group.add(&chips);
+        shown.borrow_mut().push(chips.upcast());
+        let saving = adw::ActionRow::builder()
+            .title("Saving several artists…")
+            .subtitle("Whether the tag editor writes separate entries or one joined entry, for each file type.")
+            .activatable(true)
+            .build();
+        saving.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        {
+            let (dialog, w, name, refresh) = (dialog.clone(), w.clone(), name.clone(), refresh.clone());
+            saving.connect_activated(move |_| profiles::open(&dialog, &w, &name, refresh.clone()));
+        }
+        group.add(&saving);
+        shown.borrow_mut().push(saving.upcast());
+    } else {
+        let note = adw::ActionRow::builder()
+            .title("Per profile")
+            .subtitle("Reading and saving several artists are set in each profile. Edit a profile below.")
+            .build();
+        group.add(&note);
+        shown.borrow_mut().push(note.upcast());
+    }
+    let sep = adw::EntryRow::builder()
+        .title("Show between several artists")
+        .text(&cfg.interface.artist_separator)
+        .show_apply_button(true)
+        .build();
+    let example = adw::ActionRow::builder().title("Example").build();
+    let show_example = {
+        let example = example.clone();
+        move |separator: &str| {
+            example.set_subtitle(&gtk::glib::markup_escape_text(&format!("aldn{separator}glaive")));
+        }
+    };
+    show_example(&cfg.interface.artist_separator);
+    {
+        let show = show_example.clone();
+        sep.connect_changed(move |e| show(e.text().as_str()));
+    }
+    {
+        let w = w.clone();
+        sep.connect_apply(move |e| w.set(&["interface", "artist_separator"], toml_edit::value(e.text().as_str())));
+    }
+    group.add(&sep);
+    group.add(&example);
+    shown.borrow_mut().push(sep.upcast());
+    shown.borrow_mut().push(example.upcast());
+}
+
+/// The "Profiles" group: every profile with what uses it, and "New profile…".
+fn render_profiles(
+    group: &adw::PreferencesGroup,
+    shown: &Rc<std::cell::RefCell<Vec<gtk::Widget>>>,
+    w: &Writer,
+    state: &Shared,
+    dialog: &adw::PreferencesDialog,
+    refresh: Rc<dyn Fn()>,
+) {
+    for r in shown.borrow_mut().drain(..) {
+        group.remove(&r);
+    }
+    let cfg = state.borrow().config.clone();
+    for name in profiles::profile_names(&cfg) {
+        let users = cfg.profile_users(&name);
+        let row = adw::ActionRow::builder()
+            .title(gtk::glib::markup_escape_text(&name))
+            .subtitle(gtk::glib::markup_escape_text(&if users.is_empty() {
+                "Not used by a library".to_owned()
+            } else {
+                users.join(", ")
+            }))
+            .activatable(true)
+            .build();
+        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        {
+            let (dialog, w, name, refresh) = (dialog.clone(), w.clone(), name.clone(), refresh.clone());
+            row.connect_activated(move |_| profiles::open(&dialog, &w, &name, refresh.clone()));
+        }
+        group.add(&row);
+        shown.borrow_mut().push(row.upcast());
+    }
+    let new = adw::ButtonRow::builder()
+        .title("New profile…")
+        .start_icon_name("list-add-symbolic")
+        .build();
+    {
+        let (dialog, w, refresh) = (dialog.clone(), w.clone(), refresh.clone());
+        new.connect_activated(move |_| profiles::new_profile_dialog(&dialog, &w, refresh.clone()));
+    }
+    group.add(&new);
+    shown.borrow_mut().push(new.upcast());
+}
+
 /// Libraries: named sets of music folders, each with a metadata profile (docs/TAGGING_PLAN.md T4.5).
 fn libraries_page(w: &Writer, state: &Shared, dialog: &adw::PreferencesDialog) -> adw::PreferencesPage {
     let page = adw::PreferencesPage::builder()
@@ -174,15 +295,52 @@ fn libraries_page(w: &Writer, state: &Shared, dialog: &adw::PreferencesDialog) -
              default_config.toml.",
         )
         .build();
+    let artists = adw::PreferencesGroup::builder()
+        .title("Artists")
+        .description(
+            "Two different settings: one decides how a tag that holds several names is read, the other only how \
+             several artists are shown.",
+        )
+        .build();
+    let profiles_group = adw::PreferencesGroup::builder()
+        .title("Profiles")
+        .description(
+            "A profile holds the tagging settings of the libraries that use it: reading and saving several artists, \
+             numbering, albums, artwork and the editor's fields. They are saved in your config file under [profiles].",
+        )
+        .build();
+    page.add(&artists);
     page.add(&group);
+    page.add(&profiles_group);
     let shown: Rc<std::cell::RefCell<Vec<adw::ExpanderRow>>> = Rc::default();
+    let shown_artists: Rc<std::cell::RefCell<Vec<gtk::Widget>>> = Rc::default();
+    let shown_profiles: Rc<std::cell::RefCell<Vec<gtk::Widget>>> = Rc::default();
     let again: Rc<std::cell::RefCell<Option<Callback>>> = Rc::default();
     let render: Rc<dyn Fn()> = {
         let (group, shown, state, w, again) = (group.clone(), shown.clone(), state.clone(), w.clone(), again.clone());
+        let (artists, shown_artists, profiles_group, shown_profiles, dialog) = (
+            artists.clone(),
+            shown_artists.clone(),
+            profiles_group.clone(),
+            shown_profiles.clone(),
+            dialog.clone(),
+        );
         Rc::new(move || {
             for r in shown.borrow_mut().drain(..) {
                 group.remove(&r);
             }
+            // What a profile page does to the lists behind it: draw them again.
+            let refresh: Rc<dyn Fn()> = {
+                let again = again.clone();
+                Rc::new(move || {
+                    let r = again.borrow().clone();
+                    if let Some(r) = r {
+                        r();
+                    }
+                })
+            };
+            render_artists(&artists, &shown_artists, &w, &state, &dialog, refresh.clone());
+            render_profiles(&profiles_group, &shown_profiles, &w, &state, &dialog, refresh.clone());
             let (libs, profiles) = {
                 let s = state.borrow();
                 let mut names = vec![config::DEFAULT_PROFILE.to_owned()];
@@ -226,6 +384,19 @@ fn libraries_page(w: &Writer, state: &Shared, dialog: &adw::PreferencesDialog) -
                     });
                 }
                 row.add_row(&combo);
+                let edit_profile = adw::ActionRow::builder()
+                    .title(gtk::glib::markup_escape_text(&format!(
+                        "Edit profile “{}”",
+                        lib.profile
+                    )))
+                    .activatable(true)
+                    .build();
+                edit_profile.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+                {
+                    let (dialog, w, name, refresh) = (dialog.clone(), w.clone(), lib.profile.clone(), refresh.clone());
+                    edit_profile.connect_activated(move |_| profiles::open(&dialog, &w, &name, refresh.clone()));
+                }
+                row.add_row(&edit_profile);
                 for root in &lib.roots {
                     row.add_row(
                         &adw::ActionRow::builder()
@@ -650,16 +821,6 @@ pub fn show(ctx: &Ctx, state: Shared, reloader: Rc<Reloader>, toast: Rc<dyn Fn(&
     }
     page.add(&g);
     let g = adw::PreferencesGroup::builder().title("Window").build();
-    let sep = adw::EntryRow::builder()
-        .title("Between several artists")
-        .text(&cfg.interface.artist_separator)
-        .build();
-    {
-        let w = w.clone();
-        sep.connect_apply(move |e| w.set(&["interface", "artist_separator"], toml_edit::value(e.text().as_str())));
-        sep.set_show_apply_button(true);
-    }
-    g.add(&sep);
     switch(
         &g,
         &w,

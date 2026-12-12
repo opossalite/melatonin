@@ -142,7 +142,7 @@ fn every_format_plays_gaplessly_with_the_right_duration() {
     }
     assert!(files.len() >= 3, "too few encoders available: {files:?}");
 
-    // Each neighbouring pair plays gaplessly (the second file is registered before the first
+    // Each neighboring pair plays gaplessly (the second file is registered before the first
     // ends, as the player does), which covers every change of format, rate and bit depth.
     let mut durations: HashMap<PathBuf, u64> = HashMap::new();
     for pair in files.windows(2) {

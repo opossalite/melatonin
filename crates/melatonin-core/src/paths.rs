@@ -132,7 +132,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn honours_xdg_and_ignores_relative() {
+    fn honors_xdg_and_ignores_relative() {
         let p = AppPaths::resolve(|k| match k {
             "HOME" => Some("/home/u".into()),
             "XDG_CONFIG_HOME" => Some("/cfg".into()),

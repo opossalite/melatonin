@@ -16,42 +16,43 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use melatonin_core::edit_session::{self, EditSession, FilePreview};
-use melatonin_core::numbering::{self, Slot};
+use melatonin_core::numbering::DiscLayout;
 use melatonin_core::profile::Profile;
 use melatonin_core::replaygain::{RgOptions, rg_ops};
-use melatonin_core::tagedit::{self, Change, FieldState};
-use melatonin_core::tagmodel::{FileTags, NativeValue, TagKind};
-use melatonin_service::{Event, TagEditCommand};
+use melatonin_core::tagedit::{self, Change, EditOp, FieldState, ImageSource, StagedImage};
+use melatonin_core::tagmodel::{FileTags, NativeValue};
+use melatonin_service::{ArtworkTarget, Event, TagEditCommand};
 use melatonin_tagedit::payload::Payload;
 use melatonin_tagedit::save::{FileJob, Outcome};
 
+use super::artwork;
 use super::ctx::Ctx;
+use super::valuelist::ValueList;
 
-/// Fields that hold several values, typed with ";" between them.
+/// Fields that hold several values: one row per value (a `ValueList`), never one joined text.
 const MULTI: [&str; 4] = ["artist", "albumartist", "genre", "composer"];
 
 // ---------------------------------------------------------------------------
 // Pure helpers (tested)
 // ---------------------------------------------------------------------------
 
-/// What the editor shows in a text box for these values, and back.
+/// Values as the save preview shows them. Several values are quoted and counted, so two entries never look
+/// like one entry that contains a separator.
 pub fn join_values(values: &[String]) -> String {
-    values.join("; ")
+    match values {
+        [one] => one.clone(),
+        many => format!(
+            "{} values: {}",
+            many.len(),
+            many.iter().map(|v| format!("“{v}”")).collect::<Vec<_>>().join(", ")
+        ),
+    }
 }
 
-pub fn split_values(text: &str, multi: bool) -> Vec<String> {
+/// The values of a single-value field typed in a text box (nothing is split).
+pub fn split_values(text: &str) -> Vec<String> {
     let t = text.trim();
-    if t.is_empty() {
-        vec![]
-    } else if multi {
-        t.split(';')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect()
-    } else {
-        vec![t.to_owned()]
-    }
+    if t.is_empty() { vec![] } else { vec![t.to_owned()] }
 }
 
 /// Every tag of a file as text, for the Raw page.
@@ -78,7 +79,13 @@ pub fn raw_text(tags: &FileTags) -> String {
                     other => other.as_text().unwrap_or_default(),
                 })
                 .collect();
-            let _ = writeln!(out, "{} = {}", e.id, vals.join("; "));
+            // Several values are listed one by one, so one value that holds "a; b" is not mistaken for two.
+            if let [one] = vals.as_slice() {
+                let _ = writeln!(out, "{} = {one}", e.id);
+            } else {
+                let quoted: Vec<String> = vals.iter().map(|v| format!("“{v}”")).collect();
+                let _ = writeln!(out, "{} ({} values) = {}", e.id, vals.len(), quoted.join(" · "));
+            }
         }
         for p in &b.pictures {
             let _ = writeln!(
@@ -156,18 +163,30 @@ pub fn report_line(path: &Path, outcome: &Outcome) -> String {
 // The window
 // ---------------------------------------------------------------------------
 
+/// How a field is typed: a text box, or a list of values.
+enum FieldInput {
+    Text(gtk::Entry),
+    List(ValueList),
+}
+
 struct FieldRow {
     field: String,
-    multi: bool,
-    entry: gtk::Entry,
+    input: FieldInput,
 }
 
 struct Editor {
     ctx: Ctx,
     window: adw::Window,
     profile: Profile,
-    /// Display order.
-    order: Vec<PathBuf>,
+    /// The track list: tracks grouped into discs. Reordering it renumbers.
+    layout: DiscLayout,
+    /// What each row of the list is.
+    row_map: Vec<RowKind>,
+    /// The cover shown on the Fields page, and the note under it.
+    cover: gtk::Stack,
+    cover_note: gtk::Label,
+    /// Where the Artwork page's rows go.
+    art_box: gtk::Box,
     /// The files as read (never changed by staging).
     files: BTreeMap<PathBuf, FileTags>,
     baselines: BTreeMap<PathBuf, Payload>,
@@ -180,7 +199,7 @@ struct Editor {
     pending: gtk::Label,
     banner: adw::Banner,
     toasts: adw::ToastOverlay,
-    /// Request ids this window waits for: opening, saving, analysing.
+    /// Request ids this window waits for: opening, saving, analyzing.
     open_request: u64,
     save_request: u64,
     analyze_request: u64,
@@ -189,6 +208,47 @@ struct Editor {
 }
 
 type Ed = Rc<RefCell<Editor>>;
+
+#[derive(Clone, PartialEq)]
+enum RowKind {
+    Disc(usize),
+    Track(PathBuf),
+}
+
+/// What a drop on a row means.
+#[derive(Clone)]
+enum DropAt {
+    Before(PathBuf),
+    DiscStart(usize),
+}
+
+const DRAG_PREFIX: &str = "melatonin-edit-row:";
+
+/// Picture types the editor offers (ID3v2 / FLAC picture type numbers).
+pub const PICTURE_TYPES: [(u8, &str); 6] = [
+    (3, "Front cover"),
+    (4, "Back cover"),
+    (5, "Leaflet"),
+    (6, "Media"),
+    (8, "Artist"),
+    (0, "Other"),
+];
+
+pub fn picture_type_name(t: u8) -> String {
+    PICTURE_TYPES
+        .iter()
+        .find(|(n, _)| *n == t)
+        .map_or_else(|| format!("Picture type {t}"), |(_, name)| (*name).to_owned())
+}
+
+/// `1.2 MB`, `340 KB`.
+pub fn fmt_bytes(n: usize) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1_048_576 => format!("{} KB", n / 1024),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+    }
+}
 
 static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000_000);
 fn request_id() -> u64 {
@@ -256,8 +316,15 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, title: &str, paths: Vec<P
     up.set_tooltip_text(Some("Move the selected track up"));
     let down = gtk::Button::from_icon_name("go-down-symbolic");
     down.set_tooltip_text(Some("Move the selected track down"));
-    let number = gtk::Button::with_label("Number by list order");
-    number.set_tooltip_text(Some("Stage track and disc numbers that follow this list"));
+    let number = gtk::Button::with_label("Renumber all");
+    number.set_tooltip_text(Some(
+        "Write track and disc numbers for every track from this list, even those that already match",
+    ));
+    let add_disc = gtk::Button::with_label("Add disc");
+    add_disc.set_tooltip_text(Some("Add an empty disc. Drag tracks onto it."));
+    let rm_disc = gtk::Button::from_icon_name("edit-delete-symbolic");
+    rm_disc.set_tooltip_text(Some("Remove empty discs"));
+    rm_disc.add_css_class("flat");
     let tools = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     tools.set_margin_start(6);
     tools.set_margin_end(6);
@@ -267,6 +334,8 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, title: &str, paths: Vec<P
         b.add_css_class("flat");
         tools.append(b);
     }
+    tools.append(&add_disc);
+    tools.append(&rm_disc);
     tools.append(&number);
     let left = gtk::Box::new(gtk::Orientation::Vertical, 0);
     left.append(&list_scroll);
@@ -281,21 +350,27 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, title: &str, paths: Vec<P
     fields_list.set_selection_mode(gtk::SelectionMode::None);
     let mut rows = Vec::new();
     for f in &profile.editor_fields {
-        let multi = MULTI.contains(&f.as_str());
-        let entry = gtk::Entry::new();
-        entry.set_valign(gtk::Align::Center);
-        entry.set_hexpand(true);
-        entry.set_width_chars(36);
-        entry.update_property(&[gtk::accessible::Property::Label(f)]);
         let row = adw::ActionRow::builder()
             .title(gtk::glib::markup_escape_text(&label_of(f)))
             .build();
-        row.add_suffix(&entry);
+        let input = if MULTI.contains(&f.as_str()) {
+            let list = ValueList::new(f);
+            list.set_separators(profile.split_separators.clone());
+            row.add_suffix(list.widget());
+            FieldInput::List(list)
+        } else {
+            let entry = gtk::Entry::new();
+            entry.set_valign(gtk::Align::Center);
+            entry.set_hexpand(true);
+            entry.set_width_chars(36);
+            entry.update_property(&[gtk::accessible::Property::Label(f)]);
+            row.add_suffix(&entry);
+            FieldInput::Text(entry)
+        };
         fields_list.append(&row);
         rows.push(FieldRow {
             field: f.clone(),
-            multi,
-            entry,
+            input,
         });
     }
     let fields_page = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -303,15 +378,48 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, title: &str, paths: Vec<P
     fields_page.set_margin_bottom(12);
     fields_page.set_margin_start(12);
     fields_page.set_margin_end(12);
+    // The cover, so the common case needs no second page.
+    let cover = artwork::new_art(160);
+    cover.set_halign(gtk::Align::Start);
+    let cover_note = gtk::Label::new(None);
+    cover_note.add_css_class("mel-dim");
+    cover_note.set_wrap(true);
+    cover_note.set_xalign(0.0);
+    let choose_cover = gtk::Button::with_label("Choose cover…");
+    let remove_cover = gtk::Button::with_label("Remove cover");
+    remove_cover.add_css_class("flat");
+    let cover_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    cover_buttons.append(&choose_cover);
+    cover_buttons.append(&remove_cover);
+    let more_art = gtk::Label::new(Some("More pictures: see the Artwork page."));
+    more_art.add_css_class("mel-dim");
+    more_art.set_xalign(0.0);
+    let cover_text = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    cover_text.set_valign(gtk::Align::Center);
+    cover_text.set_hexpand(true);
+    cover_text.append(&cover_note);
+    cover_text.append(&cover_buttons);
+    cover_text.append(&more_art);
+    let cover_row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    cover_row.append(&cover);
+    cover_row.append(&cover_text);
     let hint = gtk::Label::new(Some(
         "Only fields you type in are changed. A box that says “different values” leaves each track as it is until you type.",
     ));
     hint.add_css_class("mel-dim");
     hint.set_wrap(true);
     hint.set_xalign(0.0);
+    fields_page.append(&cover_row);
     fields_page.append(&hint);
     fields_page.append(&fields_list);
-    let rg = gtk::Button::with_label("Analyse ReplayGain");
+    let restyle = gtk::Button::with_label("Store artists as set for each file type");
+    restyle.set_halign(gtk::Align::Start);
+    restyle.set_tooltip_text(Some(
+        "Write artists the way your profile says for each file type (separate entries, joined, or joined plus an \
+         ARTISTS list). Nothing is written until you save.",
+    ));
+    fields_page.append(&restyle);
+    let rg = gtk::Button::with_label("Analyze ReplayGain");
     rg.set_halign(gtk::Align::Start);
     rg.set_tooltip_text(Some("Measure loudness of all tracks and stage the ReplayGain tags"));
     fields_page.append(&rg);
@@ -328,8 +436,16 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, title: &str, paths: Vec<P
     raw.set_margin_bottom(12);
     let raw_scroll = gtk::ScrolledWindow::builder().child(&raw).vexpand(true).build();
 
+    let art_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    art_box.set_margin_top(12);
+    art_box.set_margin_bottom(12);
+    art_box.set_margin_start(12);
+    art_box.set_margin_end(12);
+    let art_scroll = gtk::ScrolledWindow::builder().child(&art_box).vexpand(true).build();
+
     let stack = adw::ViewStack::new();
     stack.add_titled(&fields_scroll, Some("fields"), "Fields");
+    stack.add_titled(&art_scroll, Some("art"), "Artwork");
     stack.add_titled(&raw_scroll, Some("raw"), "Raw tags");
     let switcher = adw::ViewSwitcher::builder()
         .stack(&stack)
@@ -370,7 +486,11 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, title: &str, paths: Vec<P
         ctx: ctx.clone(),
         window: window.clone(),
         profile,
-        order: paths.clone(),
+        layout: DiscLayout::default(),
+        row_map: vec![],
+        cover: cover.clone(),
+        cover_note: cover_note.clone(),
+        art_box: art_box.clone(),
         files: BTreeMap::new(),
         baselines: BTreeMap::new(),
         session: EditSession::default(),
@@ -392,14 +512,17 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, title: &str, paths: Vec<P
     {
         let rows_count = ed.borrow().rows.len();
         for i in 0..rows_count {
-            let entry = ed.borrow().rows[i].entry.clone();
             let (ed2, busy) = (ed.clone(), busy.clone());
-            entry.connect_changed(move |e| {
-                if busy.get() {
-                    return;
+            match &ed.borrow().rows[i].input {
+                FieldInput::Text(entry) => {
+                    entry.connect_changed(move |e| {
+                        if !busy.get() {
+                            stage_typed(&ed2, i, split_values(&e.text()));
+                        }
+                    });
                 }
-                stage_typed(&ed2, i, &e.text());
-            });
+                FieldInput::List(list) => list.connect_changed(move |values| stage_typed(&ed2, i, values)),
+            }
         }
     }
     {
@@ -408,7 +531,14 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, title: &str, paths: Vec<P
             let idx: Vec<usize> = l.selected_rows().iter().map(|r| r.index() as usize).collect();
             {
                 let mut e = ed2.borrow_mut();
-                e.selection = idx.iter().filter_map(|i| e.order.get(*i).cloned()).collect();
+                let sel: Vec<PathBuf> = idx
+                    .iter()
+                    .filter_map(|i| match e.row_map.get(*i) {
+                        Some(RowKind::Track(p)) => Some(p.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                e.selection = sel;
             }
             refresh_fields(&ed2);
         });
@@ -421,7 +551,33 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, title: &str, paths: Vec<P
         let ed2 = ed.clone();
         number.connect_clicked(move |_| number_by_order(&ed2));
         let ed2 = ed.clone();
+        add_disc.connect_clicked(move |_| {
+            ed2.borrow_mut().layout.add_disc();
+            let sel = ed2.borrow().selection.clone();
+            rebuild_list(&ed2, &sel);
+        });
+        let ed2 = ed.clone();
+        rm_disc.connect_clicked(move |_| {
+            ed2.borrow_mut().layout.remove_empty();
+            renumber_auto(&ed2);
+            let sel = ed2.borrow().selection.clone();
+            rebuild_list(&ed2, &sel);
+        });
+        let ed2 = ed.clone();
+        choose_cover.connect_clicked(move |_| {
+            pick_image(&ed2, |ed, img| {
+                let n = stage_cover(ed, &img);
+                if n == 0 {
+                    toast(ed, "These files can't hold a picture.");
+                }
+            })
+        });
+        let ed2 = ed.clone();
+        remove_cover.connect_clicked(move |_| remove_front_cover(&ed2));
+        let ed2 = ed.clone();
         rg.connect_clicked(move |_| analyze_replaygain(&ed2));
+        let ed2 = ed.clone();
+        restyle.connect_clicked(move |_| restyle_artists(&ed2));
         let ed2 = ed.clone();
         save.connect_clicked(move |_| review(&ed2));
     }
@@ -480,34 +636,72 @@ fn update_pending(ed: &Ed) {
             if f == 1 { "" } else { "s" }
         ),
     });
-    for (i, p) in e.order.iter().enumerate() {
-        if let Some(l) = e.list_labels.get(i) {
+    for (i, kind) in e.row_map.iter().enumerate() {
+        if let (RowKind::Track(p), Some(l)) = (kind, e.list_labels.get(i)) {
             l.set_text(&e.label_for(p));
         }
     }
 }
 
 fn rebuild_list(ed: &Ed, reselect: &[PathBuf]) {
-    let (list, order) = {
+    let (list, layout) = {
         let e = ed.borrow();
-        (e.list.clone(), e.order.clone())
+        (e.list.clone(), e.layout.clone())
     };
     list.unselect_all();
     while let Some(c) = list.first_child() {
         list.remove(&c);
     }
-    let mut labels = Vec::new();
-    for _ in &order {
-        let l = gtk::Label::new(None);
-        l.set_xalign(0.0);
-        l.add_css_class("monospace");
-        list.append(&l);
-        labels.push(l);
+    let (mut labels, mut map) = (Vec::new(), Vec::new());
+    let show_headers = layout.discs.len() > 1;
+    for (d, tracks) in layout.discs.iter().enumerate() {
+        if show_headers || tracks.is_empty() {
+            let l = gtk::Label::new(Some(&if tracks.is_empty() {
+                format!("Disc {} (empty: drag tracks here)", d + 1)
+            } else {
+                format!("Disc {}", d + 1)
+            }));
+            l.add_css_class("mel-subtitle");
+            l.set_xalign(0.0);
+            l.set_margin_top(8);
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&l));
+            row.set_selectable(false);
+            row.set_activatable(false);
+            row.add_controller(drop_controller(ed, DropAt::DiscStart(d)));
+            list.append(&row);
+            labels.push(l);
+            map.push(RowKind::Disc(d));
+        }
+        for p in tracks {
+            let l = gtk::Label::new(None);
+            l.set_xalign(0.0);
+            l.add_css_class("monospace");
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&l));
+            let drag = gtk::DragSource::new();
+            drag.set_actions(gtk::gdk::DragAction::MOVE);
+            let text = p.to_str().map(|t| format!("{DRAG_PREFIX}{t}"));
+            drag.connect_prepare(move |_, _, _| {
+                text.as_ref()
+                    .map(|t| gtk::gdk::ContentProvider::for_value(&t.to_value()))
+            });
+            row.add_controller(drag);
+            row.add_controller(drop_controller(ed, DropAt::Before(p.clone())));
+            list.append(&row);
+            labels.push(l);
+            map.push(RowKind::Track(p.clone()));
+        }
     }
-    ed.borrow_mut().list_labels = labels;
+    {
+        let mut e = ed.borrow_mut();
+        e.list_labels = labels;
+        e.row_map = map.clone();
+    }
     update_pending(ed);
-    for (i, p) in order.iter().enumerate() {
-        if reselect.contains(p)
+    for (i, kind) in map.iter().enumerate() {
+        if let RowKind::Track(p) = kind
+            && reselect.contains(p)
             && let Some(row) = list.row_at_index(i as i32)
         {
             list.select_row(Some(&row));
@@ -515,21 +709,69 @@ fn rebuild_list(ed: &Ed, reselect: &[PathBuf]) {
     }
 }
 
+/// A row that accepts a dragged track.
+fn drop_controller(ed: &Ed, at: DropAt) -> gtk::DropTarget {
+    let drop = gtk::DropTarget::new(String::static_type(), gtk::gdk::DragAction::MOVE);
+    let ed = ed.clone();
+    drop.connect_drop(move |_, value, _, _| {
+        let Some(path) = value
+            .get::<String>()
+            .ok()
+            .and_then(|t| t.strip_prefix(DRAG_PREFIX).map(PathBuf::from))
+        else {
+            return false;
+        };
+        // The rows are rebuilt by the drop, so wait until this drop is over.
+        let (ed, at) = (ed.clone(), at.clone());
+        gtk::glib::idle_add_local_once(move || drop_on(&ed, path, &at));
+        true
+    });
+    drop
+}
+
+fn drop_on(ed: &Ed, dragged: PathBuf, at: &DropAt) {
+    let moved = {
+        let mut e = ed.borrow_mut();
+        match at {
+            DropAt::Before(t) => e.layout.move_before(&dragged, t),
+            DropAt::DiscStart(d) => e.layout.move_to(&dragged, *d, 0),
+        }
+    };
+    if moved {
+        renumber_auto(ed);
+        rebuild_list(ed, &[dragged]);
+        refresh_fields(ed);
+    }
+}
+
+/// After the list changed: stage the numbers it implies (when the profile numbers automatically).
+fn renumber_auto(ed: &Ed) {
+    {
+        let mut e = ed.borrow_mut();
+        let Editor {
+            profile,
+            files,
+            layout,
+            session,
+            ..
+        } = &mut *e;
+        if profile.numbering.automatic {
+            edit_session::apply_numbering(profile, files, layout, session, false);
+        }
+    }
+    update_pending(ed);
+}
+
 fn refresh_fields(ed: &Ed) {
     // Work out what each box shows, then set the boxes with no borrow held.
     let (updates, raw, busy) = {
         let e = ed.borrow();
         let cur: Vec<FileTags> = e.selection.iter().filter_map(|p| e.current(p)).collect();
-        let updates: Vec<(gtk::Entry, String, String)> = e
+        let updates: Vec<(usize, FieldState)> = e
             .rows
             .iter()
-            .map(|r| match edit_session::field_state(&e.profile, cur.iter(), &r.field) {
-                FieldState::Same(v) => (r.entry.clone(), join_values(&v), String::new()),
-                FieldState::Mixed { distinct } => {
-                    (r.entry.clone(), String::new(), format!("‹{distinct} different values›"))
-                }
-                FieldState::Absent => (r.entry.clone(), String::new(), String::new()),
-            })
+            .enumerate()
+            .map(|(i, r)| (i, edit_session::field_state(&e.profile, cur.iter(), &r.field)))
             .collect();
         let raw = e
             .selection
@@ -540,15 +782,395 @@ fn refresh_fields(ed: &Ed) {
         (updates, raw, e.busy.clone())
     };
     busy.set(true);
-    for (entry, text, placeholder) in updates {
-        entry.set_text(&text);
-        entry.set_placeholder_text(Some(&placeholder));
+    {
+        let e = ed.borrow();
+        for (i, state) in updates {
+            let mixed = format!(
+                "‹{} different values›",
+                if let FieldState::Mixed { distinct } = &state {
+                    *distinct
+                } else {
+                    0
+                }
+            );
+            match (&e.rows[i].input, state) {
+                (FieldInput::Text(entry), FieldState::Same(v)) => {
+                    entry.set_text(&v.join(" "));
+                    entry.set_placeholder_text(None);
+                }
+                (FieldInput::Text(entry), FieldState::Mixed { .. }) => {
+                    entry.set_text("");
+                    entry.set_placeholder_text(Some(&mixed));
+                }
+                (FieldInput::Text(entry), FieldState::Absent) => {
+                    entry.set_text("");
+                    entry.set_placeholder_text(None);
+                }
+                (FieldInput::List(list), FieldState::Same(v)) => list.set_values(&v),
+                (FieldInput::List(list), FieldState::Mixed { .. }) => list.set_mixed(&mixed),
+                (FieldInput::List(list), FieldState::Absent) => list.set_values(&[]),
+            }
+        }
     }
     busy.set(false);
     ed.borrow().raw.set_text(&raw);
+    refresh_cover(ed);
+    refresh_artwork(ed);
 }
 
-fn stage_typed(ed: &Ed, row: usize, text: &str) {
+/// Choose an image file, read it off the UI thread, and hand the staged image to `then`.
+fn pick_image(ed: &Ed, then: impl FnOnce(&Ed, StagedImage) + 'static) {
+    let window = ed.borrow().window.clone();
+    let dialog = gtk::FileDialog::builder().title("Choose an image").build();
+    let ed = ed.clone();
+    dialog.open(Some(&window), gtk::gio::Cancellable::NONE, move |res| {
+        let Some(path) = res.ok().and_then(|f| f.path()) else {
+            return;
+        };
+        gtk::glib::spawn_future_local(async move {
+            let read = gtk::gio::spawn_blocking(move || {
+                melatonin_tagedit::pictures::stage_image_file(&path).map_err(|e| e.to_string())
+            })
+            .await;
+            match read {
+                Ok(Ok(img)) => then(&ed, img),
+                Ok(Err(e)) => toast(&ed, &format!("Can't use that image: {e}")),
+                Err(_) => toast(&ed, "Reading the image failed."),
+            }
+        });
+    });
+}
+
+/// The files an action on the selection applies to: the selection, or every track if none is selected.
+fn targets(e: &Editor) -> Vec<PathBuf> {
+    if e.selection.is_empty() {
+        e.layout.paths()
+    } else {
+        e.selection.clone()
+    }
+}
+
+fn stage_cover(ed: &Ed, image: &StagedImage) -> usize {
+    let n = {
+        let mut e = ed.borrow_mut();
+        let paths = targets(&e);
+        let Editor { files, session, .. } = &mut *e;
+        let chosen: Vec<(&Path, &FileTags)> = paths
+            .iter()
+            .filter_map(|p| files.get(p).map(|t| (p.as_path(), t)))
+            .collect();
+        edit_session::set_front_cover(session, &chosen, image)
+    };
+    after_art_change(ed);
+    n
+}
+
+fn remove_front_cover(ed: &Ed) {
+    {
+        let mut e = ed.borrow_mut();
+        let paths = targets(&e);
+        let Editor { files, session, .. } = &mut *e;
+        for p in paths {
+            let Some(t) = files.get(&p) else { continue };
+            let front = edit_session::primary_block(t)
+                .and_then(|k| t.block(k))
+                .and_then(|b| b.pictures.iter().position(|x| x.pic_type == 3));
+            if let Some(i) = front {
+                edit_session::remove_picture(session, &p, t, i);
+            }
+        }
+    }
+    after_art_change(ed);
+}
+
+fn after_art_change(ed: &Ed) {
+    update_pending(ed);
+    refresh_cover(ed);
+    refresh_artwork(ed);
+}
+
+/// The staged front-cover image of a file, if the user chose one.
+fn staged_cover_file(session: &EditSession, path: &Path) -> Option<PathBuf> {
+    session.staged.get(path)?.iter().rev().find_map(|op| match op {
+        EditOp::AddPicture { pic_type: 3, image, .. }
+        | EditOp::ReplacePicture {
+            pic_type: 3,
+            image: Some(image),
+            ..
+        } => match &image.source {
+            ImageSource::File(f) => Some(f.clone()),
+            ImageSource::Embedded { .. } => None,
+        },
+        _ => None,
+    })
+}
+
+fn refresh_cover(ed: &Ed) {
+    let (ctx, first, cover, note, staged_file, removed) = {
+        let e = ed.borrow();
+        let first = e
+            .selection
+            .first()
+            .cloned()
+            .or_else(|| e.layout.paths().into_iter().next());
+        let Some(first) = first else { return };
+        let removed = e.files.get(&first).is_some_and(|t| {
+            edit_session::primary_block(t)
+                .and_then(|k| t.block(k))
+                .and_then(|b| b.pictures.iter().position(|x| x.pic_type == 3))
+                .is_some_and(|i| {
+                    edit_session::picture_staged(&e.session, &first, t, i) == edit_session::PictureStaged::Removed
+                })
+        });
+        let staged_file = staged_cover_file(&e.session, &first);
+        (
+            e.ctx.clone(),
+            first,
+            e.cover.clone(),
+            e.cover_note.clone(),
+            staged_file,
+            removed,
+        )
+    };
+    let n = ed.borrow().selection.len();
+    let whose = if n > 1 {
+        format!(
+            "Cover of {}. Changes apply to the {n} selected tracks.",
+            file_name(&first)
+        )
+    } else {
+        format!("Cover of {}.", file_name(&first))
+    };
+    if let Some(f) = staged_file {
+        note.set_text(&format!("{whose} New cover chosen (not saved yet)."));
+        let ticket = format!("staged:{}", f.display());
+        cover.set_widget_name(&ticket);
+        cover.set_visible_child_name("none");
+        let weak = cover.downgrade();
+        gtk::glib::spawn_future_local(async move {
+            let tex = gtk::gio::spawn_blocking(move || gtk::gdk::Texture::from_filename(&f).ok()).await;
+            let (Ok(Some(tex)), Some(cover)) = (tex, weak.upgrade()) else {
+                return;
+            };
+            if cover.widget_name() == ticket
+                && let Some(pic) = cover.child_by_name("art").and_downcast::<gtk::Picture>()
+            {
+                pic.set_paintable(Some(&tex));
+                cover.set_visible_child_name("art");
+            }
+        });
+    } else if removed {
+        note.set_text(&format!("{whose} The cover will be removed."));
+        cover.set_widget_name("removed");
+        cover.set_visible_child_name("none");
+    } else {
+        note.set_text(&whose);
+        artwork::show(&ctx.art, &cover, ArtworkTarget::Track(first), 192);
+    }
+}
+
+/// The Artwork page: every picture of the selected tracks, grouped by content.
+fn refresh_artwork(ed: &Ed) {
+    let (art_box, groups, staged_adds) = {
+        let e = ed.borrow();
+        let paths = targets(&e);
+        // (type, sha) -> (first picture, files holding it)
+        let mut groups: Vec<(melatonin_core::tagmodel::NativePicture, Vec<PathBuf>)> = Vec::new();
+        for p in &paths {
+            let Some(t) = e.files.get(p) else { continue };
+            let Some(block) = edit_session::primary_block(t).and_then(|k| t.block(k)) else {
+                continue;
+            };
+            for pic in &block.pictures {
+                match groups
+                    .iter_mut()
+                    .find(|(g, _)| g.pic_type == pic.pic_type && g.sha256 == pic.sha256)
+                {
+                    Some((_, v)) => {
+                        if !v.contains(p) {
+                            v.push(p.clone());
+                        }
+                    }
+                    None => groups.push((pic.clone(), vec![p.clone()])),
+                }
+            }
+        }
+        let mut adds: Vec<(u8, String, usize)> = Vec::new();
+        for p in &paths {
+            for op in e.session.staged.get(p).into_iter().flatten() {
+                if let EditOp::AddPicture { pic_type, image, .. } = op {
+                    let name = match &image.source {
+                        ImageSource::File(f) => file_name(f),
+                        ImageSource::Embedded { file, .. } => file_name(file),
+                    };
+                    match adds.iter_mut().find(|(t, n, _)| t == pic_type && *n == name) {
+                        Some((_, _, c)) => *c += 1,
+                        None => adds.push((*pic_type, name, 1)),
+                    }
+                }
+            }
+        }
+        (e.art_box.clone(), (groups, paths.len()), adds)
+    };
+    while let Some(c) = art_box.first_child() {
+        art_box.remove(&c);
+    }
+    let (groups, total) = groups;
+    let intro = gtk::Label::new(Some(
+        "Pictures embedded in the selected tracks. Nothing here changes a file until you save.",
+    ));
+    intro.add_css_class("mel-dim");
+    intro.set_wrap(true);
+    intro.set_xalign(0.0);
+    art_box.append(&intro);
+    let list = gtk::ListBox::new();
+    list.add_css_class("boxed-list");
+    list.set_selection_mode(gtk::SelectionMode::None);
+    for (pic, holders) in &groups {
+        let state = {
+            let e = ed.borrow();
+            let mut st = edit_session::PictureStaged::Untouched;
+            for p in holders {
+                if let Some(t) = e.files.get(p)
+                    && let Some(i) = picture_index(t, pic)
+                {
+                    let s = edit_session::picture_staged(&e.session, p, t, i);
+                    if s != edit_session::PictureStaged::Untouched {
+                        st = s;
+                    }
+                }
+            }
+            st
+        };
+        let dims = match (pic.width, pic.height) {
+            (Some(w), Some(h)) => format!(" · {w}×{h}"),
+            _ => String::new(),
+        };
+        let suffix = match state {
+            edit_session::PictureStaged::Untouched => "",
+            edit_session::PictureStaged::Replaced => " · will be replaced",
+            edit_session::PictureStaged::Removed => " · will be removed",
+        };
+        let row = adw::ActionRow::builder()
+            .title(gtk::glib::markup_escape_text(&picture_type_name(pic.pic_type)))
+            .subtitle(gtk::glib::markup_escape_text(&format!(
+                "{}{dims} · {} · {} · in {} of {total} track(s){suffix}",
+                pic.mime,
+                fmt_bytes(pic.len),
+                &pic.sha256[..8.min(pic.sha256.len())],
+                holders.len()
+            )))
+            .build();
+        let replace = gtk::Button::with_label("Replace…");
+        replace.set_valign(gtk::Align::Center);
+        let remove = gtk::Button::with_label(if state == edit_session::PictureStaged::Untouched {
+            "Remove"
+        } else {
+            "Undo"
+        });
+        remove.set_valign(gtk::Align::Center);
+        row.add_suffix(&replace);
+        row.add_suffix(&remove);
+        list.append(&row);
+        {
+            let (ed, pic, holders) = (ed.clone(), pic.clone(), holders.clone());
+            remove.connect_clicked(move |_| {
+                {
+                    let mut e = ed.borrow_mut();
+                    let Editor { files, session, .. } = &mut *e;
+                    for p in &holders {
+                        let Some(t) = files.get(p) else { continue };
+                        let Some(i) = picture_index(t, &pic) else { continue };
+                        if edit_session::picture_staged(session, p, t, i) == edit_session::PictureStaged::Untouched {
+                            edit_session::remove_picture(session, p, t, i);
+                        } else {
+                            edit_session::unstage_picture(session, p, t, i);
+                        }
+                    }
+                }
+                after_art_change(&ed);
+            });
+        }
+        {
+            let (ed, pic, holders) = (ed.clone(), pic.clone(), holders.clone());
+            replace.connect_clicked(move |_| {
+                let (pic, holders) = (pic.clone(), holders.clone());
+                pick_image(&ed, move |ed, img| {
+                    {
+                        let mut e = ed.borrow_mut();
+                        let Editor { files, session, .. } = &mut *e;
+                        for p in &holders {
+                            let Some(t) = files.get(p) else { continue };
+                            if let Some(i) = picture_index(t, &pic) {
+                                edit_session::replace_picture(session, p, t, i, &img);
+                            }
+                        }
+                    }
+                    after_art_change(ed);
+                });
+            });
+        }
+    }
+    if groups.is_empty() {
+        let none = gtk::Label::new(Some("The selected tracks have no embedded pictures."));
+        none.set_xalign(0.0);
+        art_box.append(&none);
+    } else {
+        art_box.append(&list);
+    }
+    for (t, name, n) in staged_adds {
+        let l = gtk::Label::new(Some(&format!(
+            "+ {} from {name} (to {n} track(s), not saved yet)",
+            picture_type_name(t)
+        )));
+        l.set_xalign(0.0);
+        art_box.append(&l);
+    }
+    // Add a picture of a chosen type.
+    let names: Vec<&str> = PICTURE_TYPES.iter().map(|(_, n)| *n).collect();
+    let kinds = gtk::DropDown::from_strings(&names);
+    kinds.set_tooltip_text(Some("Type of the new picture"));
+    let add = gtk::Button::with_label("Add image…");
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    bar.append(&kinds);
+    bar.append(&add);
+    bar.set_halign(gtk::Align::Start);
+    art_box.append(&bar);
+    let ed2 = ed.clone();
+    add.connect_clicked(move |_| {
+        let pic_type = PICTURE_TYPES[kinds.selected() as usize % PICTURE_TYPES.len()].0;
+        pick_image(&ed2, move |ed, img| {
+            {
+                let mut e = ed.borrow_mut();
+                let paths = targets(&e);
+                let Editor { files, session, .. } = &mut *e;
+                for p in paths {
+                    if let Some(t) = files.get(&p) {
+                        if pic_type == 3 {
+                            edit_session::set_front_cover(session, &[(p.as_path(), t)], &img);
+                        } else {
+                            edit_session::add_picture(session, &p, t, pic_type, &img);
+                        }
+                    }
+                }
+            }
+            after_art_change(ed);
+        });
+    });
+}
+
+/// Index of the picture with the same type and content in a file's block.
+fn picture_index(tags: &FileTags, pic: &melatonin_core::tagmodel::NativePicture) -> Option<usize> {
+    edit_session::primary_block(tags)
+        .and_then(|k| tags.block(k))
+        .and_then(|b| {
+            b.pictures
+                .iter()
+                .position(|x| x.pic_type == pic.pic_type && x.sha256 == pic.sha256)
+        })
+}
+
+fn stage_typed(ed: &Ed, row: usize, values: Vec<String>) {
     {
         let mut e = ed.borrow_mut();
         let Editor {
@@ -560,7 +1182,6 @@ fn stage_typed(ed: &Ed, row: usize, text: &str) {
             ..
         } = &mut *e;
         let Some(r) = rows.get(row) else { return };
-        let values = split_values(text, r.multi);
         let chosen: Vec<(&Path, &FileTags)> = selection
             .iter()
             .filter_map(|p| files.get(p).map(|t| (p.as_path(), t)))
@@ -577,24 +1198,14 @@ fn move_selected(ed: &Ed, delta: isize) {
             return;
         }
         let p = e.selection[0].clone();
-        let Some(i) = e.order.iter().position(|x| *x == p) else {
-            return;
-        };
-        let j = i as isize + delta;
-        if j < 0 || j as usize >= e.order.len() {
+        if !e.layout.move_by(&p, delta) {
             return;
         }
-        e.order.swap(i, j as usize);
         p
     };
+    renumber_auto(ed);
     rebuild_list(ed, &[moved]);
-}
-
-fn disc_of(t: &FileTags, profile: &Profile) -> u32 {
-    edit_session::locate(profile, t, "discnumber")
-        .and_then(|(k, id)| t.texts(k, &id).into_iter().next())
-        .and_then(|s| s.split('/').next().and_then(|n| n.trim().parse().ok()))
-        .unwrap_or(1)
+    refresh_fields(ed);
 }
 
 fn number_by_order(ed: &Ed) {
@@ -603,56 +1214,21 @@ fn number_by_order(ed: &Ed) {
         let Editor {
             profile,
             files,
+            layout,
             session,
-            order,
             ..
         } = &mut *e;
-        let slots: Vec<Slot> = order
-            .iter()
-            .filter_map(|p| {
-                files.get(p).map(|t| Slot {
-                    path: p.clone(),
-                    disc: disc_of(t, profile),
-                })
-            })
-            .collect();
-        let numbers = numbering::renumber(&slots, &profile.numbering, &BTreeMap::new());
-        let multi_disc = slots.iter().any(|s| s.disc > 1);
-        for s in &slots {
-            let (Some(v), Some(t)) = (numbers.get(&s.path), files.get(&s.path)) else {
-                continue;
-            };
-            let kind = edit_session::primary_block(t).unwrap_or(TagKind::Vorbis);
-            let (track, disc, _warn) = numbering::for_kind(kind, v, &profile.numbering, s.disc);
-            let one = [(s.path.as_path(), t)];
-            session.stage_field(profile, &one, "tracknumber", &[track]);
-            if let Some(d) = disc
-                && (multi_disc || !t.texts_of_field(profile, "discnumber").is_empty())
-            {
-                session.stage_field(profile, &one, "discnumber", &[d]);
-            }
-        }
+        edit_session::apply_numbering(profile, files, layout, session, true);
     }
     update_pending(ed);
     refresh_fields(ed);
-}
-
-trait FieldTexts {
-    fn texts_of_field(&self, profile: &Profile, field: &str) -> Vec<String>;
-}
-impl FieldTexts for FileTags {
-    fn texts_of_field(&self, profile: &Profile, field: &str) -> Vec<String> {
-        edit_session::locate(profile, self, field)
-            .map(|(k, id)| self.texts(k, &id))
-            .unwrap_or_default()
-    }
 }
 
 fn analyze_replaygain(ed: &Ed) {
     let (ctx, request, tracks) = {
         let mut e = ed.borrow_mut();
         e.analyze_request = request_id();
-        (e.ctx.clone(), e.analyze_request, e.order.clone())
+        (e.ctx.clone(), e.analyze_request, e.layout.paths())
     };
     ed.borrow().banner.set_title("Measuring loudness…");
     ed.borrow().banner.set_revealed(true);
@@ -663,6 +1239,30 @@ fn analyze_replaygain(ed: &Ed) {
     });
 }
 
+/// Stage every file's artists in the form the profile says for its file type.
+fn restyle_artists(ed: &Ed) {
+    let n = {
+        let mut e = ed.borrow_mut();
+        let Editor {
+            profile,
+            files,
+            session,
+            ..
+        } = &mut *e;
+        edit_session::restyle_all(profile, files, session, &["artist", "albumartist"])
+    };
+    update_pending(ed);
+    refresh_fields(ed);
+    toast(
+        ed,
+        &if n == 0 {
+            "Every file already stores its artists as your profile says.".to_owned()
+        } else {
+            format!("Artists will be stored as your profile says in {n} file(s). Review and save to apply.")
+        },
+    );
+}
+
 fn toast(ed: &Ed, text: &str) {
     ed.borrow().toasts.add_toast(adw::Toast::new(text));
 }
@@ -670,7 +1270,10 @@ fn toast(ed: &Ed, text: &str) {
 fn review(ed: &Ed) {
     let (previews, window) = {
         let e = ed.borrow();
-        (edit_session::preview(&e.files, &e.session), e.window.clone())
+        (
+            edit_session::preview(&e.profile, &e.files, &e.session),
+            e.window.clone(),
+        )
     };
     if previews.is_empty() {
         toast(ed, "Nothing to save.");
@@ -708,7 +1311,7 @@ fn start_save(ed: &Ed) {
     let (ctx, request, jobs) = {
         let mut e = ed.borrow_mut();
         e.save_request = request_id();
-        let bad: Vec<PathBuf> = edit_session::preview(&e.files, &e.session)
+        let bad: Vec<PathBuf> = edit_session::preview(&e.profile, &e.files, &e.session)
             .into_iter()
             .filter(|p| p.error.is_some())
             .map(|p| p.path)
@@ -723,6 +1326,10 @@ fn start_save(ed: &Ed) {
                 ops: ops.clone(),
                 baseline: e.baselines.get(p).cloned(),
                 proceed_despite_warning: false,
+                upgrade_id3v24: e
+                    .files
+                    .get(p)
+                    .is_some_and(|t| edit_session::needs_id3v24_upgrade(&e.profile, t, ops)),
             })
             .collect();
         (e.ctx.clone(), e.save_request, jobs)
@@ -762,11 +1369,23 @@ fn on_event(ed: &Ed, ev: &Event, select: Option<&PathBuf>) {
                         Err(why) => failed.push(format!("{}: {why}", file_name(&f.path))),
                     }
                 }
-                let Editor { order, files, .. } = &mut *e;
-                order.retain(|p| files.contains_key(p));
+                // The list follows the numbers the tags have now, including staged ones.
+                let numbered: Vec<(PathBuf, u32, u32)> = e
+                    .files
+                    .keys()
+                    .map(|p| {
+                        let tags = e.current(p).unwrap_or_else(|| e.files[p].clone());
+                        let (disc, track) = edit_session::current_numbers(&e.profile, &tags);
+                        (p.clone(), disc, track)
+                    })
+                    .collect();
+                e.layout = DiscLayout::from_files(&numbered);
             }
-            let first = select.cloned().or_else(|| ed.borrow().order.first().cloned());
-            rebuild_list(ed, &first.into_iter().collect::<Vec<_>>());
+            let wanted: Vec<PathBuf> = match select {
+                Some(p) => vec![p.clone()],
+                None => ed.borrow().layout.paths(),
+            };
+            rebuild_list(ed, &wanted);
             let e = ed.borrow();
             if failed.is_empty() {
                 e.banner.set_revealed(false);
@@ -872,14 +1491,15 @@ fn on_event(ed: &Ed, ev: &Event, select: Option<&PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use melatonin_core::tagmodel::{AudioFormat, NativeEntry, TagBlock};
+    use melatonin_core::tagmodel::{AudioFormat, NativeEntry, TagBlock, TagKind};
 
     #[test]
-    fn typed_text_becomes_values() {
-        assert_eq!(split_values("  ", false), Vec::<String>::new());
-        assert_eq!(split_values("A; B ;; C", true), ["A", "B", "C"]);
-        assert_eq!(split_values("A; B", false), ["A; B"]);
-        assert_eq!(join_values(&["A".into(), "B".into()]), "A; B");
+    fn typed_text_becomes_one_value_and_the_preview_tells_one_from_two() {
+        assert_eq!(split_values("  "), Vec::<String>::new());
+        // Text is never split silently: what the user sees is what is saved.
+        assert_eq!(split_values("A; B"), ["A; B"]);
+        assert_eq!(join_values(&["A; B".into()]), "A; B");
+        assert_eq!(join_values(&["A".into(), "B".into()]), "2 values: “A”, “B”");
     }
 
     #[test]
@@ -907,6 +1527,30 @@ mod tests {
         let s = raw_text(&t);
         assert!(s.contains("TITLE = x"), "{s}");
         assert!(s.contains("BLOB = ‹binary, 9 bytes›"), "{s}");
+    }
+
+    #[test]
+    fn raw_text_tells_one_value_with_a_semicolon_from_two_values() {
+        let mut b = TagBlock::new(TagKind::Vorbis);
+        b.entries.push(NativeEntry {
+            id: "ARTIST".into(),
+            values: vec![NativeValue::Text("aldn; glaive".into())],
+            editable: true,
+        });
+        b.entries.push(NativeEntry {
+            id: "ALBUMARTIST".into(),
+            values: vec![NativeValue::Text("aldn".into()), NativeValue::Text("glaive".into())],
+            editable: true,
+        });
+        let t = FileTags {
+            format: AudioFormat::Flac,
+            blocks: vec![b],
+            read_only_reason: None,
+            preservation_warning: None,
+        };
+        let s = raw_text(&t);
+        assert!(s.contains("ARTIST = aldn; glaive"), "{s}");
+        assert!(s.contains("ALBUMARTIST (2 values) = “aldn” · “glaive”"), "{s}");
     }
 
     #[test]
@@ -957,5 +1601,14 @@ mod tests {
             )
             .starts_with("✗ a.flac: disk full")
         );
+    }
+
+    #[test]
+    fn picture_names_and_sizes_read_well() {
+        assert_eq!(picture_type_name(3), "Front cover");
+        assert_eq!(picture_type_name(17), "Picture type 17");
+        assert_eq!(fmt_bytes(900), "900 B");
+        assert_eq!(fmt_bytes(340 * 1024), "340 KB");
+        assert_eq!(fmt_bytes(3 * 1024 * 1024 / 2), "1.5 MB");
     }
 }

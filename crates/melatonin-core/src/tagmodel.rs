@@ -309,7 +309,7 @@ pub const PICTURE_TYPES: [&str; 21] = [
     "During recording",
     "During performance",
     "Video screen capture",
-    "Bright coloured fish",
+    "Bright colored fish",
     "Illustration",
     "Band logotype",
     "Publisher logotype",

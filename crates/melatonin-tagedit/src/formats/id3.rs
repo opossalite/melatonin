@@ -142,6 +142,13 @@ fn make_frames(id: &str, values: &[String], v23: bool) -> Result<Vec<Frame<'stat
     let unsupported = || TagEditError::Unsupported {
         what: format!("writing the ID3v2 frame \"{id}\""),
     };
+    // ID3v2.3 has no multi-value frames: lofty would turn the NUL into "/", making two artists look like one
+    // name ("aldn/glaive", or "AC/DC"). Callers join the values (or upgrade the file) before they get here.
+    if v23 && values.len() > 1 {
+        return Err(TagEditError::Unsupported {
+            what: format!("several values in \"{id}\" of an ID3v2.3 tag (it needs ID3v2.4, or one joined value)"),
+        });
+    }
     let joined = values.join("\0");
     let fid = |s: &str| FrameId::new(Cow::Owned(s.to_owned())).map_err(|_| unsupported());
     let one = |values: &[String]| -> Result<String> {
@@ -184,12 +191,14 @@ fn make_frames(id: &str, values: &[String], v23: bool) -> Result<Vec<Frame<'stat
     Ok(vec![frame])
 }
 
+/// Apply `ops` to an ID3v2 tag. `upgrade_to_v24`: an ID3v2.3 tag is written as ID3v2.4 (UTF-8, several values).
 pub(super) fn apply(
     tag: Id3v2Tag,
     ops: &[EditOp],
     images: &dyn Fn(&StagedImage) -> Result<Vec<u8>>,
+    upgrade_to_v24: bool,
 ) -> Result<Id3v2Tag> {
-    let v23 = tag.original_version() == Id3v2Version::V3;
+    let v23 = tag.original_version() == Id3v2Version::V3 && !upgrade_to_v24;
     let flags = *tag.flags();
     let mut frames: Vec<Frame<'static>> = tag.into_iter().collect();
     for op in ops {
@@ -240,4 +249,19 @@ pub(super) fn apply(
         out.insert(f);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id3v23_refuses_several_values_instead_of_writing_a_slash() {
+        let two = ["aldn".to_owned(), "glaive".to_owned()];
+        assert!(make_frames("TPE1", &two, true).is_err());
+        assert!(make_frames("TXXX:ARTISTS", &two, true).is_err());
+        assert!(make_frames("TPE1", &two[..1], true).is_ok());
+        // ID3v2.4 stores them NUL-separated.
+        assert!(make_frames("TPE1", &two, false).is_ok());
+    }
 }

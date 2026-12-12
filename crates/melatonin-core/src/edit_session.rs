@@ -8,8 +8,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::numbering::{self, DiscLayout};
 use crate::profile::Profile;
-use crate::tagedit::{self, ApplyError, Change, EditOp, ExternalArtOp, FieldState};
+use crate::tagedit::{self, ApplyError, Change, EditOp, ExternalArtOp, FieldState, PictureRef, StagedImage};
 use crate::tagmodel::{FileTags, TagKind};
 
 /// The block edits go to: the first editable block that is not ID3v1.
@@ -38,6 +39,7 @@ pub fn field_state<'a>(profile: &Profile, files: impl IntoIterator<Item = &'a Fi
 }
 
 /// The op that sets `field` to `values` in one file; `None` if the file's format cannot hold the field.
+/// Several values are written as they are; see [`set_field_ops`] for the profile's per-format style.
 pub fn set_field_op(profile: &Profile, tags: &FileTags, field: &str, values: &[String]) -> Option<EditOp> {
     let (block, id) = locate(profile, tags, field)?;
     Some(EditOp::SetValues {
@@ -45,6 +47,138 @@ pub fn set_field_op(profile: &Profile, tags: &FileTags, field: &str, values: &[S
         id,
         values: values.to_vec(),
     })
+}
+
+/// The profile field that holds the real list of a field's values next to its joined display string
+/// (the MusicBrainz Picard convention); only artist and album artist have one.
+fn list_field_of(field: &str) -> Option<&'static str> {
+    match field {
+        "artist" => Some("artists"),
+        "albumartist" => Some("albumartists"),
+        _ => None,
+    }
+}
+
+/// The ID3v2 minor version of the file's tag, if it has one.
+fn id3v2_version(tags: &FileTags) -> Option<u8> {
+    tags.block(TagKind::Id3v2).and_then(|b| b.version)
+}
+
+/// The ops that set `field` to `values` in one file, WRITING several values the way the profile says for this
+/// file's format (`multi_value`): separate entries, one joined entry, or a joined entry plus an `ARTISTS` list.
+/// A format that cannot store separate values (ID3v2.3) is written joined. One value, or none, is written as is.
+pub fn set_field_ops(profile: &Profile, tags: &FileTags, field: &str, values: &[String]) -> Vec<EditOp> {
+    use crate::profile::MultiValueStyle;
+    let Some((block, id)) = locate(profile, tags, field) else {
+        return vec![];
+    };
+    let mv = &profile.multi_value;
+    let style = mv.style_for(tags.format, id3v2_version(tags)).style;
+    let list = list_field_of(field).and_then(|l| locate(profile, tags, l));
+    let set = |block, id, values: Vec<String>| EditOp::SetValues { block, id, values };
+    if values.len() <= 1 {
+        // The list only makes sense for several values: drop a stale one when the style keeps lists.
+        let mut ops = vec![set(block, id, values.to_vec())];
+        if let Some((lb, lid)) = list
+            && style == MultiValueStyle::JoinedWithList
+            && tags
+                .block(lb)
+                .is_some_and(|b| b.entries.iter().any(|e| e.id.eq_ignore_ascii_case(&lid)))
+        {
+            ops.push(EditOp::RemoveId { block: lb, id: lid });
+        }
+        return ops;
+    }
+    match style {
+        MultiValueStyle::Separate => vec![set(block, id, values.to_vec())],
+        MultiValueStyle::Joined => vec![set(block, id, vec![mv.join(values)])],
+        MultiValueStyle::JoinedWithList => {
+            let mut ops = vec![set(block, id, vec![mv.join(values)])];
+            if let Some((lb, lid)) = list {
+                // ID3v2.3 cannot hold separate values even in the list: it gets the joined string too.
+                let v = if lb == TagKind::Id3v2 && id3v2_version(tags) == Some(3) {
+                    vec![mv.join(values)]
+                } else {
+                    values.to_vec()
+                };
+                ops.push(set(lb, lid, v));
+            }
+            ops
+        }
+    }
+}
+
+/// Whether saving `ops` has to turn an ID3v2.3 file into ID3v2.4: the profile says `id3v23 = "upgrade"` and an op
+/// writes several separate values, which v2.3 cannot store.
+pub fn needs_id3v24_upgrade(profile: &Profile, tags: &FileTags, ops: &[EditOp]) -> bool {
+    use crate::profile::Id3v23Policy;
+    profile.multi_value.id3v23 == Id3v23Policy::Upgrade
+        && id3v2_version(tags) == Some(3)
+        && ops
+            .iter()
+            .any(|o| matches!(o, EditOp::SetValues { block: TagKind::Id3v2, values, .. } if values.len() > 1))
+}
+
+/// The values an entry holds in a block, as text.
+fn stored_values(tags: &FileTags, block: TagKind, id: &str) -> Vec<String> {
+    tags.block(block)
+        .map(|b| {
+            b.entries
+                .iter()
+                .filter(|e| e.id.eq_ignore_ascii_case(id))
+                .flat_map(|e| e.values.iter().filter_map(|v| v.as_text()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The values `field` holds in this file, each split on the profile's separators (so one stored value "a; b"
+/// gives two). Empty when the file does not have the field.
+pub fn split_field_values(profile: &Profile, tags: &FileTags, field: &str) -> Vec<String> {
+    let Some((block, id)) = locate(profile, tags, field) else {
+        return vec![];
+    };
+    stored_values(tags, block, &id)
+        .iter()
+        .flat_map(|v| crate::text::split_multi(v, &profile.split_separators))
+        .collect()
+}
+
+/// Stage [`restyle_field_ops`] for `fields` in every file of `files`. Returns the number of files changed.
+pub fn restyle_all(
+    profile: &Profile,
+    files: &BTreeMap<PathBuf, FileTags>,
+    session: &mut EditSession,
+    fields: &[&str],
+) -> usize {
+    let mut n = 0;
+    for (path, tags) in files {
+        let mut changed = false;
+        for field in fields {
+            let values = split_field_values(profile, tags, field);
+            for op in restyle_field_ops(profile, tags, field, &values) {
+                session.stage(path, op);
+                changed = true;
+            }
+        }
+        n += usize::from(changed);
+    }
+    n
+}
+
+/// Ops that store `field`'s values the way the profile says for this file, when the file stores them
+/// differently now (e.g. one value "a; b" in a FLAC whose style is separate). Empty when nothing differs.
+/// `values` are the field's separate values (one value that holds several names, already split).
+pub fn restyle_field_ops(profile: &Profile, tags: &FileTags, field: &str, values: &[String]) -> Vec<EditOp> {
+    if values.len() <= 1 {
+        return vec![];
+    }
+    let ops = set_field_ops(profile, tags, field, values);
+    let already = ops.iter().all(|op| match op {
+        EditOp::SetValues { block, id, values } => stored_values(tags, *block, id) == *values,
+        _ => true,
+    });
+    if already { vec![] } else { ops }
 }
 
 fn target_of(op: &EditOp) -> Option<(TagKind, String)> {
@@ -81,8 +215,11 @@ impl EditSession {
     ) -> usize {
         let mut n = 0;
         for (path, tags) in files {
-            if let Some(op) = set_field_op(profile, tags, field, values) {
-                self.stage(path, op);
+            let ops = set_field_ops(profile, tags, field, values);
+            if !ops.is_empty() {
+                for op in ops {
+                    self.stage(path, op);
+                }
                 n += 1;
             }
         }
@@ -119,6 +256,223 @@ impl EditSession {
     }
 }
 
+/// The first number of a text such as `"3"`, `"03/12"` or `"2-03"`'s first part.
+fn leading_number(text: &str) -> Option<u32> {
+    text.split(['/', '-']).next().and_then(|s| s.trim().parse().ok())
+}
+
+/// The disc and track numbers a file has now: `(disc, track)`, 0 when missing.
+pub fn current_numbers(profile: &Profile, tags: &FileTags) -> (u32, u32) {
+    let get = |f: &str| {
+        locate(profile, tags, f)
+            .and_then(|(k, id)| tags.texts(k, &id).into_iter().next())
+            .unwrap_or_default()
+    };
+    let combined = profile.numbering.layout == crate::profile::NumberingLayout::Combined;
+    let track_text = get("tracknumber");
+    let disc = if combined {
+        track_text.split_once('-').and_then(|(d, _)| d.trim().parse().ok())
+    } else {
+        leading_number(&get("discnumber"))
+    };
+    let track = if combined {
+        track_text.rsplit('-').next().and_then(|s| s.trim().parse().ok())
+    } else {
+        leading_number(&track_text)
+    };
+    (disc.unwrap_or(1), track.unwrap_or(0))
+}
+
+/// Stage the track and disc numbers that follow `layout`. A file whose disc and track number already
+/// match keeps its tags exactly (no reformatting) unless `force`. Staged numbers that became equal to
+/// the file's are dropped, so putting a track back where it was leaves no change.
+pub fn apply_numbering(
+    profile: &Profile,
+    files: &BTreeMap<PathBuf, FileTags>,
+    layout: &DiscLayout,
+    session: &mut EditSession,
+    force: bool,
+) {
+    let slots = layout.slots();
+    let values = numbering::renumber(&slots, &profile.numbering, &BTreeMap::new());
+    let multi_disc = slots.iter().any(|s| s.disc > 1);
+    for s in &slots {
+        let (Some(v), Some(tags)) = (values.get(&s.path), files.get(&s.path)) else {
+            continue;
+        };
+        let (old_disc, old_track) = current_numbers(profile, tags);
+        let kind = primary_block(tags).unwrap_or(TagKind::Vorbis);
+        let has_disc_tag = locate(profile, tags, "discnumber").is_some_and(|(k, id)| !tags.texts(k, &id).is_empty());
+        let same = (old_disc, old_track) == (s.disc, v.number);
+        let one = [(s.path.as_path(), tags)];
+        let fields = ["tracknumber", "discnumber"];
+        if same && !force {
+            for f in fields {
+                if let Some((k, id)) = locate(profile, tags, f) {
+                    session.unstage(&s.path, k, &id);
+                }
+            }
+            continue;
+        }
+        let (track, disc, _) = numbering::for_kind(kind, v, &profile.numbering, s.disc);
+        session.stage_field(profile, &one, "tracknumber", &[track]);
+        if let Some(d) = disc
+            && (multi_disc || has_disc_tag)
+        {
+            session.stage_field(profile, &one, "discnumber", &[d]);
+        }
+    }
+}
+
+/// The reference of picture `index` of the block (by content and occurrence).
+fn picture_target(tags: &FileTags, kind: TagKind, index: usize) -> Option<PictureRef> {
+    tagedit::picture_ref(tags.block(kind)?, index)
+}
+
+/// Make `image` the front cover (type 3) of each file: replace the existing front cover, else add one.
+pub fn set_front_cover(session: &mut EditSession, files: &[(&Path, &FileTags)], image: &StagedImage) -> usize {
+    let mut n = 0;
+    for (path, tags) in files {
+        let Some(kind) = primary_block(tags) else { continue };
+        let Some(block) = tags.block(kind) else { continue };
+        let existing = block.pictures.iter().position(|p| p.pic_type == 3);
+        let op = match existing.and_then(|i| picture_target(tags, kind, i).map(|t| (i, t))) {
+            Some((i, target)) => EditOp::ReplacePicture {
+                block: kind,
+                target,
+                pic_type: 3,
+                description: block.pictures[i].description.clone(),
+                image: Some(image.clone()),
+            },
+            None => EditOp::AddPicture {
+                block: kind,
+                pic_type: 3,
+                description: String::new(),
+                image: image.clone(),
+            },
+        };
+        session.stage_picture(path, op);
+        n += 1;
+    }
+    n
+}
+
+/// Add a picture of `pic_type` to a file.
+pub fn add_picture(session: &mut EditSession, path: &Path, tags: &FileTags, pic_type: u8, image: &StagedImage) -> bool {
+    let Some(block) = primary_block(tags) else { return false };
+    session.stage_picture(
+        path,
+        EditOp::AddPicture {
+            block,
+            pic_type,
+            description: String::new(),
+            image: image.clone(),
+        },
+    );
+    true
+}
+
+/// Replace the bytes of picture `index`, keeping its type and description.
+pub fn replace_picture(
+    session: &mut EditSession,
+    path: &Path,
+    tags: &FileTags,
+    index: usize,
+    image: &StagedImage,
+) -> bool {
+    let Some(kind) = primary_block(tags) else { return false };
+    let (Some(target), Some(pic)) = (
+        picture_target(tags, kind, index),
+        tags.block(kind).and_then(|b| b.pictures.get(index)),
+    ) else {
+        return false;
+    };
+    session.stage_picture(
+        path,
+        EditOp::ReplacePicture {
+            block: kind,
+            target,
+            pic_type: pic.pic_type,
+            description: pic.description.clone(),
+            image: Some(image.clone()),
+        },
+    );
+    true
+}
+
+/// What is staged for picture `index` of the file as read: nothing, a replacement, or a removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureStaged {
+    Untouched,
+    Replaced,
+    Removed,
+}
+
+pub fn picture_staged(session: &EditSession, path: &Path, tags: &FileTags, index: usize) -> PictureStaged {
+    let Some(kind) = primary_block(tags) else {
+        return PictureStaged::Untouched;
+    };
+    let Some(target) = picture_target(tags, kind, index) else {
+        return PictureStaged::Untouched;
+    };
+    for op in session.staged.get(path).into_iter().flatten() {
+        match op {
+            EditOp::ReplacePicture { target: t, .. } if *t == target => return PictureStaged::Replaced,
+            EditOp::RemovePicture { target: t, .. } if *t == target => return PictureStaged::Removed,
+            _ => {}
+        }
+    }
+    PictureStaged::Untouched
+}
+
+/// Drop whatever is staged for picture `index` (undo a removal or replacement).
+pub fn unstage_picture(session: &mut EditSession, path: &Path, tags: &FileTags, index: usize) {
+    let Some(kind) = primary_block(tags) else { return };
+    let Some(target) = picture_target(tags, kind, index) else {
+        return;
+    };
+    if let Some(list) = session.staged.get_mut(path) {
+        list.retain(|o| picture_key(o).as_ref() != Some(&(kind, target.clone())));
+        if list.is_empty() {
+            session.staged.remove(path);
+        }
+    }
+}
+
+/// Remove picture `index` (of the block holding the pictures) from a file.
+pub fn remove_picture(session: &mut EditSession, path: &Path, tags: &FileTags, index: usize) -> bool {
+    let Some(kind) = primary_block(tags) else { return false };
+    let Some(target) = picture_target(tags, kind, index) else {
+        return false;
+    };
+    session.stage_picture(path, EditOp::RemovePicture { block: kind, target });
+    true
+}
+
+fn picture_key(op: &EditOp) -> Option<(TagKind, PictureRef)> {
+    match op {
+        EditOp::ReplacePicture { block, target, .. } | EditOp::RemovePicture { block, target } => {
+            Some((*block, target.clone()))
+        }
+        _ => None,
+    }
+}
+
+impl EditSession {
+    /// Stage a picture op. A later op on the same picture replaces the earlier one (two replaces of the
+    /// same picture would otherwise find it already gone), and a new front-cover add replaces an earlier one.
+    pub fn stage_picture(&mut self, path: &Path, op: EditOp) {
+        let list = self.staged.entry(path.to_path_buf()).or_default();
+        if let Some(k) = picture_key(&op) {
+            list.retain(|o| picture_key(o).as_ref() != Some(&k));
+        }
+        if let EditOp::AddPicture { block, pic_type: 3, .. } = &op {
+            list.retain(|o| !matches!(o, EditOp::AddPicture { block: b, pic_type: 3, .. } if b == block));
+        }
+        list.push(op);
+    }
+}
+
 /// One file's part of the save preview (TAGGING_SPEC §6.5).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FilePreview {
@@ -142,7 +496,7 @@ fn describe(e: &ApplyError) -> String {
 
 /// The preview of everything staged: for each file with staged ops, what changes and what to warn about.
 /// Files whose ops produce no change are omitted.
-pub fn preview(files: &BTreeMap<PathBuf, FileTags>, session: &EditSession) -> Vec<FilePreview> {
+pub fn preview(profile: &Profile, files: &BTreeMap<PathBuf, FileTags>, session: &EditSession) -> Vec<FilePreview> {
     let mut out = Vec::new();
     for (path, ops) in &session.staged {
         let Some(tags) = files.get(path) else { continue };
@@ -153,7 +507,16 @@ pub fn preview(files: &BTreeMap<PathBuf, FileTags>, session: &EditSession) -> Ve
         if tags.block(TagKind::Id3v2).is_some_and(|b| b.version == Some(2)) {
             warnings.push("This file's ID3v2.2 tag will be upgraded to ID3v2.4.".into());
         }
-        match tagedit::apply(tags, ops) {
+        // An ID3v2.3 file the profile upgrades is a v2.4 tag when the ops are applied.
+        let upgrade = needs_id3v24_upgrade(profile, tags, ops);
+        let mut base = tags.clone();
+        if upgrade {
+            if let Some(b) = base.blocks.iter_mut().find(|b| b.kind == TagKind::Id3v2) {
+                b.version = Some(4);
+            }
+            warnings.push("This file's ID3v2.3 tag will be saved as ID3v2.4 to store several separate values.".into());
+        }
+        match tagedit::apply(&base, ops) {
             Ok(after) => {
                 let changes = tagedit::diff(tags, &after);
                 if !changes.is_empty() {
@@ -216,6 +579,165 @@ mod tests {
         }
     }
 
+    fn mp4(entries: &[(&str, &str)]) -> FileTags {
+        let mut b = TagBlock::new(TagKind::Mp4);
+        for (id, v) in entries {
+            b.entries.push(NativeEntry {
+                id: (*id).into(),
+                values: vec![NativeValue::Text((*v).into())],
+                editable: true,
+            });
+        }
+        FileTags {
+            format: AudioFormat::Mp4,
+            blocks: vec![b],
+            read_only_reason: None,
+            preservation_warning: None,
+        }
+    }
+
+    fn two() -> Vec<String> {
+        vec!["aldn".into(), "glaive".into()]
+    }
+
+    fn set(block: TagKind, id: &str, values: &[&str]) -> EditOp {
+        EditOp::SetValues {
+            block,
+            id: id.into(),
+            values: values.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn several_artists_are_written_as_the_profile_says_for_each_format() {
+        let p = Profile::default();
+        // FLAC: separate entries.
+        assert_eq!(
+            set_field_ops(&p, &flac(&[]), "artist", &two()),
+            [set(TagKind::Vorbis, "ARTIST", &["aldn", "glaive"])]
+        );
+        // MP3 with ID3v2.4: separate values in one frame.
+        assert_eq!(
+            set_field_ops(&p, &mp3(&[], 4), "artist", &two()),
+            [set(TagKind::Id3v2, "TPE1", &["aldn", "glaive"])]
+        );
+        // M4A: a joined entry for simple players plus the ARTISTS list.
+        assert_eq!(
+            set_field_ops(&p, &mp4(&[]), "artist", &two()),
+            [
+                set(TagKind::Mp4, "©ART", &["aldn; glaive"]),
+                set(TagKind::Mp4, "----:com.apple.iTunes:ARTISTS", &["aldn", "glaive"]),
+            ]
+        );
+        // ID3v2.3 never gets separate values, and never a "/" join.
+        let ops = set_field_ops(&p, &mp3(&[], 3), "artist", &two());
+        assert_eq!(
+            ops,
+            [
+                set(TagKind::Id3v2, "TPE1", &["aldn; glaive"]),
+                set(TagKind::Id3v2, "TXXX:ARTISTS", &["aldn; glaive"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn joined_style_and_other_fields() {
+        let mut p = Profile::default();
+        p.multi_value.flac = crate::profile::MultiValueStyle::Joined;
+        p.multi_value.joined_with = " / ".into();
+        assert_eq!(
+            set_field_ops(&p, &flac(&[]), "artist", &two()),
+            [set(TagKind::Vorbis, "ARTIST", &["aldn / glaive"])]
+        );
+        // Genre has no list counterpart: the list style falls back to a joined entry.
+        let mut q = Profile::default();
+        q.multi_value.mp4 = crate::profile::MultiValueStyle::JoinedWithList;
+        assert_eq!(
+            set_field_ops(&q, &mp4(&[]), "genre", &two()),
+            [set(TagKind::Mp4, "©gen", &["aldn; glaive"])]
+        );
+        // One value is written as it is, whatever the style.
+        assert_eq!(
+            set_field_ops(&p, &flac(&[]), "artist", &["solo".to_string()]),
+            [set(TagKind::Vorbis, "ARTIST", &["solo"])]
+        );
+    }
+
+    #[test]
+    fn going_back_to_one_artist_drops_a_stale_artists_list() {
+        let p = Profile::default();
+        let tags = mp4(&[("©ART", "a; b"), ("----:com.apple.iTunes:ARTISTS", "a")]);
+        let ops = set_field_ops(&p, &tags, "artist", &["a".to_string()]);
+        assert_eq!(
+            ops,
+            [
+                set(TagKind::Mp4, "©ART", &["a"]),
+                EditOp::RemoveId {
+                    block: TagKind::Mp4,
+                    id: "----:com.apple.iTunes:ARTISTS".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn saved_values_split_again_when_read_back_with_the_default_profile() {
+        use crate::text::split_multi;
+        let p = Profile::default();
+        for tags in [mp3(&[], 3), mp4(&[]), flac(&[])] {
+            for op in set_field_ops(&p, &tags, "artist", &two()) {
+                let EditOp::SetValues { values, id, .. } = op else {
+                    continue;
+                };
+                if id.contains("ARTISTS") {
+                    continue;
+                }
+                let read: Vec<String> = values
+                    .iter()
+                    .flat_map(|v| split_multi(v, &p.split_separators))
+                    .collect();
+                assert_eq!(read, two(), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_id3v23_file_is_upgraded_only_when_the_profile_says_so_and_values_need_it() {
+        let mut p = Profile::default();
+        let tags = mp3(&[], 3);
+        p.multi_value.id3v23 = crate::profile::Id3v23Policy::Upgrade;
+        let ops = set_field_ops(&p, &tags, "artist", &two());
+        assert_eq!(
+            ops,
+            [set(TagKind::Id3v2, "TPE1", &["aldn", "glaive"])],
+            "upgrade uses the mp3 style"
+        );
+        assert!(needs_id3v24_upgrade(&p, &tags, &ops));
+        // One value fits ID3v2.3: no upgrade.
+        let one = set_field_ops(&p, &tags, "artist", &["x".to_string()]);
+        assert!(!needs_id3v24_upgrade(&p, &tags, &one));
+        // Keep (default): never.
+        assert!(!needs_id3v24_upgrade(&Profile::default(), &tags, &ops));
+    }
+
+    #[test]
+    fn restyling_one_joined_value_into_separate_entries() {
+        let p = Profile::default();
+        let tags = flac(&[("ARTIST", "aldn; glaive")]);
+        assert_eq!(
+            restyle_field_ops(&p, &tags, "artist", &two()),
+            [set(TagKind::Vorbis, "ARTIST", &["aldn", "glaive"])]
+        );
+        // Already stored separately: nothing to do.
+        let mut sep = flac(&[]);
+        sep.blocks[0].entries.push(NativeEntry {
+            id: "ARTIST".into(),
+            values: vec![NativeValue::Text("aldn".into()), NativeValue::Text("glaive".into())],
+            editable: true,
+        });
+        assert!(restyle_field_ops(&p, &sep, "artist", &two()).is_empty());
+    }
+
     #[test]
     fn a_field_resolves_per_format_and_keeps_the_stored_spelling() {
         let p = Profile::default();
@@ -254,7 +776,7 @@ mod tests {
         );
         assert_eq!(s.pending_count(), 2);
         let files = BTreeMap::from([(pa.clone(), fa), (pb.clone(), ma)]);
-        let prev = preview(&files, &s);
+        let prev = preview(&Profile::default(), &files, &s);
         assert_eq!(prev.len(), 2);
         assert!(matches!(&prev[0].changes[0], Change::Entry { id, new, .. } if id == "ALBUM" && new == &["New"]));
         assert!(matches!(&prev[1].changes[0], Change::Entry { id, .. } if id == "TALB"));
@@ -280,7 +802,7 @@ mod tests {
         let files = BTreeMap::from([(path.clone(), t.clone())]);
         let mut s = EditSession::default();
         s.stage_field(&p, &[(&path, &t)], "title", &["a".into()]);
-        assert!(preview(&files, &s).is_empty());
+        assert!(preview(&Profile::default(), &files, &s).is_empty());
 
         let mut ro = t;
         ro.blocks[0].editable = false;
@@ -294,7 +816,7 @@ mod tests {
                 values: vec!["z".into()],
             },
         );
-        assert!(preview(&files, &s)[0].error.is_some());
+        assert!(preview(&Profile::default(), &files, &s)[0].error.is_some());
     }
 
     #[test]
@@ -304,7 +826,133 @@ mod tests {
         let files = BTreeMap::from([(path.clone(), t.clone())]);
         let mut s = EditSession::default();
         s.stage_field(&p, &[(&path, &t)], "title", &["b".into()]);
-        let prev = preview(&files, &s);
+        let prev = preview(&Profile::default(), &files, &s);
         assert!(prev[0].warnings.iter().any(|w| w.contains("ID3v2.2")), "{prev:?}");
+    }
+
+    fn image(sha: char) -> StagedImage {
+        StagedImage {
+            source: crate::tagedit::ImageSource::File("/x.png".into()),
+            sha256: sha.to_string().repeat(64),
+            len: 4,
+            mime: "image/png".into(),
+            width: Some(1),
+            height: Some(1),
+        }
+    }
+
+    #[test]
+    fn reordering_stages_only_the_files_whose_numbers_change() {
+        let p = Profile::default();
+        let f = |t: &str, n: &str| flac(&[("TITLE", t), ("TRACKNUMBER", n)]);
+        let files = BTreeMap::from([
+            (PathBuf::from("a"), f("a", "1")),
+            (PathBuf::from("b"), f("b", "2")),
+            (PathBuf::from("c"), f("c", "3")),
+        ]);
+        let mut layout = DiscLayout {
+            discs: vec![vec!["a".into(), "b".into(), "c".into()]],
+        };
+        let mut s = EditSession::default();
+        apply_numbering(&p, &files, &layout, &mut s, false);
+        assert!(
+            !s.is_dirty(),
+            "nothing moved, nothing staged (and no 1 -> 01 reformatting)"
+        );
+        layout.move_by(Path::new("c"), -1);
+        apply_numbering(&p, &files, &layout, &mut s, false);
+        assert_eq!(s.pending_files(), 2, "only b and c changed");
+        layout.move_by(Path::new("c"), 1);
+        apply_numbering(&p, &files, &layout, &mut s, false);
+        assert!(!s.is_dirty(), "putting it back clears the staged numbers");
+    }
+
+    #[test]
+    fn a_second_disc_gets_disc_numbers() {
+        let p = Profile::default();
+        let files = BTreeMap::from([
+            (PathBuf::from("a"), flac(&[("TRACKNUMBER", "1")])),
+            (PathBuf::from("b"), flac(&[("TRACKNUMBER", "2")])),
+        ]);
+        let layout = DiscLayout {
+            discs: vec![vec!["a".into()], vec!["b".into()]],
+        };
+        let mut s = EditSession::default();
+        apply_numbering(&p, &files, &layout, &mut s, false);
+        let ops = &s.staged[Path::new("b")];
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, EditOp::SetValues { id, values, .. } if id == "DISCNUMBER" && values == &["2"])),
+            "{ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, EditOp::SetValues { id, values, .. } if id == "TRACKNUMBER" && values == &["01"])),
+            "{ops:?}"
+        );
+        assert_eq!(current_numbers(&p, &files[Path::new("b")]), (1, 2));
+    }
+
+    #[test]
+    fn a_cover_replaces_the_front_cover_or_is_added() {
+        use crate::tagmodel::NativePicture;
+        let p = Path::new("/a.flac");
+        let mut with = flac(&[]);
+        with.blocks[0].pictures.push(NativePicture {
+            pic_type: 3,
+            mime: "image/png".into(),
+            description: "d".into(),
+            width: None,
+            height: None,
+            len: 10,
+            sha256: "e".repeat(64),
+        });
+        let without = flac(&[]);
+        let mut s = EditSession::default();
+        set_front_cover(&mut s, &[(p, &with)], &image('a'));
+        assert!(
+            matches!(&s.staged[p][0], EditOp::ReplacePicture { pic_type: 3, description, .. } if description == "d")
+        );
+        set_front_cover(&mut s, &[(p, &with)], &image('b'));
+        assert_eq!(s.staged[p].len(), 1, "a second choice replaces the first");
+        let q = Path::new("/b.flac");
+        set_front_cover(&mut s, &[(q, &without)], &image('a'));
+        set_front_cover(&mut s, &[(q, &without)], &image('b'));
+        assert!(matches!(&s.staged[q][..], [EditOp::AddPicture { image, .. }] if image.sha256.starts_with('b')));
+        assert_eq!(picture_staged(&s, p, &with, 0), PictureStaged::Replaced);
+        assert!(remove_picture(&mut s, p, &with, 0));
+        assert_eq!(picture_staged(&s, p, &with, 0), PictureStaged::Removed);
+        assert!(matches!(&s.staged[p][..], [EditOp::RemovePicture { .. }]));
+        let mut s2 = s.clone();
+        unstage_picture(&mut s2, p, &with, 0);
+        assert_eq!(picture_staged(&s2, p, &with, 0), PictureStaged::Untouched);
+        assert!(add_picture(&mut s2, p, &with, 4, &image('c')) && replace_picture(&mut s2, p, &with, 0, &image('d')));
+        let files = BTreeMap::from([(p.to_path_buf(), with)]);
+        // The edits apply cleanly and the preview shows the picture going away.
+        let prev = preview(&Profile::default(), &files, &s);
+        assert!(prev[0].error.is_none(), "{prev:?}");
+    }
+
+    #[test]
+    fn restyle_all_converts_only_the_files_that_differ() {
+        let p = Profile::default();
+        let mut files = BTreeMap::new();
+        files.insert(PathBuf::from("/a.flac"), flac(&[("ARTIST", "aldn; glaive")]));
+        files.insert(PathBuf::from("/b.flac"), flac(&[("ARTIST", "solo")]));
+        files.insert(PathBuf::from("/c.m4a"), mp4(&[("©ART", "aldn; glaive")]));
+        let mut session = EditSession::default();
+        let n = restyle_all(&p, &files, &mut session, &["artist", "albumartist"]);
+        assert_eq!(n, 2, "the single-artist file is left alone");
+        assert!(!session.staged.contains_key(Path::new("/b.flac")));
+        assert_eq!(
+            session.staged[Path::new("/a.flac")],
+            [set(TagKind::Vorbis, "ARTIST", &["aldn", "glaive"])]
+        );
+        // M4A: the joined entry stays and the ARTISTS list is added.
+        assert!(session.staged[Path::new("/c.m4a")].contains(&set(
+            TagKind::Mp4,
+            "----:com.apple.iTunes:ARTISTS",
+            &["aldn", "glaive"]
+        )));
     }
 }

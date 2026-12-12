@@ -257,13 +257,15 @@ impl NowPlaying {
         view_button.update_property(&[gtk::accessible::Property::Label("What this panel shows")]);
 
         // Lyrics header: heading, sync indicator, source button, panel options.
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         header.set_margin_top(8);
+        header.set_margin_bottom(8);
         let heading = gtk::Label::new(Some("Lyrics"));
         heading.add_css_class("mel-title");
         heading.set_hexpand(true);
         heading.set_xalign(0.0);
-        let sync_label = gtk::Label::new(Some("None"));
+        let sync_label = gtk::Label::new(None);
+        sync_label.set_visible(false);
         sync_label.add_css_class("mel-dim");
         let synced_btn = gtk::ToggleButton::with_label("Synced");
         let plain_btn = gtk::ToggleButton::with_label("Unsynced");
@@ -626,7 +628,7 @@ impl Inner {
         self.render_sources();
     }
 
-    /// The indicator in the header: None, Unsynced, Synced, or both as buttons.
+    /// The indicator in the header: nothing, Unsynced, Synced, or both as buttons.
     fn update_sync_indicator(&self) {
         let found = self.found.borrow();
         let ind = sync_indicator(found.as_ref(), self.prefer_synced.get());
@@ -634,11 +636,12 @@ impl Inner {
         match ind {
             SyncIndicator::None | SyncIndicator::Unsynced | SyncIndicator::Synced => {
                 self.sync_buttons.set_visible(false);
-                self.sync_label.set_visible(true);
+                // "None" says nothing the empty panel does not: only show a label when lyrics exist.
+                self.sync_label.set_visible(ind != SyncIndicator::None);
                 self.sync_label.set_text(match ind {
                     SyncIndicator::Unsynced => "Unsynced",
                     SyncIndicator::Synced => "Synced",
-                    _ => "None",
+                    _ => "",
                 });
             }
             SyncIndicator::Both { synced_shown } => {
@@ -734,7 +737,7 @@ impl Inner {
         *self.source_actions.borrow_mut() = actions;
     }
 
-    /// Highlight the line being sung and centre it.
+    /// Highlight the line being sung and center it.
     fn follow_playback(&self) {
         let mut lines = self.lines.borrow_mut();
         if !lines.synced {

@@ -16,7 +16,7 @@ The host is Fedora Silverblue. The toolchain and libraries live in the **`diamon
 3. **lofty write/save APIs only in `melatonin-tagedit/src/formats/`**, and only on the temp copy that `AppFs::replace_verified` hands to the write closure. `clippy.toml` bans them everywhere else.
 4. No `unsafe` (workspace lint `unsafe_code = "deny"`).
 5. The UI thread does no blocking I/O, no network, and no DB writes. Use service commands and events.
-6. No hardcoded colours in the UI. Use the `mel-*` CSS classes or `Theme` fields.
+6. No hardcoded colors in the UI. Use the `mel-*` CSS classes or `Theme` fields.
 7. DB migrations are append-only.
 8. New config keys: struct field + `Default` + `default_config.toml` with a comment (tests enforce this).
 9. Keep each crate's responsibility. `core` stays free of GTK, GStreamer, SQLite and network code.

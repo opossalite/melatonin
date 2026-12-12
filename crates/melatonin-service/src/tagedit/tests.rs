@@ -64,6 +64,7 @@ fn replaygain_analysis_stages_into_edits_that_save() {
                 ops: melatonin_core::replaygain::rg_ops(&tags, t.result.clone().ok(), Some(album), Default::default()),
                 baseline: None,
                 proceed_despite_warning: false,
+                upgrade_id3v24: false,
             }
         })
         .collect();
@@ -142,6 +143,7 @@ fn editing_an_album_end_to_end() {
             }],
             baseline: o.baseline.clone(),
             proceed_despite_warning: false,
+            upgrade_id3v24: false,
         })
         .collect();
     w.handle(TagEditCommand::Save {

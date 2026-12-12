@@ -51,7 +51,7 @@ pub enum TagEditCommand {
     ConfigChanged(Box<Config>),
 }
 
-/// The result of analysing one track.
+/// The result of analyzing one track.
 #[derive(Debug, Clone)]
 pub struct TrackAnalysis {
     pub path: PathBuf,

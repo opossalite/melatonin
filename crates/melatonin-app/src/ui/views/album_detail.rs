@@ -101,7 +101,7 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
             play_index += 1;
             cell.follow_hover(&row);
             let (menu_path, menu_source) = (t.path.clone(), source.clone());
-            track_menu::attach(ctx, &row, move || {
+            let build: Rc<dyn Fn() -> Option<TrackMenu>> = Rc::new(move || {
                 Some(TrackMenu {
                     path: menu_path.clone(),
                     source: menu_source.clone(),
@@ -110,6 +110,26 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
                     extra: Vec::new(),
                 })
             });
+            let b = build.clone();
+            track_menu::attach(ctx, &row, move || b());
+            // ⋯ opens the same menu as a right-click; it shows while the row is hovered or focused, like the
+            // queue and playlist rows.
+            if let Some(line) = row.child().and_downcast::<gtk::Box>() {
+                let more = gtk::Button::from_icon_name("view-more-symbolic");
+                more.add_css_class("flat");
+                more.add_css_class("mel-icon-button");
+                more.add_css_class("mel-row-hover");
+                more.set_valign(gtk::Align::Center);
+                more.set_tooltip_text(Some("More actions"));
+                more.update_property(&[gtk::accessible::Property::Label("More actions")]);
+                let (ctx, build) = (ctx.clone(), build.clone());
+                more.connect_clicked(move |btn| {
+                    if let Some(m) = build() {
+                        track_menu::popup(&ctx, btn, None, m);
+                    }
+                });
+                line.append(&more);
+            }
             let item = (t.path.clone(), source.clone());
             row.add_controller(crate::ui::dnd::drag_source(move || vec![item.clone()]));
         } else {

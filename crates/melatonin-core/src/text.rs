@@ -1,4 +1,4 @@
-//! Text normalisation for matching, grouping and sorting. Display strings are never
+//! Text normalization for matching, grouping and sorting. Display strings are never
 //! altered: these functions only produce *keys*.
 
 use unicode_normalization::UnicodeNormalization;

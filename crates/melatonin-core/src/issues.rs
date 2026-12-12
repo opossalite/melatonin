@@ -17,7 +17,7 @@ use crate::text::fold;
 pub enum IssueKind {
     /// Tracks of the group have no album tag, or no album artist while others have one.
     MissingAlbumIdentifier,
-    /// An album-level field (title spelling, year, genre) differs between tracks.
+    /// The album title is spelled differently between tracks (year, genre, artist and cover may differ).
     InconsistentAlbumField,
     MissingArtist,
     MissingNumbers,
@@ -147,25 +147,14 @@ pub fn detect(group: &AlbumGroup, tracks: &[&TrackMeta]) -> Vec<AlbumIssue> {
             ));
         }
     };
-    // The grouping ignores case, so spelling differences are the ones to report.
+    // The grouping ignores case, so spelling differences are the ones to report. Year, genre, artist and
+    // cover may differ between tracks of one album (singles released at other times), so they are NOT issues.
     differing(
         "The album title",
         tracks
             .iter()
             .filter_map(|m| m.album.as_deref())
             .map(|a| a.trim().to_owned())
-            .collect(),
-    );
-    differing(
-        "The year",
-        tracks.iter().filter_map(|m| m.year).map(|y| y.to_string()).collect(),
-    );
-    differing(
-        "The genre",
-        tracks
-            .iter()
-            .filter(|m| !m.genres.is_empty())
-            .map(|m| m.genres.join(", "))
             .collect(),
     );
 
@@ -357,12 +346,20 @@ mod tests {
     fn differing_fields_and_missing_album_artist() {
         let mut b = m(Some(2));
         b.album = Some("a".into());
-        b.year = Some(1999);
         let mut c = m(Some(3));
         c.album_artists.clear();
         let k = kinds(&[m(Some(1)), b, c]);
         assert!(k.contains(&IssueKind::InconsistentAlbumField));
         assert!(k.contains(&IssueKind::MissingAlbumIdentifier));
+    }
+
+    #[test]
+    fn year_and_genre_may_differ_within_an_album() {
+        let mut b = m(Some(2));
+        b.year = Some(1999);
+        b.genres = vec!["Jazz".into()];
+        let k = kinds(&[m(Some(1)), b]);
+        assert!(!k.contains(&IssueKind::InconsistentAlbumField));
     }
 
     #[test]
