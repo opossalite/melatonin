@@ -84,17 +84,70 @@ Structure to create (`crates/melatonin-app/src/ui/`): `nav.rs` (history stack), 
 - ✅ 8.4 Track-change notifications (once per track, when it is really playing, only if the window is not active). The tray icon moved to *Later* (L.3).
 - 🟡 8.5 `data/io.github.opossalite.Melatonin.desktop`, metainfo, an SVG icon and README install steps ✅. Not done: PKGBUILD / RPM spec (need a release URL); the metainfo licence field is a placeholder until a licence is chosen.
 - 🟡 8.6 Performance. Scan/grouping numbers: see 3.3. The debug app against the 50k-track library: scanned and grouped about 7 s after the first launch, ~314 MB resident with the album grid of 4,167 albums, no warnings. **Not measured:** album grid scrolling at 60 fps (needs a real display), release-build memory, cold-disk scans.
+- ⬜ 8.7 **Install / uninstall script** (`scripts/install.sh`, later). One script with `install` and `uninstall` (and `--prefix`, default `~/.local`, optional `--system`). Install: the release binary to `<prefix>/bin`, the `.desktop` file (with `Exec` rewritten to the installed binary's absolute path), the metainfo, the icons from `data/icons`; then refresh `update-desktop-database`, `gtk-update-icon-cache` and `update-mime-database` when they exist. Uninstall: removes exactly the files the install recorded (keep a manifest in `<prefix>/share/melatonin/install-manifest`), never touches user data (`~/.local/share/melatonin`, config, cache) unless the user passes an explicit `--purge`, which asks for confirmation and lists what it will delete. Also: `--dry-run`, idempotent re-runs, no sudo unless `--system`, and a check that the binary builds in release mode. Must work from the Silverblue host, so the build step runs through the distrobox wrapper while the install step uses host paths. Replace the manual steps in the README once done. Packaging (PKGBUILD/RPM) stays separate in 8.5.
 
 ## Phase 9: Testing 🟡 (automated coverage of §20.8 done except device switching; CI written, not yet run on GitHub)
 - 🟡 9.1 Spec §20.8 coverage. Grouping edge cases ✅. Queue ✅. Playlists/overrides ✅. Config ✅. Gapless ✅. Audio formats ✅ (5.7). Malformed/missing metadata ✅ (`library/tests/formats.rs`). Unavailable drives: availability follows the drive (service test) ✅, the player skips unplayable files (player tests) ✅. Lyrics sync: LRC parsing/offsets (core), active line (`nowplaying::active_index`) ✅. Exclusive device reservation ✅ (private bus). **Manual only:** device switching and output backends.
 - ✅ 9.2 CI: `.github/workflows/ci.yml` on an Arch container: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. The workspace is clean under those flags locally (the old clippy warnings in core/storage/audio/playlists were fixed). The workflow itself has not been run on GitHub.
 
+## Phase 10: Feedback from first hands-on use ⬜ (user's bug list and suggestions; pick by group, bugs first)
+Rule 10 applies: pure-logic bugs get a regression test. Rule 6: no hardcoded colours.
+
+### 10.1 Bugs
+- ⬜ 10.1.1 After changing ReplayGain or clipping settings the play button stops working (probably the engine/pipeline restart leaves the player state or command channel stale).
+- ⬜ 10.1.2 Audio glitches slightly at the start of a song (investigate lead-in, pre-roll and volume/ReplayGain being applied after the first buffers; relates to the DAC lead-in item in Phase 5).
+- ⬜ 10.1.3 Clicking the backdrop of a popup (settings, enlarged cover, other dialogs) must close it. Currently does nothing.
+- ⬜ 10.1.4 Opening the Albums or Playlists tab while an album or playlist is open sometimes does nothing (suspect the selected title label stealing the click, or the router ignoring a "same section" navigation). Should return to the grid/list.
+- ⬜ 10.1.5 Playlist mosaic: with 4 tracks and 3 unique covers no image is generated (correct), but adding a 4th unique cover still produces none. Find the trigger (cover set not recomputed after append, or negative result cached) and add a test for the "need 4 unique covers" rule.
+- ⬜ 10.1.6 Lyrics: a "Synced" indicator shows before lyrics have loaded (see 10.4 for the new behaviour).
+- ⬜ 10.1.7 The left panel can be widened until it covers the main panel; clamp its width (and the main area's minimum).
+- ⬜ 10.1.8 The right panel can be widened until its contents are laid out strangely; clamp its max width and make the contents reflow sanely.
+- ⬜ 10.1.9 The musical spectrum moves far too slowly compared with the original plugin behaviour (check update rate, smoothing/decay and band mapping; see 10.6).
+- ⬜ 10.1.10 Wavebar seek bar: levels look brickwalled on most songs. Make the scale less sensitive (e.g. a gentler curve or per-track normalisation by a high percentile, not the peak).
+- ⬜ 10.1.11 **Accurate track length for VBR and other estimate-prone files (needs research first).** Audacious has a "more accurate MP3 length calculation" option: with it off, VBR MP3 lengths are badly wrong. We must always use the accurate method, with no off switch. Research before coding: how lofty/symphonia/GStreamer derive duration today (bitrate-based estimate vs Xing/Info/VBRI header vs a full frame scan); MP3 files with no Xing header or with a wrong one; encoder delay/padding (LAME tag) for gapless length; and other formats with the same weakness (AAC/ADTS streams, raw or headerless streams, Ogg without a final granule position, FLAC with a zero total-samples field, APE, WavPack). Decide the strategy (header first, verify cheaply, full frame scan on the scan worker only when the header is missing or suspicious; cache the result in the DB so it costs once), and check the scan-time impact against the 50k-track numbers in 3.3. Also make sure the player's displayed length and seek bar use the corrected value. Tests with fixture files: CBR, VBR with Xing, VBR without a header, and a truncated file. Rule 5 applies: no blocking I/O on the UI thread.
+
+### 10.2 Layout, spacing and selection (UI audit)
+- ⬜ 10.2.1 Playbar: running time on the left of the seek bar, track length / time remaining on the right (keep the toggle between length and remaining).
+- ⬜ 10.2.2 The play button is too large.
+- ⬜ 10.2.3 The wavebar seek bar takes more horizontal space.
+- ⬜ 10.2.4 Spacing: song title and artist are offset from each other in the playbar; in the album view the title and artist columns are aligned strangely; the track index in the album view sits too far right.
+- ⬜ 10.2.5 Text selection: non-editable labels (song title and many others) can be selected with the cursor. Make labels non-selectable by default; only editable fields and deliberately selectable text (e.g. lyrics editor, overrides view) stay selectable. Audit the whole UI.
+- ⬜ 10.2.6 Highlight/hover/focus areas audit across the UI: the small cover button in the playbar has a highlight area that does not match the image; the "Stop after this track" highlight is too big; the "Add to playlist" selector has odd highlight areas. Go through every interactive widget and make focus/hover shapes sensible, tight and consistently rounded.
+- ⬜ 10.2.7 Queue view looks wrong and its columns are unclear. Rework the layout and add column headers; add the same column headers to the playlist view (and album view if it has columns).
+
+### 10.3 Playback list views (album / playlist / queue)
+- ⬜ 10.3.1 Show a small "playing" icon next to the currently playing track in album and playlist views (and queue).
+- ⬜ 10.3.2 Hover play button: a play button appears on a row when hovered, plays that track on click (double-click still works).
+- ⬜ 10.3.3 A three-dot button on each row in album, playlist and queue views that opens the same menu as right-click.
+- ⬜ 10.3.4 Right-click menu in the queue view (play next, remove, add to playlist, go to album, ...) and in the playlist view.
+- ⬜ 10.3.5 Playlist view: clicking the album name of a track opens that album.
+- ⬜ 10.3.6 Cover art clickable: playlist and album covers in their detail views and the right (now-playing) panel open the enlarged cover viewer.
+- ⬜ 10.3.7 Queue: next to the source name show an album or playlist icon (the same icons as the left panel tabs) so the origin is recognisable at a glance.
+
+### 10.4 Lyrics
+- ⬜ 10.4.1 Never show a "choose lyrics" popup when a song starts. Pick a default automatically; switching is only on request.
+- ⬜ 10.4.2 Replace "button, then Change source" with a single source button/popover (like the audio output button in the playbar).
+- ⬜ 10.4.3 Sync indicator states: *None* when nothing is found (and while loading); *Unsynced* when only plain lyrics exist (not clickable); *Synced* when only synced exist (not clickable); when both exist show both as buttons the user can switch between.
+- ⬜ 10.4.4 For synced lyrics, highlight the active line clearly (check that the existing highlight actually shows; add a distinct style and keep the line centred).
+
+### 10.5 Right panel (now playing)
+- ⬜ 10.5.1 Remove the album from the panel.
+- ⬜ 10.5.2 Let the user choose what shows: toggle cover; toggle title and artists (together); toggle technical info (bitrate, bit depth, sample rate, file type, length, ReplayGain values and anything else relevant), all together. Persist as config keys (struct + Default + `default_config.toml`), reachable from the panel's menu and Settings.
+
+### 10.6 Spectrum
+- ⬜ 10.6.1 Restore the original plugin's motion (see 10.1.9).
+- ⬜ 10.6.2 Right-click menu on the spectrum with its options, including the original colour scheme as an option. Look at the original plugin for the list (colour scheme, bar count, style, smoothing/decay, peak hold, height, mirror...). A popup with more options is fine. Persist through config keys.
+
+### 10.7 Themes and settings
+- ⬜ 10.7.1 Add more colour options/themes people may like (e.g. light, several dark variants, high contrast, accent colour choices). Theme TOML keys follow the rule in "Interfaces to respect".
+- ⬜ 10.7.2 Remove *Split album*, *Merge with another album* and *Undo my corrections* from the album menu: grouping is controlled by tags. Remove the dead UI and commands that nothing else uses (`SplitAlbum`, `MergeAlbums`, `ResetAlbum` paths) while keeping DB migrations append-only, and update 7.3 and ARCHITECTURE accordingly.
+- ⬜ 10.7.3 **Remove "Edit lyrics…" (and "Remove my lyrics") for now.** Editing lyrics touches lyric files the same way tag editing touches music files, so it moves into the future editing phase (L.4). Remove the menu entries, the edit dialog and the UI paths that call `SetOverride` / `Lyrics::to_lrc` for user-written lyrics; keep lyrics fetching, caching, source choice and "Choose another result…". Check first whether anything else uses the lyrics override storage (existing saved overrides must not be deleted or crash the app; they can simply be ignored or still shown read-only). Keep `to_lrc` and its round-trip test if they are cheap, since the editing phase will need them. Update 7.7 and ARCHITECTURE accordingly.
+
 ## Later (after v1, only if needed) ⬜
 - 🟡 L.2 Small features seen in Strawberry that fit our non-goals. ✅ *Stop after this track* (`PlayerCommand::StopAfterCurrent`: the engine gets no next file, at the end playback stops with the next entry ready; the flag belongs to the playing entry only; tested with the real engine; toggle on the Queue page). Open: *undo/redo for playlist edits*, album/grouping shuffle modes. Smart playlists and ratings stay out (spec §21 non-goals). CUE sheets only if users ask.
 - ⬜ L.1 **Direct Genius provider (web scraping).** Deferred because lrcmux already queries Genius. Do it only if lrcmux misses lyrics that Genius has, or lrcmux becomes unavailable. Plan: search (optional `Authorization: Bearer` token, which means re-adding a `lyrics.genius_token` config key with its default and comment), GET the song page, extract `div[data-lyrics-container="true"]` text with the `scraper` crate, convert `<br>` to newlines, strip annotations. Keep all scraping in `providers/genius.rs`. Test against a saved, trimmed fixture page. Register it as `"genius"` in `providers_from_config`, placed after lrcmux.
 
----
-
+- ⬜ L.4 **Tag and file editing phase.** Edit title/artist/album/etc. from inside the app, and bring back lyrics editing (removed in 10.7.3), together with editing of related files such as playlists and lyric files. Needs a deliberate revision of hard rules 1 and 3 and spec §18 first: opt-in setting, backup/undo story, and a write path through `AppFs` with tests. Do not start without the user's go-ahead.
 - ⬜ L.3 **Tray icon** (StatusNotifierItem). Postponed by the user. Notes for later: `ksni` 0.3 brings zbus 5 and an async runtime next to our zbus 6; either wait for a zbus 6 release or write a small StatusNotifierItem with zbus. Needs the "close to tray" setting too.
 
 ## Interfaces to respect (do not change casually)
