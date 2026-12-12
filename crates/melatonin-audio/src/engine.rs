@@ -106,6 +106,8 @@ struct Inner {
     /// Set in about-to-finish, consumed at STREAM_START.
     queued: Mutex<Option<PathBuf>>,
     current: Mutex<Option<PathBuf>>,
+    /// Group id of the last announced stream; playbin may post STREAM_START more than once per stream.
+    last_group: Mutex<Option<gst::GroupId>>,
     settings: Mutex<EngineSettings>,
     device_id: Mutex<String>,
     watcher: Mutex<Option<DeviceWatcher>>,
@@ -152,6 +154,7 @@ impl Engine {
             next: Mutex::new(None),
             queued: Mutex::new(None),
             current: Mutex::new(None),
+            last_group: Mutex::new(None),
             settings: Mutex::new(settings),
             device_id: Mutex::new(device_id.to_string()),
             watcher: Mutex::new(DeviceWatcher::start()),
@@ -193,6 +196,7 @@ impl Engine {
         let i = &self.inner;
         *i.next.lock() = None;
         *i.queued.lock() = None;
+        *i.last_group.lock() = None;
         *i.current.lock() = Some(path.to_path_buf());
         i.tap.clear();
         let uri = path_to_uri(path)?;
@@ -648,7 +652,15 @@ impl Inner {
                     let _ = self.events.send(EngineEvent::StateChanged(map_state(sc.current())));
                 }
             }
-            MessageView::StreamStart(_) => {
+            MessageView::StreamStart(ss) => {
+                let group = ss.group_id();
+                {
+                    let mut last = self.last_group.lock();
+                    if self.queued.lock().is_none() && group.is_some() && *last == group {
+                        return; // duplicate STREAM_START for a stream already announced
+                    }
+                    *last = group;
+                }
                 let started = match self.queued.lock().take() {
                     Some(q) => {
                         *self.current.lock() = Some(q.clone());
