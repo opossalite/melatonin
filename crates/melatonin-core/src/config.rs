@@ -266,6 +266,32 @@ impl SplitRules {
         }
         out
     }
+
+    /// The rules to remember as applied after a scan with `self` in which the roots in `not_scanned` were
+    /// skipped (unplugged, failed). Those roots keep the rules `before` applied to them, so the next scan
+    /// still finds them changed and reads their files again.
+    pub fn applied_after_scan(&self, before: &SplitRules, not_scanned: &[PathBuf]) -> SplitRules {
+        let skipped = |p: &Path| not_scanned.iter().any(|r| p.starts_with(r));
+        let mut folders: Vec<(PathBuf, Vec<String>)> =
+            self.folders.iter().filter(|(d, _)| !skipped(d)).cloned().collect();
+        folders.extend(before.folders.iter().filter(|(d, _)| skipped(d)).cloned());
+        for root in not_scanned {
+            if !folders.iter().any(|(d, _)| d == root) {
+                folders.push((root.clone(), before.for_path(root).to_vec()));
+            }
+        }
+        // Longest folder first, as `for_path` expects.
+        folders.sort_by(|a, b| {
+            b.0.components()
+                .count()
+                .cmp(&a.0.components().count())
+                .then(a.0.cmp(&b.0))
+        });
+        SplitRules {
+            default: self.default.clone(),
+            folders,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -657,6 +683,7 @@ pub fn load(paths: &AppPaths) -> Result<LoadedConfig, ConfigError> {
             for unknown in unknown_keys(&default_table, &layer, "") {
                 warnings.push(format!("{}: unknown key `{unknown}` (ignored)", file.display()));
             }
+            drop_replaced_profiles(&mut merged, &layer);
             deep_merge(&mut merged, layer);
         }
     }
@@ -668,11 +695,34 @@ pub fn load(paths: &AppPaths) -> Result<LoadedConfig, ConfigError> {
     Ok(LoadedConfig { config, warnings })
 }
 
+/// Marks a `[profiles.<name>]` table that is the whole profile: an earlier layer's table of that name is dropped
+/// instead of merged into it (the settings page writes profiles this way).
+pub const PROFILE_REPLACE_KEY: &str = "replace";
+
+/// Before `layer` is merged: drop the profiles it replaces whole.
+fn drop_replaced_profiles(merged: &mut toml::Table, layer: &toml::Table) {
+    let Some(toml::Value::Table(new)) = layer.get("profiles") else {
+        return;
+    };
+    if let Some(toml::Value::Table(old)) = merged.get_mut("profiles") {
+        for (name, p) in new {
+            if p.get(PROFILE_REPLACE_KEY).and_then(toml::Value::as_bool) == Some(true) {
+                old.remove(name);
+            }
+        }
+    }
+}
+
 /// A profile defined in `config.toml` cannot be removed by the override file, which only adds and replaces.
 /// The settings page marks it with `deleted = true` in the override instead, and it is dropped here.
 fn drop_deleted_profiles(merged: &mut toml::Table) {
     if let Some(toml::Value::Table(profiles)) = merged.get_mut("profiles") {
         profiles.retain(|_, p| p.get("deleted").and_then(toml::Value::as_bool) != Some(true));
+        for (_, p) in profiles.iter_mut() {
+            if let toml::Value::Table(t) = p {
+                t.remove(PROFILE_REPLACE_KEY);
+            }
+        }
     }
 }
 
@@ -886,6 +936,62 @@ roots = ["/o"]
         let c: Config = toml::Value::Table(merged).try_into().unwrap();
         assert!(!c.profiles.contains_key("classical"));
         assert!(c.profiles.contains_key("jazz"));
+    }
+
+    /// Regression: a custom field removed in the settings came back, because the override's profile table was
+    /// merged into config.toml's instead of replacing it.
+    #[test]
+    fn a_profile_written_by_the_settings_replaces_the_config_file_one() {
+        let mut merged: toml::Table = toml::from_str(
+            "[profiles.classical]\nsplit_separators = [\";\"]\n[profiles.classical.fields.mood]\nvorbis = \"MOOD\"\n",
+        )
+        .unwrap();
+        let written = crate::profile::Profile {
+            split_separators: vec!["/".into()],
+            ..Default::default()
+        };
+        let mut over = toml_edit::DocumentMut::new();
+        over["profiles"] = toml_edit::Item::Table(toml_edit::Table::new());
+        over["profiles"]["classical"] = written.to_toml_item();
+        let layer: toml::Table = toml::from_str(&over.to_string()).unwrap();
+        drop_replaced_profiles(&mut merged, &layer);
+        deep_merge(&mut merged, layer);
+        drop_deleted_profiles(&mut merged);
+        let c: Config = toml::Value::Table(merged).try_into().unwrap();
+        assert_eq!(c.profiles["classical"], written, "no field comes back from config.toml");
+        // A table without the marker (written by hand) still merges key by key.
+        let mut merged: toml::Table =
+            toml::from_str("[profiles.jazz]\nsplit_separators = [\";\"]\neditor_fields = [\"title\"]\n").unwrap();
+        let layer: toml::Table = toml::from_str("[profiles.jazz]\nsplit_separators = [\"/\"]\n").unwrap();
+        drop_replaced_profiles(&mut merged, &layer);
+        deep_merge(&mut merged, layer);
+        let c: Config = toml::Value::Table(merged).try_into().unwrap();
+        assert_eq!(c.profiles["jazz"].editor_fields, ["title"]);
+    }
+
+    /// Regression: a root that was unplugged during the scan after a separator change was remembered as read
+    /// with the new separators, so its files were never read again.
+    #[test]
+    fn a_root_that_was_not_scanned_keeps_its_old_split_rules() {
+        let semi = vec![";".to_string()];
+        let before = SplitRules {
+            default: vec![],
+            folders: vec![(PathBuf::from("/a"), vec![]), (PathBuf::from("/b"), vec![])],
+        };
+        let current = SplitRules {
+            default: vec![],
+            folders: vec![(PathBuf::from("/a"), semi.clone()), (PathBuf::from("/b"), semi.clone())],
+        };
+        let stored = current.applied_after_scan(&before, &[PathBuf::from("/b")]);
+        assert_eq!(stored.for_path(Path::new("/a/x.flac")), semi.as_slice());
+        assert_eq!(stored.for_path(Path::new("/b/x.flac")), &[] as &[String]);
+        // The next scan with the drive back finds /b changed, and only /b.
+        assert_eq!(stored.changed_folders(&current), vec![PathBuf::from("/b")]);
+        // All scanned: the current rules.
+        assert_eq!(
+            current.applied_after_scan(&before, &[]).changed_folders(&current),
+            Vec::<PathBuf>::new()
+        );
     }
 
     #[test]

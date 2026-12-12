@@ -73,39 +73,47 @@ pub fn set_field_ops(profile: &Profile, tags: &FileTags, field: &str, values: &[
         return vec![];
     };
     let mv = &profile.multi_value;
-    let style = mv.style_for(tags.format, id3v2_version(tags)).style;
+    let resolved = mv.style_for(tags.format, id3v2_version(tags));
+    let style = resolved.style;
+    // The file is saved as ID3v2.3 only when the profile does not upgrade it; v2.3 cannot hold separate values.
+    let stays_v23 = id3v2_version(tags) == Some(3) && !resolved.upgrade_to_id3v24;
     let list = list_field_of(field).and_then(|l| locate(profile, tags, l));
+    let list_exists = list.as_ref().is_some_and(|(lb, lid)| {
+        tags.block(*lb)
+            .is_some_and(|b| b.entries.iter().any(|e| e.id.eq_ignore_ascii_case(lid)))
+    });
     let set = |block, id, values: Vec<String>| EditOp::SetValues { block, id, values };
     if values.len() <= 1 {
-        // The list only makes sense for several values: drop a stale one when the style keeps lists.
+        // The list only makes sense for several values: drop one the file already has, whatever the style,
+        // so it does not keep naming the old artists.
         let mut ops = vec![set(block, id, values.to_vec())];
         if let Some((lb, lid)) = list
-            && style == MultiValueStyle::JoinedWithList
-            && tags
-                .block(lb)
-                .is_some_and(|b| b.entries.iter().any(|e| e.id.eq_ignore_ascii_case(&lid)))
+            && list_exists
         {
             ops.push(EditOp::RemoveId { block: lb, id: lid });
         }
         return ops;
     }
-    match style {
+    let joined = || vec![mv.join(values)];
+    let mut ops = match style {
+        MultiValueStyle::Separate if block == TagKind::Id3v2 && stays_v23 => vec![set(block, id, joined())],
         MultiValueStyle::Separate => vec![set(block, id, values.to_vec())],
-        MultiValueStyle::Joined => vec![set(block, id, vec![mv.join(values)])],
-        MultiValueStyle::JoinedWithList => {
-            let mut ops = vec![set(block, id, vec![mv.join(values)])];
-            if let Some((lb, lid)) = list {
-                // ID3v2.3 cannot hold separate values even in the list: it gets the joined string too.
-                let v = if lb == TagKind::Id3v2 && id3v2_version(tags) == Some(3) {
-                    vec![mv.join(values)]
-                } else {
-                    values.to_vec()
-                };
-                ops.push(set(lb, lid, v));
-            }
-            ops
-        }
+        MultiValueStyle::Joined | MultiValueStyle::JoinedWithList => vec![set(block, id, joined())],
+    };
+    // The list is written for the "joined with list" style, and kept up to date when the file already has one
+    // (written by Picard, say), so it never contradicts the artist tag.
+    if let Some((lb, lid)) = list
+        && (style == MultiValueStyle::JoinedWithList || list_exists)
+    {
+        // ID3v2.3 cannot hold separate values even in the list: it gets the joined string too.
+        let v = if lb == TagKind::Id3v2 && stays_v23 {
+            joined()
+        } else {
+            values.to_vec()
+        };
+        ops.push(set(lb, lid, v));
     }
+    ops
 }
 
 /// Whether saving `ops` has to turn an ID3v2.3 file into ID3v2.4: the profile says `id3v23 = "upgrade"` and an op
@@ -316,10 +324,16 @@ pub fn apply_numbering(
         }
         let (track, disc, _) = numbering::for_kind(kind, v, &profile.numbering, s.disc);
         session.stage_field(profile, &one, "tracknumber", &[track]);
-        if let Some(d) = disc
-            && (multi_disc || has_disc_tag)
-        {
-            session.stage_field(profile, &one, "discnumber", &[d]);
+        match disc {
+            Some(d) if multi_disc || has_disc_tag => {
+                session.stage_field(profile, &one, "discnumber", &[d]);
+            }
+            // No disc number to write: drop one an earlier layout staged (a track moved to disc 2 and back).
+            _ => {
+                if let Some((k, id)) = locate(profile, tags, "discnumber") {
+                    session.unstage(&s.path, k, &id);
+                }
+            }
         }
     }
 }
@@ -471,6 +485,27 @@ impl EditSession {
         }
         list.push(op);
     }
+}
+
+/// Remove the front cover of a file: a newly chosen one that is only staged, and the one the file has (if any).
+/// Returns whether anything changed.
+pub fn remove_front_cover(session: &mut EditSession, path: &Path, tags: &FileTags) -> bool {
+    let mut changed = false;
+    if let Some(list) = session.staged.get_mut(path) {
+        let before = list.len();
+        list.retain(|o| !matches!(o, EditOp::AddPicture { pic_type: 3, .. }));
+        changed = list.len() != before;
+        if list.is_empty() {
+            session.staged.remove(path);
+        }
+    }
+    let front = primary_block(tags)
+        .and_then(|k| tags.block(k))
+        .and_then(|b| b.pictures.iter().position(|x| x.pic_type == 3));
+    if let Some(i) = front {
+        changed |= remove_picture(session, path, tags, i);
+    }
+    changed
 }
 
 /// One file's part of the save preview (TAGGING_SPEC §6.5).
@@ -680,6 +715,57 @@ mod tests {
         );
     }
 
+    /// Regression: a list the file already had (written by Picard) kept the old names when the artists were
+    /// edited under the "separate" style, or cleared.
+    #[test]
+    fn an_existing_artists_list_follows_the_artist_under_every_style() {
+        let p = Profile::default(); // FLAC: separate
+        let tags = flac(&[("ARTIST", "a"), ("ARTISTS", "a")]);
+        assert_eq!(
+            set_field_ops(&p, &tags, "artist", &two()),
+            [
+                set(TagKind::Vorbis, "ARTIST", &["aldn", "glaive"]),
+                set(TagKind::Vorbis, "ARTISTS", &["aldn", "glaive"]),
+            ]
+        );
+        let remove = EditOp::RemoveId {
+            block: TagKind::Vorbis,
+            id: "ARTISTS".into(),
+        };
+        assert_eq!(
+            set_field_ops(&p, &tags, "artist", &[]),
+            [set(TagKind::Vorbis, "ARTIST", &[]), remove.clone()]
+        );
+        assert_eq!(
+            set_field_ops(&p, &tags, "artist", &["c".to_string()]),
+            [set(TagKind::Vorbis, "ARTIST", &["c"]), remove]
+        );
+        // Without a list in the file, the separate style adds none.
+        assert_eq!(
+            set_field_ops(&p, &flac(&[]), "artist", &two()),
+            [set(TagKind::Vorbis, "ARTIST", &["aldn", "glaive"])]
+        );
+    }
+
+    /// Regression: with `id3v23 = "upgrade"` and the list style, the list was joined as if the file stayed
+    /// ID3v2.3, so it was never upgraded.
+    #[test]
+    fn an_upgraded_id3v23_file_gets_a_separate_artists_list() {
+        let mut p = Profile::default();
+        p.multi_value.id3v23 = crate::profile::Id3v23Policy::Upgrade;
+        p.multi_value.mp3 = crate::profile::MultiValueStyle::JoinedWithList;
+        let tags = mp3(&[], 3);
+        let ops = set_field_ops(&p, &tags, "artist", &two());
+        assert_eq!(
+            ops,
+            [
+                set(TagKind::Id3v2, "TPE1", &["aldn; glaive"]),
+                set(TagKind::Id3v2, "TXXX:ARTISTS", &["aldn", "glaive"]),
+            ]
+        );
+        assert!(needs_id3v24_upgrade(&p, &tags, &ops));
+    }
+
     #[test]
     fn saved_values_split_again_when_read_back_with_the_default_profile() {
         use crate::text::split_multi;
@@ -867,6 +953,36 @@ mod tests {
         assert!(!s.is_dirty(), "putting it back clears the staged numbers");
     }
 
+    /// Regression: a disc number staged while a track sat on disc 2 stayed staged after it moved back to a
+    /// one-disc layout, so Save wrote disc 2.
+    #[test]
+    fn moving_a_track_back_to_one_disc_drops_its_staged_disc_number() {
+        let p = Profile::default();
+        let f = |n: &str| flac(&[("TRACKNUMBER", n)]);
+        let files = BTreeMap::from([
+            (PathBuf::from("a"), f("1")),
+            (PathBuf::from("b"), f("2")),
+            (PathBuf::from("c"), f("3")),
+        ]);
+        let mut s = EditSession::default();
+        let two_discs = DiscLayout {
+            discs: vec![vec!["a".into(), "b".into()], vec!["c".into()]],
+        };
+        apply_numbering(&p, &files, &two_discs, &mut s, false);
+        let has_disc = |s: &EditSession| {
+            s.staged.get(Path::new("c")).is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| matches!(o, EditOp::SetValues { id, .. } if id == "DISCNUMBER"))
+            })
+        };
+        assert!(has_disc(&s));
+        let one_disc = DiscLayout {
+            discs: vec![vec!["a".into(), "c".into(), "b".into()]],
+        };
+        apply_numbering(&p, &files, &one_disc, &mut s, false);
+        assert!(!has_disc(&s), "{:?}", s.staged.get(Path::new("c")));
+    }
+
     #[test]
     fn a_second_disc_gets_disc_numbers() {
         let p = Profile::default();
@@ -891,6 +1007,19 @@ mod tests {
             "{ops:?}"
         );
         assert_eq!(current_numbers(&p, &files[Path::new("b")]), (1, 2));
+    }
+
+    /// Regression: "Remove cover" left a newly chosen cover staged on a file that had none, so Save embedded it.
+    #[test]
+    fn removing_the_cover_drops_a_newly_chosen_one() {
+        let p = Path::new("/a.flac");
+        let tags = flac(&[]);
+        let mut s = EditSession::default();
+        set_front_cover(&mut s, &[(p, &tags)], &image('a'));
+        assert!(s.is_dirty());
+        assert!(remove_front_cover(&mut s, p, &tags));
+        assert!(!s.is_dirty(), "{:?}", s.staged);
+        assert!(!remove_front_cover(&mut s, p, &tags), "nothing left to remove");
     }
 
     #[test]

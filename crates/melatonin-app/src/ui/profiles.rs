@@ -185,12 +185,15 @@ fn custom_fields_group(dialog: &adw::PreferencesDialog, edit: &Edit, start: &Pro
                     ("APE, WavPack", &ids.ape, |f, v| f.ape = v),
                 ];
                 for (title, value, set) in kinds {
+                    // Saved on Enter or the ✓ button, not on every key: a change to the fields reads the library
+                    // again.
                     let entry = adw::EntryRow::builder()
                         .title(title)
                         .text(value.as_deref().unwrap_or(""))
+                        .show_apply_button(true)
                         .build();
                     let (edit, fields, name) = (edit.clone(), fields.clone(), name.clone());
-                    entry.connect_changed(move |e| {
+                    entry.connect_apply(move |e| {
                         let text = e.text().trim().to_owned();
                         let v = (!text.is_empty()).then_some(text);
                         let mut all = fields.borrow_mut();
@@ -307,18 +310,27 @@ fn open_with(dialog: &adw::PreferencesDialog, w: &Writer, name: &str, start: Pro
         .title("Reading tags")
         .description("Your files are never changed by these settings.")
         .build();
-    {
-        let edit = edit.clone();
-        g.add(&chiplist::row(
+    // The warning further down follows this list, and its fix button adds to it: both need the other.
+    let update_warning_slot: Rc<RefCell<Option<Redraw>>> = Rc::default();
+    let set_separators = {
+        let (edit, uw) = (edit.clone(), update_warning_slot.clone());
+        let (row, set) = chiplist::row_with_setter(
             "Split one tag into several artists",
             "Some files put several names in one tag, like “aldn; glaive”. These characters split such a value into \
              separate names (artist, album artist, genre, composer). “&”, “/” and “,” are not on the list because \
              real names contain them. Changing this reads this profile's files again.",
             &start.split_separators,
             false,
-            move |v| edit(&|p| p.split_separators = v.clone()),
-        ));
-    }
+            move |v| {
+                edit(&|p| p.split_separators = v.clone());
+                if let Some(u) = uw.borrow().as_ref() {
+                    u();
+                }
+            },
+        );
+        g.add(&row);
+        set
+    };
     page.add(&g);
 
     // ---- Saving several values ----
@@ -344,6 +356,7 @@ fn open_with(dialog: &adw::PreferencesDialog, w: &Writer, name: &str, start: Pro
             warning.set_visible(!p.multi_value.round_trips(&p.split_separators));
         })
     };
+    *update_warning_slot.borrow_mut() = Some(update_warning.clone());
     update_warning();
     {
         let (edit, cur, uw) = (edit.clone(), cur.clone(), update_warning.clone());
@@ -354,6 +367,8 @@ fn open_with(dialog: &adw::PreferencesDialog, w: &Writer, name: &str, start: Pro
                     p.split_separators.push(sep.clone());
                 }
             });
+            // Show it in the list above, so that list's next change keeps it.
+            set_separators(cur.borrow().split_separators.clone());
             uw();
         });
     }

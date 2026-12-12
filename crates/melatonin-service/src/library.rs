@@ -218,12 +218,19 @@ impl Worker {
                         }
                     });
                 self.reread = before.changed_folders(&current);
+                let mut not_scanned = Vec::new();
                 for r in self.configured_roots() {
-                    self.scan_one(&r);
+                    if !self.scan_one(&r) {
+                        not_scanned.push(r);
+                    }
                 }
                 self.reread.clear();
                 if !self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = self.db.set_state(SPLIT_RULES_KEY, &current);
+                    // Roots that were not read (unplugged, failed) keep their old rules, so they are read
+                    // again once they are back.
+                    let _ = self
+                        .db
+                        .set_state(SPLIT_RULES_KEY, &current.applied_after_scan(&before, &not_scanned));
                 }
                 self.regroup();
                 self.sink.send(Event::ScanFinished);
@@ -347,14 +354,16 @@ impl Worker {
         self.db.roots().ok()?.into_iter().find(|r| &r.path == path)
     }
 
-    fn scan_one(&mut self, root: &PathBuf) {
+    /// Scan one root. Returns whether it was read (false: unavailable, failed or unknown).
+    fn scan_one(&mut self, root: &PathBuf) -> bool {
         self.scanning.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.scan_root_inner(root);
+        let scanned = self.scan_root_inner(root);
         self.scanning.store(false, std::sync::atomic::Ordering::Relaxed);
+        scanned
     }
 
-    fn scan_root_inner(&mut self, root: &PathBuf) {
-        let Some(row) = self.root_row(root) else { return };
+    fn scan_root_inner(&mut self, root: &PathBuf) -> bool {
+        let Some(row) = self.root_row(root) else { return false };
         let opts = self.scan_opts(root);
         let sink = self.sink.clone();
         let mut playlist_dirs = Vec::new();
@@ -385,6 +394,7 @@ impl Worker {
                 dirs: playlist_dirs,
             });
         }
+        scanned
     }
 
     fn on_fs(&mut self, ev: FsChange) {

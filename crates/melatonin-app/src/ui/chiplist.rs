@@ -53,6 +53,20 @@ pub fn row(
     reorderable: bool,
     on_change: impl Fn(Vec<String>) + 'static,
 ) -> adw::PreferencesRow {
+    row_with_setter(title, subtitle, items, reorderable, on_change).0
+}
+
+/// Shows a new list in a chip row without calling its `on_change` (for a change made elsewhere on the page).
+pub type SetItems = Rc<dyn Fn(Vec<String>)>;
+
+/// Like [`row`], plus a function that shows a list changed elsewhere, so the row's next change starts from it.
+pub fn row_with_setter(
+    title: &str,
+    subtitle: &str,
+    items: &[String],
+    reorderable: bool,
+    on_change: impl Fn(Vec<String>) + 'static,
+) -> (adw::PreferencesRow, SetItems) {
     let current = Rc::new(RefCell::new(items.to_vec()));
     let on_change: Rc<dyn Fn(Vec<String>)> = Rc::new(on_change);
     let outer = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -181,7 +195,11 @@ pub fn row(
     let prefs_row = adw::PreferencesRow::new();
     prefs_row.set_activatable(false);
     prefs_row.set_child(Some(&outer));
-    prefs_row
+    let set: SetItems = Rc::new(move |items| {
+        *current.borrow_mut() = items;
+        draw();
+    });
+    (prefs_row, set)
 }
 
 #[cfg(test)]

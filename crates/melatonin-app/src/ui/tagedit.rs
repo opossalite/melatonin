@@ -872,12 +872,7 @@ fn remove_front_cover(ed: &Ed) {
         let Editor { files, session, .. } = &mut *e;
         for p in paths {
             let Some(t) = files.get(&p) else { continue };
-            let front = edit_session::primary_block(t)
-                .and_then(|k| t.block(k))
-                .and_then(|b| b.pictures.iter().position(|x| x.pic_type == 3));
-            if let Some(i) = front {
-                edit_session::remove_picture(session, &p, t, i);
-            }
+            edit_session::remove_front_cover(session, &p, t);
         }
     }
     after_art_change(ed);

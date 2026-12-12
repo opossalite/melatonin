@@ -226,3 +226,6 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Several artists saved to a file | Written as the profile says for the file type: separate values, one joined value, or joined plus a Picard `ARTISTS` list. ID3v2.3 cannot hold separate values, so it joins or (profile `id3v23 = "upgrade"`) becomes v2.4 (edit_session.rs, formats/id3.rs) |
 | Profile sets only some keys | The rest are defaults. The profile editor writes the whole table (profile.rs) |
 | Gapless change between files of different bit depth | Outside bit-perfect mode the filter bin converts to F32LE before the sink, so the sink sees one format (engine.rs; test `gapless_between_bit_depths_keeps_one_output_format`). The reported noise could not be reproduced with generated files |
+| Profile edited in Settings that config.toml also defines | The override table is marked `replace = true` and replaces config.toml's table instead of merging, so removed fields stay removed. A deleted one is marked `deleted = true` (config.rs) |
+| Library offline while the split separators change | Its folders keep the old rules in `split_rules_applied` and are read again when it is back (`SplitRules::applied_after_scan`) |
+| File already has an ARTISTS list (Picard) | Saving artists updates it under every style, and removes it for one artist or none (edit_session.rs) |

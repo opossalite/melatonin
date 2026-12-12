@@ -564,11 +564,19 @@ pub fn copy_sections(src: &Profile, dst: &Profile, sections: &[Section]) -> Prof
 
 impl Profile {
     /// The whole profile as a TOML table, for `[profiles.<name>]` in the override file. The whole table is
-    /// written (not single keys), so what the settings show is what is in effect.
+    /// written (not single keys), so what the settings show is what is in effect. It is marked `replace = true`:
+    /// a table of the same name in config.toml is then ignored instead of merged, so a field or id removed
+    /// in the settings does not come back from there.
     pub fn to_toml_item(&self) -> toml_edit::Item {
         let text = toml::to_string(self).unwrap_or_default();
         let doc = text.parse::<toml_edit::DocumentMut>().unwrap_or_default();
-        toml_edit::Item::Table(doc.into_table())
+        let mut table = doc.into_table();
+        table.insert(crate::config::PROFILE_REPLACE_KEY, toml_edit::value(true));
+        // Put the marker first, where a person reading the file sees it.
+        table.sort_values_by(|a, _, b, _| {
+            (b.get() == crate::config::PROFILE_REPLACE_KEY).cmp(&(a.get() == crate::config::PROFILE_REPLACE_KEY))
+        });
+        toml_edit::Item::Table(table)
     }
 }
 

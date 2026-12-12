@@ -410,7 +410,8 @@ pub fn hover_at(cfg: &SpectrumConfig, frequencies: &[f64], x: f64, y: f64, width
     Some(Hover {
         band,
         frequency,
-        note: note_name(frequency, cfg.pitch_hz, 0),
+        // Named like the bar's label and key column (`note_min + band`), which `transpose` shifts too.
+        note: note_name(frequency, cfg.pitch_hz, cfg.transpose),
         db,
     })
 }
@@ -535,6 +536,21 @@ mod tests {
         assert!(hover_at(&cfg, &f, -1.0, 10.0, width, 100.0).is_none());
         assert!(hover_at(&cfg, &f, width, 10.0, width, 100.0).is_none());
         assert!(hover_at(&cfg, &[], 1.0, 1.0, width, 100.0).is_none());
+    }
+
+    /// Regression: with `transpose`, the readout named the note of the band's frequency, not the bar's label.
+    #[test]
+    fn hover_names_the_bars_own_note_when_transposed() {
+        let cfg = SpectrumConfig {
+            transpose: 2,
+            ..Default::default()
+        };
+        let (f, _) = frequency_table(&cfg, 44100, 8192, 0);
+        let width = f.len() as f64 * 10.0;
+        for band in [0, 12, 57, 69, 100] {
+            let h = hover_at(&cfg, &f, band as f64 * 10.0 + 5.0, 1.0, width, 100.0).unwrap();
+            assert_eq!(h.note, index_name(cfg.note_min + band), "band {band}");
+        }
     }
 
     #[test]
