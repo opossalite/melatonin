@@ -8,7 +8,7 @@
 //! STATUS (2026-12-12): formats (read + write, all six), payload comparison (FLAC, MP3, WavPack,
 //! Ogg, MP4), decoded comparison, FLAC MD5 check, digests, capability matrix and `save_file` /
 //! `save_batch` are implemented and tested on GStreamer-made fixtures. Not built yet: WavPack MD5
-//! check (T2.3), ReplayGain (T6), service wiring (T3.5), UI (T5).
+//! check (T2.3) and UI (T5). The service wiring is `melatonin-service::{tagedit, verify}`.
 
 pub mod capabilities;
 pub mod formats;

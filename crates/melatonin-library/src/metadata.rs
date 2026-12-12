@@ -89,7 +89,26 @@ pub fn read_track_meta(path: &Path, split_separators: &[String]) -> Result<Track
         meta.audio.duration_source = Some(d.source);
     }
     capture_native_tags(path, tagged.file_type(), &mut meta.raw_tags);
+    apply_r128(&mut meta);
     Ok(meta)
+}
+
+/// Opus `R128_*_GAIN`: a signed Q7.8 integer (1/256 dB) relative to −23 LUFS. ReplayGain 2.0 uses
+/// −18 LUFS, so add 5 dB. `"-1280"` → 0.0, `"256"` → 6.0.
+pub fn parse_r128(s: &str) -> Option<f64> {
+    let q: i32 = s.trim().parse().ok()?;
+    let db = f64::from(q) / 256.0 + 5.0;
+    (db.abs() < 100.0).then_some(db)
+}
+
+/// Use the R128 gains only when the file has no `REPLAYGAIN_*` tags. (GStreamer's `opusdec` already
+/// applies the OpusHead output gain, so these are for display and album gain only.)
+fn apply_r128(meta: &mut melatonin_core::model::TrackMeta) {
+    let get = |k: &str| meta.raw_tags.get(k).and_then(|v| v.first()).and_then(|v| parse_r128(v));
+    let (t, a) = (get("R128_TRACK_GAIN"), get("R128_ALBUM_GAIN"));
+    let rg = &mut meta.replaygain;
+    rg.track_gain_db = rg.track_gain_db.or(t);
+    rg.album_gain_db = rg.album_gain_db.or(a);
 }
 
 fn strings(tag: &Tag, key: ItemKey) -> Vec<String> {
@@ -263,6 +282,11 @@ fn capture_native_tags(path: &Path, file_type: FileType, raw: &mut BTreeMap<Stri
                 f.ape().inspect(|t| raw_ape(t, raw));
             }
         }
+        FileType::Mp4 => {
+            if let Ok(f) = lofty::mp4::Mp4File::read_from(&mut r, o) {
+                f.ilst().inspect(|t| raw_mp4(t, raw));
+            }
+        }
         FileType::Ape => {
             if let Ok(f) = lofty::ape::ApeFile::read_from(&mut r, o) {
                 f.ape().inspect(|t| raw_ape(t, raw));
@@ -275,6 +299,32 @@ fn capture_native_tags(path: &Path, file_type: FileType, raw: &mut BTreeMap<Stri
             }
         }
         _ => {}
+    }
+}
+
+/// MP4: fourcc atoms under their four-character id (`©nam`), freeform atoms as
+/// `----:<mean>:<name>`, `trkn`/`disk` as `n/total`.
+fn raw_mp4(tag: &lofty::mp4::Ilst, raw: &mut BTreeMap<String, Vec<String>>) {
+    use lofty::mp4::{AtomData, AtomIdent};
+    for atom in tag {
+        let id = match atom.ident() {
+            AtomIdent::Fourcc(b) => b.iter().map(|&c| char::from(c)).collect::<String>(),
+            AtomIdent::Freeform { mean, name } => format!("----:{mean}:{name}"),
+        };
+        for d in atom.data() {
+            match d {
+                AtomData::UTF8(s) | AtomData::UTF16(s) => push_raw(raw, &id, s),
+                AtomData::Unknown { data, .. } if (id == "trkn" || id == "disk") && data.len() >= 6 => {
+                    let n = u16::from_be_bytes([data[2], data[3]]);
+                    let t = u16::from_be_bytes([data[4], data[5]]);
+                    push_raw(raw, &id, &if t > 0 { format!("{n}/{t}") } else { n.to_string() });
+                }
+                AtomData::Bool(b) => push_raw(raw, &id, if *b { "1" } else { "0" }),
+                AtomData::SignedInteger(i) => push_raw(raw, &id, &i.to_string()),
+                AtomData::UnsignedInteger(i) => push_raw(raw, &id, &i.to_string()),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -379,6 +429,13 @@ pub fn read_embedded_lyrics(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn r128_gains_convert_to_replaygain() {
+        assert_eq!(super::parse_r128("-1280"), Some(0.0));
+        assert_eq!(super::parse_r128("256"), Some(6.0));
+        assert_eq!(super::parse_r128("junk"), None);
+    }
+
     use super::*;
 
     #[test]

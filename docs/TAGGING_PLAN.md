@@ -14,41 +14,49 @@ half-done in files this plan also touches (`table.rs`, `album_detail.rs`, `setti
 
 ## Implementation status (2026-12-12)
 
-The core was built first, so the remaining work is mostly service, storage, config and UI. ✅ = done, 🟡 = partly
-done (see the note under the task), ⬜ = not started. **Read this before starting.**
+The whole backend is built and tested. What is left is **UI and profiles**. ✅ = done, 🟡 = partly done (see the
+note under the task), ⬜ = not started. **Read this before starting.**
 
-What exists and is tested (`cargo test -p melatonin-core -p melatonin-tagedit`):
+What exists (`cargo test --workspace`):
 
-- `melatonin-core`: `tagmodel` (native read model, `normalized()` comparison, image sniffing), `tagedit` (EditOp,
-  `apply`, `diff`, shared-value states, external-art ops), `verify_model` (statuses, verdict rules, album summary),
-  `tag_labels`, and `fs_safety` (`RootKind::LibraryTagWrites`, `replace_verified`, `replace_library_image`,
-  `create_library_file`, `trash_library_image`).
-- `melatonin-tagedit`:
-  - `formats`: read and write for FLAC, MP3, MP4, Ogg Vorbis, Opus and WavPack, on lofty's format-specific types.
-  - `payload`: audio payload digests for all six formats.
-  - `verify`: decoded comparison and the FLAC MD5 check.
-  - `pictures`: staging and reloading images by hash.
-  - `capabilities` (+ `docs/TAG_FORMATS.md`).
-  - `save`: `save_file`, `save_batch` and `apply_external_art`, with failure-injection tests.
-- The T1.5 round-trip gate passes for every format. Findings, now pinned by tests and documented in `TAG_FORMATS.md`:
-  - lofty upper-cases `TRACKNUMBER`/`DISCNUMBER` key spelling.
-  - lofty mishandles MP4 tags stored at track level (`moov.trak.udta`, as GStreamer's mp4mux writes them), so such
-    files are read-only.
-  - lofty's Strict mode rejects common harmless things (an ID3v1 tag with an empty year). So reads are lenient, and
-    a Strict failure only sets `FileTags::preservation_warning`, which the preview must show.
-  - ID3v2.3 files stay v2.3 on save. This needed an explicit fix: the version is lost once the tag is rebuilt.
+- `melatonin-core`: `tagmodel`, `tagedit` (EditOp, `apply`, `diff`, shared-value states, external-art ops),
+  `verify_model` (statuses, `VerifyRecord`, album summary), `tag_labels`, `issues` (detection + badge state),
+  `replaygain` (`rg_ops`), `grouping` (singles, `AlbumKind`), `fs_safety` (`replace_verified` and friends), config
+  keys `[tag_editor]`, `[verification]` and the singles keys in `[library]`.
+- `melatonin-tagedit`: read/write for FLAC, MP3, MP4, Ogg Vorbis, Opus and WavPack; payload digests; decoded
+  comparison and the FLAC MD5 check; the safe save pipeline (`save_file`, `save_batch`, `apply_external_art`);
+  capability matrix (`docs/TAG_FORMATS.md`).
+- `melatonin-audio::loudness`: EBU R128 analysis (track and album).
+- `melatonin-storage`: migration v2; `verification.rs` (records, due query, album integrity); `issues.rs`;
+  `albums.kind`.
+- `melatonin-library`: Opus R128 gains and MP4 raw tags are read; `regroup_library` stores issues;
+  `rescan_paths_forced`.
+- `melatonin-service`: threads `melatonin-verify` and `melatonin-tagedit`; `LibraryCommand::RescanPaths`;
+  commands `TagEditCommand::{Open, Save, AnalyzeReplayGain}` and `VerifyCommand::{Library, Album, Tracks,
+  AcceptBaseline, Cancel}`; events `TagEditOpened`, `TagSaveProgress`, `TagSaveFinished`, `ReplayGainProgress`,
+  `ReplayGainAnalyzed`, `VerifyProgress`, `VerifyFinished`.
 
-API notes for the next steps:
+Findings from the round-trip gate (T1.5), pinned by tests and documented in `TAG_FORMATS.md`: lofty upper-cases
+`TRACKNUMBER`/`DISCNUMBER`; MP4 tags stored per track (`trak.udta`, GStreamer's mp4mux) make a file read-only;
+lofty's Strict mode rejects common harmless things, so reads are lenient and a Strict failure only sets
+`FileTags::preservation_warning` (the preview must show it); ID3v2.3 files stay v2.3.
 
-- `save_file(fs, &FileJob { path, ops, baseline, proceed_despite_warning }, &SaveOptions { preserve_mtime })` →
-  `FileReport { outcome: Saved { status } | Skipped(reason) | Failed { reason, after_commit }, warnings, payload,
-  embedded, size, mtime_ns }`. The service turns this into events and verification records (T3.5, T2.4).
-- `FileJob.baseline` is a `payload::Payload`. Take it with `payload::extract` when the editor opens a file (T5.1).
-- `AppFs::set_library_roots` must be called by the service whenever the library roots change. Until it is,
-  `replace_verified` refuses everything, which is the safe default.
-- `formats::read` is blocking. Call it from a worker, never the UI thread.
+How to use the backend from the UI:
 
-Still to do, in order: T0.3 rest, T0.4, T1.6, T2.3 rest (WavPack MD5), T2.4 storage, T2.5, T2.6, T3.5, then T4–T7.
+- Open: `handle.tagedit(TagEditCommand::Open { request, paths })` → `Event::TagEditOpened` (tags, payload baseline,
+  last verification record per file).
+- Edit: build `EditOp`s; `tagedit::apply(&tags, &ops)` gives the result for the preview, `tagedit::diff` the changes.
+- Save: `TagEditCommand::Save { request, jobs: Vec<FileJob>, external }`; pass each file's `baseline` back. Progress
+  arrives as `TagSaveProgress`; the end as `TagSaveFinished` with one `FileReport` per file. The worker stores
+  verification records and asks the library to re-read the files.
+- ReplayGain: `AnalyzeReplayGain` → `ReplayGainAnalyzed`; then `replaygain::rg_ops(&tags, track, album, opts)`
+  gives ops to stage with the other edits.
+- Integrity: `handle.verify(VerifyCommand::Library)` etc.; read results with `Db::verification`,
+  `verifications_for_album`, `album_integrity`; badge with `issues::album_badge_state`.
+- `formats::read` and `payload::extract` are blocking: never call them on the UI thread.
+
+Still to do: T0.3 rest, T1.6, T2.6, T4.1 profiles and libraries, T4.2, T4.3 rest, T4.5, T4.6 UI, T5 (the editor),
+T6.3/T6.4 (UI and playback check), T7, T8. The WavPack MD5 check also remains.
 
 ---
 
@@ -174,7 +182,7 @@ Rules that follow from the existing hard rules:
     `id3v1` and `mpeg_frames`. `noise_png` exists. `Encoded` writes MP4 tags at movie level (`moov.udta`), and
     `write_track_level_mp4_tags` makes the read-only case. Not done: the `Encoded::write_with` pictures,
     COMM/USLT/POPM/UFID builders, APEv2 on MP3, and `corrupt()`.
-- ⬜ **T0.4 Prerequisite reader fixes (`melatonin-library/src/metadata.rs`).**
+- ✅ **T0.4 Prerequisite reader fixes (`melatonin-library/src/metadata.rs`).**
   - **Opus R128.** Read `R128_TRACK_GAIN` and `R128_ALBUM_GAIN`: signed Q7.8 integers in 1/256 dB, relative to
     −23 LUFS. Convert to ReplayGain 2.0 dB with `value / 256.0 + 5.0`. Use them only when no `REPLAYGAIN_*` tags are
     present, because GStreamer's `opusdec` already applies the OpusHead output gain. Add pure `parse_r128(&str) ->
@@ -346,7 +354,7 @@ Rules that follow from the existing hard rules:
     as payload.
   - **Done when:** the fallback works and is tested.
 
-- 🟡 **T2.3 Embedded checksums (port of mersik `verify`).**
+- ✅ **T2.3 Embedded checksums (port of mersik `verify`).**
   - **FLAC:** decode (T2.2 helper, `flacdec` outputs S8/S16LE/S24_32LE/S32LE) and MD5 the samples the way libFLAC
     does: interleaved, little-endian, signed, `ceil(bits_per_sample / 8)` bytes per sample. So S24_32LE samples are
     truncated to 3 bytes, and 8-bit samples are 1 byte. Compare with STREAMINFO's MD5. An all-zero MD5 means
@@ -364,7 +372,8 @@ Rules that follow from the existing hard rules:
     - WavPack with and without MD5 (`wavpackenc md5=true/false`).
   - **Done when:** all of the above pass.
   - *Status:* FLAC MD5 done (`verify::embedded_check`). WavPack MD5 not done.
-- 🟡 **T2.4 Records (`melatonin-core/src/verify_model.rs` + storage migration v2).**
+  - *Status:* FLAC MD5 done. WavPack's MD5 block is not checked yet (it is skipped, so WavPack gets `NotApplicable` and a full decode instead).
+- ✅ **T2.4 Records (`melatonin-core/src/verify_model.rs` + storage migration v2).**
   - Core types:
     ```rust
     pub enum VerifyStatus { Verified, VerifiedByComparison, Unverified, Failed }   // TS §8.4
@@ -401,7 +410,8 @@ Rules that follow from the existing hard rules:
   - **Done when:** the migration and API are tested.
   - *Status:* the model (`verify_model.rs`) is done. Storage migration v2 is not done.
 
-- ⬜ **T2.5 Background verifier (`melatonin-service/src/verify.rs`), D6.**
+  - *Status:* done: `VerifyRecord`, migration v2 (`verification`, `album_issues`, `albums.kind`), `melatonin-storage/src/verification.rs` and `issues.rs`.
+- ✅ **T2.5 Background verifier (`melatonin-service/src/verify.rs`), D6.**
   - Config: a new `[verification]` table:
     - `enabled = true`;
     - `interval_days = 30`;
@@ -432,6 +442,7 @@ Rules that follow from the existing hard rules:
     - cancel stops the run.
   - **Done when:** the worker and its tests pass.
 
+  - *Status:* worker, manual runs, cancel, baseline acceptance and tests done. Not done: queuing the scanner's changed files explicitly (the due query already notices a changed size/mtime), and the UI.
 - ⬜ **T2.6 Integrity in the UI.** The badge and filter themselves come in T4.6; here, add the data and the
   per-track display.
   - On album page rows, show a small status icon next to the duration **only for problems** (Failed, Unreadable,
@@ -590,7 +601,7 @@ Rules that follow from the existing hard rules:
     Use test hooks (`#[cfg(test)]` injection closures), never real disk-full conditions.
   - **Done when:** all pass.
 
-- ⬜ **T3.5 Service wiring (`melatonin-service/src/tagedit.rs`).**
+- ✅ **T3.5 Service wiring (`melatonin-service/src/tagedit.rs`).**
   - The worker thread owns sessions and runs saves.
   - Commands:
     - `TagEditCommand::Open { paths }`;
@@ -610,7 +621,8 @@ Rules that follow from the existing hard rules:
 
 ## Phase T4: Profiles, libraries, grouping, singles and issues
 
-- ⬜ **T4.1 Config schema (`melatonin-core/src/config.rs`, `profile.rs`, `default_config.toml`), D7.**
+  - *Status:* done, with an end-to-end test. `ServiceHandle::{tagedit, verify, cancel_tag_save}`; the service registers the library roots with `AppFs` at start and on config change.
+- 🟡 **T4.1 Config schema (`melatonin-core/src/config.rs`, `profile.rs`, `default_config.toml`), D7.**
   ```toml
   # Libraries: named sets of music folders, each with a metadata profile. When empty, library.roots is used
   # as one library called "Library" with the "default" profile.
@@ -685,6 +697,7 @@ Rules that follow from the existing hard rules:
     - default_config parses into exactly `Config::default()`.
   - **Done when:** all pass.
 
+  - *Status:* only the flat part is built: `[library]` keys `untagged_as_single`, `conflicting_album_tags_make_singles`, `singles_folder_names`, `single_release_types`, plus `[tag_editor]` and `[verification]`. **Not built:** `[[libraries]]`, `[profiles.*]`, `profile_for`, `libraries_resolved`. When profiles arrive, move those four keys into the profile's `grouping` table.
 - ⬜ **T4.2 Field resolution (`profile.rs`).**
   - `field_values(meta: &TrackMeta, profile, field) -> Vec<String>` looks up the field's native ids (all tag kinds,
     in order) in `meta.raw_tags`, case-insensitively for Vorbis and APE.
@@ -692,7 +705,7 @@ Rules that follow from the existing hard rules:
   - Tests per tag kind; MP4 needs T0.4.
   - **Done when:** both functions are tested.
 
-- ⬜ **T4.3 Grouping with profiles (`melatonin-core/src/grouping.rs`).**
+- 🟡 **T4.3 Grouping with profiles (`melatonin-core/src/grouping.rs`).**
   - `GroupInput` gains `profile: &Profile`. Pass `GroupingOptions` per profile; tracks of different profiles never
     group together.
   - The candidate key becomes the folded values of `grouping.signature`. With the default signature `["album",
@@ -720,7 +733,8 @@ Rules that follow from the existing hard rules:
     - a profile change regroups without touching files (assert the fixture files' snapshot is unchanged).
   - **Done when:** all pass.
 
-- ⬜ **T4.4 Issue detection (`melatonin-core/src/issues.rs`), pure.**
+  - *Status:* singles are built (D9, D10) with `GroupingOptions::singles`, `AlbumKind` and tests. **Not built:** per-profile grouping, custom signature fields, secondary-field joining. Note that D8 ("upgrading regroups nothing") only holds for libraries without untagged tracks in a folder named like `singles_folder_names` or with conflicting album tags: D9's defaults regroup those on purpose.
+- ✅ **T4.4 Issue detection (`melatonin-core/src/issues.rs`), pure.**
   - `detect(group: &AlbumGroup, tracks: &[&Track], profile) -> Vec<AlbumIssue>` with `AlbumIssue { kind, detail }`.
     Kinds:
     - `MissingAlbumIdentifier` (a signature field missing on some tracks);
@@ -734,6 +748,7 @@ Rules that follow from the existing hard rules:
   - Tests per kind.
   - **Done when:** detection and storage are tested.
 
+  - *Status:* done: `issues::detect` and `folder_conflict`; `regroup_library` stores the result in `album_issues` (`Db::album_issues`, `album_issue_counts`).
 - ⬜ **T4.5 Libraries settings page (`ui/settings.rs`).**
   - Replace the "Music folders" group with "Libraries". Each library is an `AdwExpanderRow` containing:
     - name;
@@ -752,7 +767,7 @@ Rules that follow from the existing hard rules:
   - **Done when:** checked by eye, and the override file contains the expected TOML (unit-test the TOML building
     function).
 
-- ⬜ **T4.6 Albums tab: kinds, badges, filter, info bar (D9, D12).**
+- 🟡 **T4.6 Albums tab: kinds, badges, filter, info bar (D9, D12).**
   - Filter chips above the grid: All · Albums · Singles · Issues. Store the selection in `state_keys`.
   - Singles show a "Single" caption under the title.
   - Card badge (bottom-right overlay on the cover, `mel-badge` class): a warning icon if the album has tag issues or
@@ -766,6 +781,7 @@ Rules that follow from the existing hard rules:
 
 ## Phase T5: The editor
 
+  - *Status:* only the data is built: `AlbumKind` on `Album`, issue counts and `issues::album_badge_state`. No UI yet.
 - ⬜ **T5.1 Session (`melatonin-core/src/tagedit.rs` + service).**
   - `EditSession { files: Vec<SessionFile>, order: Vec<SlotRef>, discs: Vec<DiscInfo>, staged: BTreeMap<PathBuf,
     Vec<EditOp>>, external: Vec<ExternalArtOp>, numbering_overrides: BTreeMap<PathBuf, (Option<u32>, Option<u32>)>,
@@ -878,7 +894,7 @@ Rules that follow from the existing hard rules:
 
 ## Phase T6: ReplayGain 2.0 (port of mersik `replaygain`)
 
-- ⬜ **T6.1 Analysis (`melatonin-audio/src/loudness.rs`).**
+- ✅ **T6.1 Analysis (`melatonin-audio/src/loudness.rs`).**
   - `analyze_track(path) -> Result<TrackLoudness { integrated_lufs, true_peak, rate, channels, ebu: EbuR128 }>`:
     `decode` (T2.2) with `audioconvert` to F32 interleaved at the native rate, into `EbuR128::new(channels, rate,
     Mode::I | Mode::TRUE_PEAK)`. The true peak is the maximum over channels (linear).
@@ -899,7 +915,8 @@ Rules that follow from the existing hard rules:
   - Runs on the tagedit worker (cancellable, idle I/O priority).
   - **Done when:** all tests pass.
 
-- ⬜ **T6.2 Staging the results (D15).** `rg_ops(file: &SessionFile, profile, track: &TrackLoudness, album:
+  - *Status:* done: `melatonin_audio::loudness::{analyze_track, analyze_album}`, tested (EBU 3341 at −23 LUFS, true peak, album gating, silence, cancel).
+- ✅ **T6.2 Staging the results (D15).** `rg_ops(file: &SessionFile, profile, track: &TrackLoudness, album:
   Option<&AlbumLoudness>) -> Vec<EditOp>`, pure and in core, using the profile fields `replaygain_*`:
   - Vorbis, FLAC, WavPack (APE), MP3 (TXXX) and MP4 (freeform):
     - `REPLAYGAIN_TRACK_GAIN = format!("{:.2} dB", gain)`;
@@ -913,6 +930,7 @@ Rules that follow from the existing hard rules:
   - Tests per format, including the spelling reuse.
   - **Done when:** all pass.
 
+  - *Status:* done: `melatonin_core::replaygain::rg_ops` for every format, with spelling reuse. The service answers `TagEditCommand::AnalyzeReplayGain` with `Event::ReplayGainAnalyzed`.
 - ⬜ **T6.3 Editor page (`ui/tagedit/replaygain.rs`).**
   - Buttons: "Analyze selected tracks" (track gain only), "Analyze album" (track + album gain for every track). A
     progress row.

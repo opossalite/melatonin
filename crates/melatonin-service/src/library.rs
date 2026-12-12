@@ -13,10 +13,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, select, tick};
 use melatonin_core::config::{Config, expand_tilde};
 use melatonin_core::fs_safety::AppFs;
-use melatonin_core::grouping::GroupingOptions;
 use melatonin_core::paths::AppPaths;
 use melatonin_library::regroup::regroup_library;
-use melatonin_library::scanner::{ScanEvent, ScanOptions, rescan_paths, scan_root};
+use melatonin_library::scanner::{ScanEvent, ScanOptions, rescan_paths, rescan_paths_forced, scan_root};
 use melatonin_library::watch::{FsChange, FsWatcher, WatchError};
 use melatonin_storage::{Db, RootRow};
 
@@ -26,6 +25,9 @@ use crate::{Event, EventSink, PlaylistCommand, ServiceError};
 pub enum LibraryCommand {
     /// Full incremental rescan of every root.
     RescanAll,
+    /// These files were changed by the tag editor: re-read them now, even when their size and
+    /// modification time look unchanged (`preserve_mtime`).
+    RescanPaths(Vec<PathBuf>),
     /// Config changed (roots, exclusions …).
     ConfigChanged(Box<Config>),
     /// A drive was mounted or unmounted (from the desktop's volume monitor): re-check the
@@ -64,6 +66,27 @@ pub fn spawn(
     playlists: Sender<PlaylistCommand>,
     shutdown: Receiver<()>,
 ) -> Result<Sender<LibraryCommand>, ServiceError> {
+    spawn_with(
+        paths,
+        config,
+        fs,
+        sink,
+        playlists,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// [`spawn`], with a flag that is true while a scan runs (the background verifier waits for it).
+pub fn spawn_with(
+    paths: AppPaths,
+    config: Config,
+    fs: AppFs,
+    sink: EventSink,
+    playlists: Sender<PlaylistCommand>,
+    shutdown: Receiver<()>,
+    scanning: Arc<AtomicBool>,
+) -> Result<Sender<LibraryCommand>, ServiceError> {
     let (tx, rx) = crossbeam_channel::unbounded();
     let db = Db::open(&paths.database_file())?;
     std::thread::Builder::new()
@@ -72,6 +95,7 @@ pub fn spawn(
             lower_io_priority();
             let mut w = Worker::new(db, config, sink, playlists);
             w.artwork = Some((fs, paths.artwork_overrides_dir()));
+            w.scanning = scanning;
             w.run(&rx, &shutdown);
         })
         .map_err(|e| ServiceError::Other(e.to_string()))?;
@@ -93,6 +117,7 @@ struct Worker {
     cancel: Arc<AtomicBool>,
     /// Where cover overrides are stored (set by `spawn`).
     artwork: Option<(AppFs, PathBuf)>,
+    scanning: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -113,6 +138,7 @@ impl Worker {
             last_network_poll: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
             artwork: None,
+            scanning: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -169,6 +195,19 @@ impl Worker {
                 self.config = *cfg;
                 if roots_changed {
                     self.handle(LibraryCommand::RescanAll);
+                }
+            }
+            LibraryCommand::RescanPaths(paths) => {
+                for row in self.db.roots().unwrap_or_default() {
+                    let mine: Vec<PathBuf> = paths.iter().filter(|p| p.starts_with(&row.path)).cloned().collect();
+                    if mine.is_empty() {
+                        continue;
+                    }
+                    let opts = ScanOptions::from_config(&self.config.library, &row.path);
+                    match rescan_paths_forced(&mut self.db, &row, &mine, &opts, true) {
+                        Ok(_) => self.schedule_regroup(),
+                        Err(e) => tracing::error!("updating saved files failed: {e}"),
+                    }
                 }
             }
             LibraryCommand::CheckAvailability => self.check_availability(),
@@ -259,6 +298,12 @@ impl Worker {
     }
 
     fn scan_one(&mut self, root: &PathBuf) {
+        self.scanning.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.scan_root_inner(root);
+        self.scanning.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn scan_root_inner(&mut self, root: &PathBuf) {
         let Some(row) = self.root_row(root) else { return };
         let opts = ScanOptions::from_config(&self.config.library, root);
         let sink = self.sink.clone();
@@ -345,9 +390,7 @@ impl Worker {
 
     fn regroup(&mut self) {
         self.regroup_due = None;
-        let opts = GroupingOptions {
-            compilation_artist: self.config.library.compilation_artist.clone(),
-        };
+        let opts = self.config.library.grouping_options();
         match regroup_library(&mut self.db, &opts) {
             Ok(n) => {
                 tracing::info!(albums = n, "library regrouped");

@@ -26,6 +26,8 @@ pub struct Config {
     pub interface: InterfaceConfig,
     pub lyrics: LyricsConfig,
     pub spectrum: SpectrumConfig,
+    pub tag_editor: TagEditorConfig,
+    pub verification: VerificationConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,6 +44,49 @@ pub struct LibraryConfig {
     pub compilation_artist: String,
     pub cover_names: Vec<String>,
     pub cover_extensions: Vec<String>,
+    /// Make every track without an ALBUM tag a single, instead of grouping it with its folder.
+    pub untagged_as_single: bool,
+    /// Untagged tracks in a folder that holds two or more different ALBUM values become singles.
+    pub conflicting_album_tags_make_singles: bool,
+    /// Untagged tracks in a folder with one of these names (case ignored) become singles.
+    pub singles_folder_names: Vec<String>,
+    /// A group whose tracks all have a release type containing one of these is a single.
+    pub single_release_types: Vec<String>,
+}
+
+/// Tag editor settings (docs/TAGGING_PLAN.md D3).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TagEditorConfig {
+    /// Give a saved file its old modification time. Off by default, so other programs notice the change.
+    pub preserve_mtime: bool,
+}
+
+/// Audio integrity checks in the background (docs/TAGGING_PLAN.md D5, D6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VerificationConfig {
+    pub enabled: bool,
+    /// Check each file again after this many days.
+    pub interval_days: u32,
+    /// Also check a file whose size or modification time changed.
+    pub check_changed_files: bool,
+    /// Wait while a library scan runs.
+    pub pause_during_scan: bool,
+    /// Pause between two files, to keep the disk and CPU free.
+    pub delay_between_files_ms: u64,
+}
+
+impl Default for VerificationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_days: 30,
+            check_changed_files: true,
+            pause_during_scan: true,
+            delay_between_files_ms: 200,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -177,6 +222,25 @@ impl Default for LibraryConfig {
                 "gif".into(),
                 "bmp".into(),
             ],
+            untagged_as_single: false,
+            conflicting_album_tags_make_singles: true,
+            singles_folder_names: ["singles", "single", "misc", "loose"].map(String::from).to_vec(),
+            single_release_types: vec!["single".into()],
+        }
+    }
+}
+
+impl LibraryConfig {
+    /// The album grouping rules these settings describe.
+    pub fn grouping_options(&self) -> crate::grouping::GroupingOptions {
+        crate::grouping::GroupingOptions {
+            compilation_artist: self.compilation_artist.clone(),
+            singles: crate::grouping::SinglesRules {
+                untagged_as_single: self.untagged_as_single,
+                conflicting_album_tags_make_singles: self.conflicting_album_tags_make_singles,
+                folder_names: self.singles_folder_names.clone(),
+                release_types: self.single_release_types.clone(),
+            },
         }
     }
 }

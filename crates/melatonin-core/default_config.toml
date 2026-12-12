@@ -40,6 +40,16 @@ compilation_artist = "Various Artists"
 cover_names = ["cover", "folder", "front", "album"]
 # Image extensions, in order of preference. With the defaults, cover.jpg beats cover.png.
 cover_extensions = ["jpg", "jpeg", "png", "webp", "avif", "gif", "bmp"]
+# Singles. A track with no album tag is normally grouped with the other untagged tracks of its folder.
+# It becomes a single (its own entry) when this is true, ...
+untagged_as_single = false
+# ... when its folder holds tracks of two or more different albums, ...
+conflicting_album_tags_make_singles = true
+# ... or when its folder has one of these names (case ignored).
+singles_folder_names = ["singles", "single", "misc", "loose"]
+# A group whose tracks all have a release type (RELEASETYPE, MusicBrainz Album Type) containing one of
+# these is a single, even with several tracks (a single with B-sides).
+single_release_types = ["single"]
 
 [playlists]
 # Where Melatonin keeps its own playlists. "" = ~/.local/share/melatonin/playlists
@@ -143,3 +153,19 @@ bar_delay_ms = 100
 gaps = true
 # Clear the bars and stop redrawing after this much silence, in ms.
 silence_timeout_ms = 3000
+
+[tag_editor]
+# Give a saved file its old modification time. Off: the time changes, so other programs notice the new tags.
+preserve_mtime = false
+
+[verification]
+# Check audio integrity in the background, one file at a time, at idle disk priority.
+enabled = true
+# Check each file again after this many days.
+interval_days = 30
+# Also check a file whose size or modification time changed (this catches other programs damaging audio).
+check_changed_files = true
+# Wait while a library scan is running.
+pause_during_scan = true
+# Pause between two files, in ms.
+delay_between_files_ms = 200

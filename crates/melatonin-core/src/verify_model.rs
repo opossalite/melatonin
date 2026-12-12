@@ -3,10 +3,33 @@
 //! The checks themselves live in `melatonin-tagedit::verify`; this module only defines the results,
 //! how they combine into a status, and the per-album summary. Pure.
 //!
-//! STATUS: types, status rules and album summary done and tested. Storage (migration v2) and the
-//! background verifier are not built yet (T2.4 storage half, T2.5).
+//! STATUS: types, status rules, records and album summary done and tested. Storage is
+//! `melatonin-storage::verification` (migration v2). The background verifier is not built yet (T2.5).
+
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+/// One stored verification result for a file (the `verification` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyRecord {
+    pub path: PathBuf,
+    /// Unix seconds.
+    pub checked_at: i64,
+    pub status: VerifyStatus,
+    pub embedded: EmbeddedCheck,
+    /// `Some(true/false)` when the audio was compared with a baseline or the original.
+    pub comparison: Option<bool>,
+    pub failure: Option<FailureKind>,
+    pub detail: Option<String>,
+    /// SHA-256 of the audio payload: the baseline for later checks (decision D5).
+    pub digest: Option<[u8; 32]>,
+    /// What `digest` is a digest of, e.g. `"payload-sha256-v1"`.
+    pub digest_kind: Option<String>,
+    /// The file's size and mtime when it was checked: a change makes the record stale.
+    pub file_size: u64,
+    pub file_mtime_ns: i64,
+}
 
 /// Result of the format's own checksum (FLAC STREAMINFO MD5, WavPack MD5) against a full decode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -202,6 +202,7 @@ mod tests {
             &mut db,
             &melatonin_core::grouping::GroupingOptions {
                 compilation_artist: "Various Artists".into(),
+                ..Default::default()
             },
         )
         .unwrap();

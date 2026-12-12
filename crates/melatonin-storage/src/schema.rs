@@ -78,4 +78,27 @@ CREATE TABLE state (
     value TEXT NOT NULL
 );
 "#,
+    // v2: audio verification records, album issues (docs/TAGGING_PLAN.md T2.4, T4)
+    r#"
+CREATE TABLE verification (
+    path          BLOB PRIMARY KEY,
+    checked_at    INTEGER NOT NULL,
+    status        TEXT    NOT NULL,
+    embedded      TEXT    NOT NULL,
+    comparison    INTEGER,
+    failure       TEXT,
+    detail        TEXT,
+    digest        BLOB,
+    digest_kind   TEXT,
+    file_size     INTEGER NOT NULL,
+    file_mtime_ns INTEGER NOT NULL
+);
+CREATE TABLE album_issues (
+    album_id TEXT NOT NULL,
+    kind     TEXT NOT NULL,
+    detail   TEXT NOT NULL
+);
+CREATE INDEX album_issues_album ON album_issues(album_id);
+ALTER TABLE albums ADD COLUMN kind TEXT NOT NULL DEFAULT 'album';
+"#,
 ];

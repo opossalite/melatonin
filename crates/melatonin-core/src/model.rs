@@ -117,6 +117,28 @@ pub fn file_stem_lossy(p: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// What kind of release a group is (docs/TAGGING_PLAN.md D9, D10).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlbumKind {
+    #[default]
+    Album,
+    /// One track (or a single with B-sides) that is not part of an album.
+    Single,
+}
+
+impl AlbumKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Album => "album",
+            Self::Single => "single",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        if s == "single" { Self::Single } else { Self::Album }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Album {
     pub id: AlbumId,
@@ -131,6 +153,7 @@ pub struct Album {
     pub is_compilation: bool,
     /// True when every track is unavailable.
     pub unavailable: bool,
+    pub kind: AlbumKind,
 }
 
 /// Where a queued track came from (spec §8). Persisted with each queue entry.

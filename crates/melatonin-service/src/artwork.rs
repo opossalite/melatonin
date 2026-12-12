@@ -280,6 +280,7 @@ mod tests {
             &mut db,
             &GroupingOptions {
                 compilation_artist: "Various Artists".into(),
+                ..Default::default()
             },
         )
         .unwrap();

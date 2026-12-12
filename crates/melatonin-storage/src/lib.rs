@@ -14,12 +14,14 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use melatonin_core::grouping::AlbumGroup;
-use melatonin_core::model::{Album, AlbumId, AlbumSort, SortDirection, Track, TrackId, TrackMeta};
+use melatonin_core::model::{Album, AlbumId, AlbumKind, AlbumSort, SortDirection, Track, TrackId, TrackMeta};
 use rusqlite::{Connection, OptionalExtension, params};
 use rusqlite_migration::{M, Migrations};
 use serde::{Serialize, de::DeserializeOwned};
 
+mod issues;
 mod schema;
+mod verification;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -306,8 +308,8 @@ impl Db {
         {
             let mut ins = tx.prepare_cached(
                 "INSERT INTO albums(id, title, artists_json, year, directory, track_count, disc_count,
-                   duration_ms, is_compilation, unavailable, sort_title, sort_artist, grouping_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                   duration_ms, is_compilation, unavailable, sort_title, sort_artist, grouping_key, kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
             let mut set = tx.prepare_cached("UPDATE tracks SET album_id = ?1, album_pos = ?2 WHERE id = ?3")?;
             for g in groups {
@@ -328,6 +330,7 @@ impl Db {
                     melatonin_core::text::sort_key(&g.title),
                     sort_artist,
                     g.key,
+                    g.kind.as_str(),
                 ])?;
                 for (pos, t) in g.track_ids.iter().enumerate() {
                     set.execute(params![g.id.0, pos as i64, t])?;
@@ -361,7 +364,7 @@ impl Db {
         };
         let sql = format!(
             "SELECT id, title, artists_json, year, directory, track_count, disc_count, duration_ms,
-                    is_compilation, unavailable FROM albums ORDER BY {order}, id"
+                    is_compilation, unavailable, kind FROM albums ORDER BY {order}, id"
         );
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map([], |r| {
@@ -376,6 +379,7 @@ impl Db {
                 r.get::<_, i64>(7)?,
                 r.get::<_, bool>(8)?,
                 r.get::<_, bool>(9)?,
+                r.get::<_, String>(10)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -392,6 +396,7 @@ impl Db {
                 duration_ms: r.7 as u64,
                 is_compilation: r.8,
                 unavailable: r.9,
+                kind: AlbumKind::parse(&r.10),
             });
         }
         Ok(out)
@@ -403,7 +408,7 @@ impl Db {
             .conn
             .query_row(
                 "SELECT id, title, artists_json, year, directory, track_count, disc_count, duration_ms,
-                        is_compilation, unavailable FROM albums WHERE id = ?1",
+                        is_compilation, unavailable, kind FROM albums WHERE id = ?1",
                 [id.as_str()],
                 |r| {
                     Ok((
@@ -417,6 +422,7 @@ impl Db {
                         r.get::<_, i64>(7)?,
                         r.get::<_, bool>(8)?,
                         r.get::<_, bool>(9)?,
+                        r.get::<_, String>(10)?,
                     ))
                 },
             )
@@ -433,6 +439,7 @@ impl Db {
                 duration_ms: r.7 as u64,
                 is_compilation: r.8,
                 unavailable: r.9,
+                kind: AlbumKind::parse(&r.10),
             })
         })
         .transpose()

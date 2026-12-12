@@ -20,13 +20,20 @@
 //!    hold the same (disc, track) slot, they are different copies or editions: split by
 //!    directory. Otherwise the directories are merged (e.g. a disc spread over folders).
 //!
+//! 7. **Singles** (docs/TAGGING_PLAN.md D9, D10). A track with no ALBUM tag becomes a single (its
+//!    own group) when `untagged_as_single` is set, when its folder is named like `singles_folder_names`,
+//!    or when its folder holds tracks with at least two different ALBUM values. Otherwise the folder
+//!    fallback of step 2 applies, as before. A tagged group whose every track has a release type
+//!    containing one of `release_types` ("single") is also a single (a single with B-sides).
+//!
 //! Year differences NEVER split an album (singles released earlier keep their year).
 //! Editions with distinct titles ("Album (Deluxe)") are naturally separate (step 4).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::model::{AlbumId, TrackId, TrackMeta};
+pub use crate::model::AlbumKind;
+use crate::model::{AlbumId, TrackId, TrackMeta, file_stem_lossy};
 use crate::text::{fold, primary_artist};
 
 pub const UNKNOWN_ARTIST: &str = "Unknown Artist";
@@ -38,17 +45,62 @@ pub struct GroupInput<'a> {
     pub meta: &'a TrackMeta,
 }
 
+/// When a track is a single (decisions D9, D10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SinglesRules {
+    /// Every track without an ALBUM tag is a single (`untagged = "single"`).
+    pub untagged_as_single: bool,
+    /// Untagged tracks in a folder that holds two or more different ALBUM values are singles.
+    pub conflicting_album_tags_make_singles: bool,
+    /// Untagged tracks in a folder with one of these names (case and spacing ignored) are singles.
+    pub folder_names: Vec<String>,
+    /// A group whose tracks all have a release type containing one of these is a single.
+    pub release_types: Vec<String>,
+}
+
+impl Default for SinglesRules {
+    fn default() -> Self {
+        Self {
+            untagged_as_single: false,
+            conflicting_album_tags_make_singles: true,
+            folder_names: ["singles", "single", "misc", "loose"].map(String::from).to_vec(),
+            release_types: vec!["single".into()],
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GroupingOptions {
     pub compilation_artist: String,
+    pub singles: SinglesRules,
 }
 
 impl Default for GroupingOptions {
     fn default() -> Self {
         Self {
             compilation_artist: "Various Artists".into(),
+            singles: SinglesRules::default(),
         }
     }
+}
+
+/// Raw tag keys (upper-cased, as stored) that carry a release type.
+const RELEASE_TYPE_KEYS: [&str; 4] = [
+    "RELEASETYPE",
+    "MUSICBRAINZ_ALBUMTYPE",
+    "TXXX:MUSICBRAINZ ALBUM TYPE",
+    "----:COM.APPLE.ITUNES:MUSICBRAINZ ALBUM TYPE",
+];
+
+fn has_release_type(meta: &TrackMeta, wanted: &[String]) -> bool {
+    RELEASE_TYPE_KEYS
+        .iter()
+        .filter_map(|k| meta.raw_tags.get(*k))
+        .flatten()
+        .any(|v| {
+            let v = fold(v);
+            wanted.iter().any(|w| !w.is_empty() && v.contains(&fold(w)))
+        })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +117,7 @@ pub struct AlbumGroup {
     /// Ordered by (disc, track number, title, path).
     pub track_ids: Vec<TrackId>,
     pub disc_count: u32,
+    pub kind: AlbumKind,
 }
 
 /// Returns the directory that represents the album for a track path.
@@ -96,6 +149,8 @@ struct Prepared<'a> {
     artist_key: String,
     display_artists: Vec<String>,
     is_compilation: bool,
+    /// Grouped on its own (step 7).
+    single: bool,
 }
 
 pub fn group_albums(inputs: &[GroupInput<'_>], opts: &GroupingOptions) -> Vec<AlbumGroup> {
@@ -119,13 +174,36 @@ pub fn group_albums(inputs: &[GroupInput<'_>], opts: &GroupingOptions) -> Vec<Al
                 artist_key: String::new(),
                 display_artists: Vec::new(),
                 is_compilation: false,
+                single: false,
             }
         })
         .collect();
 
+    // --- step 7 (decided first): which untagged tracks are singles ---
+    let mut albums_in_dir: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    for p in &prepared {
+        if let Some(t) = &p.title_key {
+            albums_in_dir.entry(p.dir.clone()).or_default().insert(t.clone());
+        }
+    }
+    let rules = &opts.singles;
+    let folder_names: BTreeSet<String> = rules.folder_names.iter().map(|n| fold(n)).collect();
+    for p in &mut prepared {
+        if p.title_key.is_some() {
+            continue;
+        }
+        let in_singles_folder = p
+            .dir
+            .file_name()
+            .is_some_and(|n| folder_names.contains(&fold(&n.to_string_lossy())));
+        let conflicting =
+            rules.conflicting_album_tags_make_singles && albums_in_dir.get(&p.dir).is_some_and(|set| set.len() >= 2);
+        p.single = rules.untagged_as_single || in_singles_folder || conflicting;
+    }
+
     // --- step 3: artists, resolved per (dir, title) bucket ---
     let mut buckets: BTreeMap<(PathBuf, Option<String>), Vec<usize>> = BTreeMap::new();
-    for (i, p) in prepared.iter().enumerate() {
+    for (i, p) in prepared.iter().enumerate().filter(|(_, p)| !p.single) {
         buckets.entry((p.dir.clone(), p.title_key.clone())).or_default().push(i);
     }
     for idxs in buckets.values() {
@@ -136,6 +214,7 @@ pub fn group_albums(inputs: &[GroupInput<'_>], opts: &GroupingOptions) -> Vec<Al
     let mut candidates: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, p) in prepared.iter().enumerate() {
         let key = match &p.title_key {
+            _ if p.single => format!("single:{}", p.input.path.to_string_lossy()),
             Some(t) => format!("t:{t}\u{1e}a:{}", p.artist_key),
             None => format!("dir:{}", p.dir.to_string_lossy()),
         };
@@ -144,7 +223,7 @@ pub fn group_albums(inputs: &[GroupInput<'_>], opts: &GroupingOptions) -> Vec<Al
 
     let mut out = Vec::new();
     for (key, members) in candidates {
-        let folder = key.starts_with("dir:");
+        let folder = key.starts_with("dir:") || key.starts_with("single:");
         let partitions: Vec<(String, Vec<usize>)> = if folder {
             vec![(key, members)]
         } else {
@@ -310,7 +389,41 @@ fn split_by_collision(prepared: &[Prepared<'_>], key: String, members: Vec<usize
         .collect()
 }
 
+fn build_single(prepared: &[Prepared<'_>], key: String, member: usize) -> AlbumGroup {
+    let p = &prepared[member];
+    let meta = p.input.meta;
+    let title = meta
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| file_stem_lossy(p.input.path), str::to_owned);
+    let artists = if !meta.album_artists.is_empty() {
+        meta.album_artists.clone()
+    } else if !meta.artists.is_empty() {
+        meta.artists.clone()
+    } else {
+        vec![UNKNOWN_ARTIST.to_string()]
+    };
+    AlbumGroup {
+        id: AlbumId::from_key(&key),
+        key,
+        title,
+        artists,
+        year: meta.year,
+        directory: p.dir.clone(),
+        is_compilation: false,
+        from_folder: false,
+        track_ids: vec![p.input.track_id],
+        disc_count: 1,
+        kind: AlbumKind::Single,
+    }
+}
+
 fn build_group(prepared: &[Prepared<'_>], key: String, members: &[usize], opts: &GroupingOptions) -> AlbumGroup {
+    if key.starts_with("single:") {
+        return build_single(prepared, key, members[0]);
+    }
     let from_folder = key.starts_with("dir:");
     let title = if from_folder {
         prepared[members[0]]
@@ -382,6 +495,15 @@ fn build_group(prepared: &[Prepared<'_>], key: String, members: &[usize], opts: 
         from_folder,
         track_ids: ordered.iter().map(|&i| prepared[i].input.track_id).collect(),
         disc_count: discs.len() as u32,
+        kind: if !from_folder
+            && members
+                .iter()
+                .all(|&i| has_release_type(prepared[i].input.meta, &opts.singles.release_types))
+        {
+            AlbumKind::Single
+        } else {
+            AlbumKind::Album
+        },
     }
 }
 
@@ -643,5 +765,124 @@ mod tests {
         for no in ["CDs", "Discovery", "Disc", "cd", "Discography"] {
             assert!(!is_disc_folder(no), "{no}");
         }
+    }
+
+    // ---- singles (D9, D10) ----
+
+    fn untagged(path: &'static str, title: &'static str, artist: &'static str) -> T {
+        let _ = title;
+        T {
+            path,
+            artist: vec![artist],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn untagged_tracks_in_a_normal_folder_still_form_the_folder_album() {
+        let g = run(&[untagged("/m/x/1.flac", "a", "A"), untagged("/m/x/2.flac", "b", "A")]);
+        assert_eq!(g.len(), 1);
+        assert!(g[0].from_folder);
+        assert_eq!(g[0].kind, AlbumKind::Album);
+    }
+
+    #[test]
+    fn a_singles_folder_makes_each_untagged_track_a_single() {
+        let g = run(&[
+            untagged("/m/Singles/1.flac", "a", "A"),
+            untagged("/m/Singles/2.flac", "b", "B"),
+        ]);
+        assert_eq!(g.len(), 2);
+        assert!(g.iter().all(|g| g.kind == AlbumKind::Single && g.track_ids.len() == 1));
+        let mut artists: Vec<_> = g.iter().map(|g| g.artists[0].clone()).collect();
+        artists.sort();
+        assert_eq!(artists, ["A", "B"], "no 'Various Artists' guess for singles");
+    }
+
+    #[test]
+    fn conflicting_album_tags_in_a_folder_make_the_untagged_tracks_singles() {
+        let g = run(&[
+            t("/m/mix/1.flac", "One", &["X"], 1),
+            t("/m/mix/2.flac", "Two", &["X"], 1),
+            untagged("/m/mix/3.flac", "loose", "X"),
+        ]);
+        assert_eq!(g.len(), 3);
+        assert_eq!(g.iter().filter(|g| g.kind == AlbumKind::Single).count(), 1);
+
+        // The rule can be turned off: the loose track forms the folder album, as before.
+        let metas: Vec<TrackMeta> = [
+            t("/m/mix/1.flac", "One", &["X"], 1),
+            t("/m/mix/2.flac", "Two", &["X"], 1),
+            untagged("/m/mix/3.flac", "loose", "X"),
+        ]
+        .iter()
+        .map(meta)
+        .collect();
+        let paths: Vec<PathBuf> = (1..=3).map(|i| PathBuf::from(format!("/m/mix/{i}.flac"))).collect();
+        let inputs: Vec<GroupInput> = (0..3)
+            .map(|i| GroupInput {
+                track_id: i as i64,
+                path: &paths[i],
+                meta: &metas[i],
+            })
+            .collect();
+        let mut opts = GroupingOptions::default();
+        opts.singles.conflicting_album_tags_make_singles = false;
+        let g = group_albums(&inputs, &opts);
+        assert!(g.iter().all(|g| g.kind == AlbumKind::Album) && g.len() == 3);
+    }
+
+    #[test]
+    fn untagged_as_single_mode() {
+        let metas = [meta(&untagged("/m/x/1.flac", "a", "A"))];
+        let path = PathBuf::from("/m/x/1.flac");
+        let inputs = [GroupInput {
+            track_id: 0,
+            path: &path,
+            meta: &metas[0],
+        }];
+        let mut opts = GroupingOptions::default();
+        opts.singles.untagged_as_single = true;
+        let g = group_albums(&inputs, &opts);
+        assert_eq!(
+            (g[0].kind, g[0].title.as_str()),
+            (AlbumKind::Single, "1"),
+            "title falls back to the file name"
+        );
+    }
+
+    #[test]
+    fn a_release_type_of_single_makes_a_group_with_b_sides_a_single() {
+        let mut metas: Vec<TrackMeta> = [t("/m/s/1.flac", "Song", &["X"], 1), t("/m/s/2.flac", "Song", &["X"], 2)]
+            .iter()
+            .map(meta)
+            .collect();
+        for m in &mut metas {
+            m.raw_tags.insert("RELEASETYPE".into(), vec!["Single".into()]);
+        }
+        let paths = [PathBuf::from("/m/s/1.flac"), PathBuf::from("/m/s/2.flac")];
+        let inputs: Vec<GroupInput> = (0..2)
+            .map(|i| GroupInput {
+                track_id: i as i64,
+                path: &paths[i],
+                meta: &metas[i],
+            })
+            .collect();
+        let g = group_albums(&inputs, &GroupingOptions::default());
+        assert_eq!(g.len(), 1);
+        assert_eq!((g[0].kind, g[0].track_ids.len()), (AlbumKind::Single, 2));
+        // Only when every track says so.
+        metas[1].raw_tags.clear();
+        let inputs: Vec<GroupInput> = (0..2)
+            .map(|i| GroupInput {
+                track_id: i as i64,
+                path: &paths[i],
+                meta: &metas[i],
+            })
+            .collect();
+        assert_eq!(
+            group_albums(&inputs, &GroupingOptions::default())[0].kind,
+            AlbumKind::Album
+        );
     }
 }

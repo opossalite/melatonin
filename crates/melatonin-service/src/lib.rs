@@ -21,6 +21,8 @@ pub mod library;
 pub mod lyrics;
 pub mod player;
 pub mod playlists;
+pub mod tagedit;
+pub mod verify;
 pub mod waveform;
 
 #[cfg(test)]
@@ -46,6 +48,8 @@ pub use lyrics::{LyricsCommand, LyricsState};
 pub use melatonin_lyrics::{Candidate, FoundLyrics, LyricsSource};
 pub use player::{PlayerCommand, PlayerSnapshot};
 pub use playlists::{PlaylistCommand, PlaylistView};
+pub use tagedit::{OpenedFile, TagEditCommand, TrackAnalysis};
+pub use verify::VerifyCommand;
 pub use waveform::WaveformClient;
 
 /// Everything the UI needs to hear about.
@@ -114,6 +118,48 @@ pub enum Event {
         track: PathBuf,
         sources: Vec<FoundLyrics>,
     },
+    /// Answer to `TagEditCommand::Open`.
+    TagEditOpened {
+        request: u64,
+        files: Vec<OpenedFile>,
+    },
+    /// One file of a save finished (successfully or not).
+    TagSaveProgress {
+        done: usize,
+        total: usize,
+        current: PathBuf,
+    },
+    /// A save finished: one report per file, and one per external artwork operation.
+    TagSaveFinished {
+        request: u64,
+        reports: Vec<melatonin_tagedit::save::FileReport>,
+        art: Vec<melatonin_tagedit::save::ArtReport>,
+    },
+    /// Progress of a ReplayGain analysis (`done` of `total` tracks measured).
+    ReplayGainProgress {
+        done: usize,
+        total: usize,
+    },
+    /// Answer to `TagEditCommand::AnalyzeReplayGain`. Feed the values to
+    /// `melatonin_core::replaygain::rg_ops` to stage them as tag edits.
+    ReplayGainAnalyzed {
+        request: u64,
+        tracks: Vec<TrackAnalysis>,
+        /// Present when an album result was asked for.
+        album: Option<Result<melatonin_core::replaygain::RgValues, String>>,
+        cancelled: bool,
+    },
+    /// Progress of a manual audio check.
+    VerifyProgress {
+        done: usize,
+        total: usize,
+    },
+    /// A run of audio checks ended. `problems` files failed.
+    VerifyFinished {
+        checked: usize,
+        problems: usize,
+        manual: bool,
+    },
     /// Short user-facing message.
     Toast(String),
 }
@@ -141,7 +187,7 @@ pub enum ServiceError {
 }
 
 /// Threads that listen on the shutdown channel (player, library, playlists, lyrics, waveform).
-const SERVICE_THREADS: usize = 5 + artwork::ARTWORK_THREADS;
+const SERVICE_THREADS: usize = 7 + artwork::ARTWORK_THREADS;
 
 /// Handle used by the UI. Cheap to clone.
 #[derive(Clone)]
@@ -150,6 +196,10 @@ pub struct ServiceHandle {
     library_tx: Sender<LibraryCommand>,
     playlists_tx: Sender<PlaylistCommand>,
     lyrics_tx: Sender<LyricsCommand>,
+    verify_tx: Sender<VerifyCommand>,
+    tagedit_tx: Sender<TagEditCommand>,
+    tagedit_cancel: Arc<std::sync::atomic::AtomicBool>,
+    fs: AppFs,
     artwork: ArtworkClient,
     shutdown_tx: Sender<()>,
     /// For the spectrum widget (read on the UI thread every frame; lock-light).
@@ -178,6 +228,18 @@ impl ServiceHandle {
     pub fn lyrics(&self, cmd: LyricsCommand) {
         let _ = self.lyrics_tx.send(cmd);
     }
+    /// Background and manual audio checks (docs/TAGGING_PLAN.md T2.5).
+    pub fn verify(&self, cmd: VerifyCommand) {
+        let _ = self.verify_tx.send(cmd);
+    }
+    /// Open files in the tag editor and save them.
+    pub fn tagedit(&self, cmd: TagEditCommand) {
+        let _ = self.tagedit_tx.send(cmd);
+    }
+    /// Stop a running save after the file it is working on (never in the middle of one).
+    pub fn cancel_tag_save(&self) {
+        self.tagedit_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Remember UI state (see `melatonin_storage::state_keys`); written on the library thread.
     pub fn save_ui_state<T: serde::Serialize>(&self, key: &str, value: &T) {
         if let Ok(value) = serde_json::to_value(value) {
@@ -200,6 +262,9 @@ impl ServiceHandle {
         self.playlists(PlaylistCommand::ConfigChanged(Box::new(config.clone())));
         self.lyrics(LyricsCommand::ConfigChanged(Box::new(config.clone())));
         self.artwork.set_library_config(&config.library);
+        self.verify(VerifyCommand::ConfigChanged(Box::new(config.clone())));
+        self.tagedit(TagEditCommand::ConfigChanged(Box::new(config.clone())));
+        self.fs.set_library_roots(&library_roots(config));
     }
     /// Open a read connection for UI queries (albums list, album tracks).
     /// Each caller keeps its own: connections are not shared between threads.
@@ -212,6 +277,16 @@ impl ServiceHandle {
             let _ = self.shutdown_tx.try_send(());
         }
     }
+}
+
+/// The music folders the tag editor may write in (and nothing else).
+fn library_roots(config: &Config) -> Vec<PathBuf> {
+    config
+        .library
+        .roots
+        .iter()
+        .map(|p| melatonin_core::config::expand_tilde(p))
+        .collect()
 }
 
 /// GStreamer queries are thread-safe, so the UI reads the engine directly.
@@ -232,6 +307,7 @@ pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_ch
     let managed = config.managed_playlists_dir(&paths);
     fs.create_dir_all(&managed)?;
     fs.set_managed_playlist_dirs(std::slice::from_ref(&managed));
+    fs.set_library_roots(&library_roots(&config));
 
     let (ev_tx, ev_rx) = async_channel::unbounded();
     let sink = EventSink(ev_tx);
@@ -300,12 +376,33 @@ pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_ch
     )?;
 
     // ---- library thread ----
-    let library_tx = library::spawn(
+    let scanning = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let library_tx = library::spawn_with(
         paths.clone(),
         config.clone(),
         fs.clone(),
         sink.clone(),
         playlists_tx.clone(),
+        shutdown_rx.clone(),
+        scanning.clone(),
+    )?;
+
+    // ---- audio verification and tag editor threads ----
+    let verify_tx = verify::spawn(
+        paths.clone(),
+        config.clone(),
+        sink.clone(),
+        scanning,
+        shutdown_rx.clone(),
+    )?;
+    let tagedit_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tagedit_tx = tagedit::spawn(
+        paths.clone(),
+        config.clone(),
+        fs.clone(),
+        sink.clone(),
+        library_tx.clone(),
+        tagedit_cancel.clone(),
         shutdown_rx,
     )?;
 
@@ -315,6 +412,10 @@ pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_ch
             library_tx,
             playlists_tx,
             lyrics_tx,
+            verify_tx,
+            tagedit_tx,
+            tagedit_cancel,
+            fs,
             artwork,
             shutdown_tx,
             spectrum_tap,

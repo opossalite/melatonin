@@ -207,6 +207,10 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Backdrop click on a dialog | A capture-phase click on the window closes the visible dialog only if both press and release were outside it |
 | Spectrum colours "classic" | Only the spectrum's own colours change; the seek bar keeps the theme's waveform colours |
 | Saved album corrections / lyrics overrides | Corrections are ignored. Lyrics overrides still load read-only until L.4 |
+| Verifier or tag save blocks scanning or playback | Own threads at idle I/O priority; the verifier waits while a scan runs (`verification.pause_during_scan`) and sleeps `delay_between_files_ms` between files (service/verify.rs) |
+| A file's audio is replaced by another program | The first check stores a payload digest as the baseline; a later mismatch is `AudioChangedSinceBaseline` until the user accepts it (service/verify.rs) |
+| Untagged tracks in a mixed or "singles" folder were one fake album | They become singles; the album gets an explanatory issue (grouping.rs, regroup.rs). Defaults in `[library]` |
+| Saved files look unchanged to the scanner (`preserve_mtime`) | The tag editor asks the library to re-read them with `RescanPaths` (forced) |
 | Tag save corrupts audio or loses tags | Temp copy beside the file; commit only if the re-read tags equal `apply(latest, ops)` and the audio payload is byte-identical; re-checked after the commit (`melatonin-tagedit/src/save.rs`, failure-injection tests) |
 | Tags damaged so that only lenient parsing works | Read leniently; `FileTags::preservation_warning` tells the user what a save will drop (formats/mod.rs) |
 | MP4 tags stored per track (`trak.udta`, GStreamer mp4mux) | lofty would duplicate them on save → file is read-only with a reason (formats/mp4.rs) |

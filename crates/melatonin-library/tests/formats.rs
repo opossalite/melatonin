@@ -84,6 +84,7 @@ fn damaged_and_untagged_files_do_not_break_a_scan() {
         &mut db,
         &GroupingOptions {
             compilation_artist: "Various Artists".into(),
+            ..Default::default()
         },
     )
     .unwrap();

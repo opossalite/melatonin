@@ -88,6 +88,7 @@ fn main() {
             &mut db,
             &GroupingOptions {
                 compilation_artist: "Various Artists".into(),
+                ..Default::default()
             },
         )
         .unwrap();

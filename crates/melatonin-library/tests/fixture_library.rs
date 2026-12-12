@@ -25,6 +25,7 @@ fn scanned() -> (tempfile::TempDir, melatonin_testkit::FixtureLibrary, Db) {
         &mut db,
         &GroupingOptions {
             compilation_artist: "Various Artists".into(),
+            ..Default::default()
         },
     )
     .unwrap();

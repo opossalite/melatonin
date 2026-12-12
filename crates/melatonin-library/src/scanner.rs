@@ -350,6 +350,18 @@ pub fn rescan_paths(
     paths: &[PathBuf],
     opts: &ScanOptions,
 ) -> Result<ScanSummary, DbError> {
+    rescan_paths_forced(db, root, paths, opts, false)
+}
+
+/// [`rescan_paths`], optionally re-reading files whose size and mtime match the stored stamp
+/// (after a tag save that kept the old mtime, the stamp can't tell the file changed).
+pub fn rescan_paths_forced(
+    db: &mut Db,
+    root: &RootRow,
+    paths: &[PathBuf],
+    opts: &ScanOptions,
+    force: bool,
+) -> Result<ScanSummary, DbError> {
     let mut summary = ScanSummary {
         available: true,
         ..Default::default()
@@ -375,7 +387,7 @@ pub fn rescan_paths(
         match std::fs::metadata(p) {
             Ok(m) if m.is_file() && is_audio_file(p) => {
                 let mtime = mtime_ns(&m);
-                if stamps.get(p).is_some_and(|s| s.size == m.len() && s.mtime_ns == mtime) {
+                if !force && stamps.get(p).is_some_and(|s| s.size == m.len() && s.mtime_ns == mtime) {
                     continue;
                 }
                 let meta = read_track_meta(p, &opts.split_separators).unwrap_or_default();

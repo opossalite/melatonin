@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 crossbeam-channel = "0.5.17"
+ebur128 = "0.1.11"
 gstreamer = "0.25.4"
 gstreamer-app = "0.25.2"
 gstreamer-audio = "0.25.4"
