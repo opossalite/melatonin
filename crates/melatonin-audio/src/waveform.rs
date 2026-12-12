@@ -102,10 +102,7 @@ pub fn generate(
         let rate = info.rate().max(1) as u64;
         let Some(pts) = buffer.pts() else { continue };
         let Ok(map) = buffer.map_readable() else { continue };
-        let samples = map
-            .as_slice()
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        let samples = map.as_slice().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c));
         let start = pts.nseconds();
         let n_buckets = peaks.len() as u64;
         for (i, s) in samples.enumerate() {

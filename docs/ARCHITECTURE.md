@@ -171,4 +171,21 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Drag-and-drop reorder while a filter or sort is active | Dragging is refused: the visible order is not the playlist order (playlist_detail.rs `can_reorder`) |
 | Tracks in a playlist that the library does not know | Shown with the playlist's own text (EXTINF or file name); they still play if the file exists |
 | Search while the index is still building (first search, huge library) | A "indexing" message, the page fills in when the index arrives; a stale index is used until the new one is ready |
+| Window narrower than 1000/700 px | Panels are hidden but the user's choice is kept; widening the window brings them back (layout.rs `effective`) |
+| Saved layout from another monitor or edited by hand | Sizes are clamped (`Layout::sanitized`); missing fields use defaults |
+| Config file broken while the app runs | The old settings stay, one toast, the problem is not repeated for every file event (reload.rs) |
+| Symlinked config.toml (dotfiles repo) | The real target's folder is watched too, because editors replace the target file |
+| User picks a cover that is not PNG/JPEG/WebP, or the file vanished | Refused with a toast; the original is only read and never changed (`SetArtwork`) |
+| Same cover image chosen for two albums | Stored once by content hash, both overrides point to it |
+| Files dropped on the queue that are not audio, or are folders | Ignored (folders would need blocking reads on the UI thread) |
+| Lyrics arrive for a track that is no longer current | Ignored by the panel (compared with the current track path) |
+| Typing in any text field (settings, dialogs, lyrics editor) | Global shortcuts (Space, Ctrl/Alt+arrows) are not taken while an editable has focus (`window.rs is_typing`) |
+| Waveform or lyrics arrive before the player's track change | Kept and applied when the snapshot names that track (playbar `last_waveform`, now-playing `early`) |
+| Duplicating a theme under a name that exists | A free name is chosen (`my-theme-2`); nothing is overwritten |
+| Exclusive mode: the sound server will not release the card | Fallback to the default output with a toast; no session bus → open the card anyway |
+| Exclusive mode reopening the same card (settings change) | The existing reservation is reused, never requested from ourselves |
+| Damaged audio files (empty, random bytes, truncated) | Listed with a file-name title, grouped by folder, never modified (`library/tests/formats.rs`) |
+| VBR MP3 without a Xing header | lofty estimates a wrong duration; playback replaces it with GStreamer's (5.6) |
+| Dragged tracks dropped on something that takes text | The payload has a prefix and only allows COPY; playlist folders (MOVE) refuse it |
+| Stop after this track, then the user skips | The flag belonged to the old entry and no longer applies |
 | Hostile online lyrics responses | Timeouts, typed errors, no HTML rendering (plain text only) |

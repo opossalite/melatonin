@@ -111,6 +111,7 @@ impl Default for Model {
                 repeat: RepeatMode::Off,
                 shuffle: false,
                 output_device: String::new(),
+                stop_after_current: false,
             },
             None,
         )
@@ -235,6 +236,7 @@ mod tests {
             repeat: RepeatMode::Queue,
             shuffle: true,
             output_device: "default".into(),
+            stop_after_current: false,
         }
     }
 

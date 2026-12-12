@@ -11,13 +11,14 @@
 //! └──────────────────────────────────────────────────────────────────┘
 //!
 //! STATUS: layout, panel toggles, navigation (history, back/forward, mouse buttons, restore),
-//! the album grid, a first album detail page, the playbar and the spectrum are wired. Views
-//! (playlists, queue, now-playing, search, settings) are TODO. See docs/IMPLEMENTATION_PLAN.md, phase 7.
+//! the album grid, album/playlist/queue/search pages, the now-playing panel, the playbar with
+//! waveform seek bar, layout persistence, live config reload, settings and shortcuts are wired;
+//! views are all built; see docs/IMPLEMENTATION_PLAN.md for what is still open (phase 7.11/7.12, 8.4 tray).
 
 use adw::prelude::*;
 use melatonin_service::{ArtworkTarget, Event, ServiceHandle};
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use melatonin_storage::state_keys;
@@ -37,11 +38,18 @@ pub fn build(
     events: async_channel::Receiver<Event>,
     initial_toasts: Vec<String>,
 ) {
+    let saved_layout: super::layout::Layout = {
+        let db = handle.open_reader().ok();
+        db.and_then(|db| db.state(melatonin_storage::state_keys::LAYOUT).ok().flatten())
+            .unwrap_or_default()
+    };
+    let saved_layout = saved_layout.sanitized();
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Melatonin")
-        .default_width(1400)
-        .default_height(860)
+        .default_width(saved_layout.window_width)
+        .default_height(saved_layout.window_height)
+        .maximized(saved_layout.maximized)
         .build();
     let toasts = adw::ToastOverlay::new();
 
@@ -54,7 +62,7 @@ pub fn build(
     fwd.set_tooltip_text(Some("Forward"));
     let toggle_left = gtk::ToggleButton::builder()
         .icon_name("sidebar-show-symbolic")
-        .active(true)
+        .active(saved_layout.sidebar_visible)
         .tooltip_text("Show navigation")
         .build();
     header.pack_start(&toggle_left);
@@ -69,7 +77,7 @@ pub fn build(
     settings.set_tooltip_text(Some("Settings"));
     let toggle_right = gtk::ToggleButton::builder()
         .icon_name("sidebar-show-right-symbolic")
-        .active(true)
+        .active(saved_layout.now_playing_visible)
         .tooltip_text("Show now playing")
         .build();
     header.pack_end(&settings);
@@ -87,6 +95,14 @@ pub fn build(
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         row.append(&gtk::Image::from_icon_name(icon));
         row.append(&gtk::Label::new(Some(label)));
+        if label == "Queue" {
+            // Tracks dragged here are appended to the queue.
+            let h = handle.clone();
+            row.add_controller(super::dnd::drop_target(move |items| {
+                h.player(melatonin_service::PlayerCommand::AddToQueue(items));
+                true
+            }));
+        }
         sidebar.append(&row);
     }
 
@@ -186,9 +202,8 @@ pub fn build(
         window.add_controller(click);
     }
 
-    let nowplaying = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    nowplaying.add_css_class("mel-nowplaying");
-    nowplaying.append(&placeholder("Now playing"));
+    let now_panel = super::nowplaying::NowPlaying::new(&ctx);
+    let nowplaying = now_panel.widget().clone();
 
     let right_paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -197,7 +212,7 @@ pub fn build(
         .resize_start_child(true)
         .resize_end_child(false)
         .shrink_end_child(false)
-        .position(1000)
+        .position((saved_layout.window_width - saved_layout.sidebar_width - saved_layout.now_playing_width).max(300))
         .build();
     let main_paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -205,22 +220,120 @@ pub fn build(
         .end_child(&right_paned)
         .resize_start_child(false)
         .shrink_start_child(false)
-        .position(240)
+        .position(saved_layout.sidebar_width)
         .build();
     main_paned.set_vexpand(true);
-    toggle_left
-        .bind_property("active", &sidebar, "visible")
-        .sync_create()
-        .build();
-    toggle_right
-        .bind_property("active", &nowplaying, "visible")
-        .sync_create()
-        .build();
-    // TODO(phase 7): persist paned positions + visibility under state_keys::LAYOUT.
+    // Layout: the toggles hold what the user wants, the window width decides what is shown.
+    let layout = Rc::new(RefCell::new(saved_layout.clone()));
+    let apply_layout: Rc<dyn Fn()> = {
+        let (layout, window, sidebar, nowplaying) =
+            (layout.clone(), window.clone(), sidebar.clone(), nowplaying.clone());
+        Rc::new(move || {
+            let (side, now) = layout.borrow().effective(window.width());
+            sidebar.set_visible(side);
+            nowplaying.set_visible(now);
+        })
+    };
+    // Saving is debounced: dragging a divider fires many notifications.
+    let save_layout: Rc<dyn Fn()> = {
+        let pending = Rc::new(std::cell::Cell::new(false));
+        let (layout, window, main_paned, right_paned, handle) = (
+            layout.clone(),
+            window.clone(),
+            main_paned.clone(),
+            right_paned.clone(),
+            handle.clone(),
+        );
+        Rc::new(move || {
+            if pending.replace(true) {
+                return;
+            }
+            let (layout, window, main_paned, right_paned, handle, pending) = (
+                layout.clone(),
+                window.clone(),
+                main_paned.clone(),
+                right_paned.clone(),
+                handle.clone(),
+                pending.clone(),
+            );
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
+                pending.set(false);
+                let mut l = layout.borrow_mut();
+                l.maximized = window.is_maximized();
+                if !l.maximized {
+                    l.window_width = window.width();
+                    l.window_height = window.height();
+                }
+                // Only record widths of panels that are on screen, or a hidden one would save 0.
+                if main_paned.start_child().is_some_and(|w| w.is_visible()) {
+                    l.sidebar_width = main_paned.position();
+                }
+                if right_paned.end_child().is_some_and(|w| w.is_visible()) {
+                    l.now_playing_width = right_paned.width() - right_paned.position();
+                }
+                let snapshot = l.clone().sanitized();
+                drop(l);
+                handle.save_ui_state(melatonin_storage::state_keys::LAYOUT, &snapshot);
+            });
+        })
+    };
+    {
+        let (layout, apply, save) = (layout.clone(), apply_layout.clone(), save_layout.clone());
+        toggle_left.connect_toggled(move |b| {
+            layout.borrow_mut().sidebar_visible = b.is_active();
+            apply();
+            save();
+        });
+    }
+    {
+        let (layout, apply, save) = (layout.clone(), apply_layout.clone(), save_layout.clone());
+        toggle_right.connect_toggled(move |b| {
+            layout.borrow_mut().now_playing_visible = b.is_active();
+            apply();
+            save();
+        });
+    }
+    for paned in [&main_paned, &right_paned] {
+        let save = save_layout.clone();
+        paned.connect_notify_local(Some("position"), move |_, _| save());
+    }
+    {
+        let (apply, save) = (apply_layout.clone(), save_layout.clone());
+        window.connect_default_width_notify(move |_| {
+            apply();
+            save();
+        });
+        let (apply, save) = (apply_layout.clone(), save_layout.clone());
+        window.connect_maximized_notify(move |_| {
+            apply();
+            save();
+        });
+        let (apply, save) = (apply_layout, save_layout);
+        let save_h = save.clone();
+        window.connect_notify_local(Some("default-height"), move |_, _| save_h());
+        // Width changes of a resized (not default-sized) window: check on every size allocation.
+        let w = window.clone();
+        let last = Rc::new(std::cell::Cell::new(0));
+        // The saved width of the now-playing panel is applied once the pane has its real size
+        // (a maximised window is wider than the saved, unmaximised width).
+        let (rp, np_width, placed) = (right_paned.clone(), saved_layout.now_playing_width, Cell::new(false));
+        window.add_tick_callback(move |_, _| {
+            if !placed.get() && rp.width() > 0 {
+                placed.set(true);
+                rp.set_position((rp.width() - np_width).max(300));
+            }
+            let now = w.width();
+            if now != last.replace(now) {
+                apply();
+                save();
+            }
+            gtk::glib::ControlFlow::Continue
+        });
+    }
 
     // ---- bottom ----
     let spectrum = Spectrum::new(state.clone(), handle.clone());
-    let playbar = Playbar::new(handle.clone());
+    let playbar = Playbar::new(&ctx, state.clone());
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.append(&header);
@@ -230,6 +343,32 @@ pub fn build(
     toasts.set_child(Some(&root));
     window.set_content(Some(&toasts));
 
+    // ---- live settings: reload on file changes, settings window, Ctrl+O / Ctrl+, / Ctrl+Q ----
+    let toast_fn: Rc<dyn Fn(&str)> = {
+        let toasts = toasts.clone();
+        Rc::new(move |t: &str| toasts.add_toast(adw::Toast::new(t)))
+    };
+    let reloader = super::reload::Reloader::new(state.clone(), handle.clone(), toast_fn.clone(), {
+        let (state, spectrum, playbar) = (state.clone(), spectrum.clone(), playbar.clone());
+        Rc::new(move || {
+            spectrum.apply_config(&state);
+            playbar.render_devices();
+        })
+    });
+    let monitors = reloader.watch();
+    {
+        let (ctx, state, reloader, toast, win) = (
+            ctx.clone(),
+            state.clone(),
+            reloader.clone(),
+            toast_fn.clone(),
+            window.clone(),
+        );
+        settings.connect_clicked(move |_| {
+            super::settings::show(&ctx, state.clone(), reloader.clone(), toast.clone(), &win)
+        });
+    }
+
     // ---- keyboard shortcuts (spec §15) ----
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -237,16 +376,35 @@ pub fn build(
         let handle = handle.clone();
         let search = search.clone();
         let router = router.clone();
+        let (ctx, state, reloader, toast, win, app) = (
+            ctx.clone(),
+            state.clone(),
+            reloader.clone(),
+            toast_fn.clone(),
+            window.clone(),
+            app.clone(),
+        );
         keys.connect_key_pressed(move |_, key, _, mods| {
             use gtk::gdk::{Key, ModifierType};
             let ctrl = mods.contains(ModifierType::CONTROL_MASK);
             let in_text = search.has_focus() || search.focus_child().is_some();
+            // Any text field (search, settings, dialogs, the lyrics editor) keeps its keys.
+            let typing = in_text || is_typing(&win);
+            let alt = mods.contains(ModifierType::ALT_MASK);
             match (key, ctrl) {
-                (Key::space, false) if !in_text => handle.player(melatonin_service::PlayerCommand::TogglePlayPause),
-                (Key::Left, false) if mods.contains(ModifierType::ALT_MASK) => router.back(),
-                (Key::Right, false) if mods.contains(ModifierType::ALT_MASK) => router.forward(),
-                (Key::Left, true) => handle.player(melatonin_service::PlayerCommand::Previous),
-                (Key::Right, true) => handle.player(melatonin_service::PlayerCommand::Next),
+                (Key::space, false) if !typing => handle.player(melatonin_service::PlayerCommand::TogglePlayPause),
+                (Key::Left, false) if alt && !typing => router.back(),
+                (Key::Right, false) if alt && !typing => router.forward(),
+                (Key::Left, true) if !typing => handle.player(melatonin_service::PlayerCommand::Previous),
+                (Key::Right, true) if !typing => handle.player(melatonin_service::PlayerCommand::Next),
+                (Key::comma, true) => super::settings::show(&ctx, state.clone(), reloader.clone(), toast.clone(), &win),
+                (Key::o, true) => {
+                    super::settings::add_folder_dialog(state.clone(), reloader.clone(), toast.clone(), win.upcast_ref())
+                }
+                (Key::q, true) => {
+                    ctx.handle.shutdown();
+                    app.quit();
+                }
                 (Key::f, true) => {
                     search.grab_focus();
                 }
@@ -279,6 +437,10 @@ pub fn build(
         });
     }
 
+    // The file monitors stop when dropped: tie them to the window.
+    window.connect_destroy(move |_| {
+        let _alive = &monitors;
+    });
     for t in initial_toasts {
         toasts.add_toast(adw::Toast::new(&t));
     }
@@ -297,13 +459,16 @@ pub fn build(
     }
 
     // ---- event dispatch ----
+    let (notify_app, notify_window) = (app.clone(), window.clone());
     gtk::glib::spawn_future_local(async move {
         let artwork = handle.artwork().clone();
         let mut last_entry = None;
+        let mut last_notified = None;
         let _volumes = volumes; // keeps the monitor (and its signal handlers) alive with the window
         while let Ok(ev) = events.recv().await {
             mpris.on_event(&ev);
             ctx.dispatch(&ev);
+            now_panel.on_event(&ev);
             match ev {
                 Event::Player(snap) => {
                     // Cover for the desktop's media controls (and later the now-playing panel).
@@ -314,8 +479,23 @@ pub fn build(
                             artwork.request(ArtworkTarget::Track(e.path.clone()), 384);
                         }
                     }
-                    playbar.update(&snap)
+                    // Notify once per track, when it is actually playing (the change itself
+                    // usually arrives while the new track is still loading).
+                    if let Some(e) = &snap.current
+                        && snap.state == melatonin_audio::PlayState::Playing
+                        && last_notified != Some(e.id)
+                    {
+                        last_notified = Some(e.id);
+                        if state.borrow().config.interface.notifications && !notify_window.is_active() {
+                            let (title, artists) = ctx.track_text(&e.path);
+                            let n = gtk::gio::Notification::new(&title);
+                            n.set_body(Some(&artists));
+                            notify_app.send_notification(Some("track-changed"), &n);
+                        }
+                    }
+                    playbar.on_event(&Event::Player(snap))
                 }
+                ev @ (Event::Waveform { .. } | Event::Devices(_)) => playbar.on_event(&ev),
                 Event::PlaylistRenamed { old, new } => router.follow_rename(&old, &new),
                 Event::Toast(t) => toasts.add_toast(adw::Toast::new(&t)),
                 Event::ScanProgress { seen, .. } => tracing::debug!(seen, "scanning"),
@@ -327,10 +507,16 @@ pub fn build(
     window.present();
 }
 
-fn placeholder(title: &str) -> gtk::Widget {
-    adw::StatusPage::builder()
-        .title(title)
-        .description("Not implemented yet")
-        .build()
-        .upcast()
+/// True when keyboard focus is in something that takes text (an entry, a text view, a spin
+/// button), so that global shortcuts must not take its keys.
+fn is_typing(window: &adw::ApplicationWindow) -> bool {
+    let mut w = gtk::prelude::GtkWindowExt::focus(window);
+    for _ in 0..4 {
+        let Some(x) = w else { return false };
+        if x.is::<gtk::Editable>() || x.is::<gtk::TextView>() {
+            return true;
+        }
+        w = x.parent();
+    }
+    false
 }

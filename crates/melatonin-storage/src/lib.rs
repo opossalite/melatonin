@@ -239,7 +239,7 @@ impl Db {
         Ok(())
     }
 
-    fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<(TrackId, Vec<u8>, String, Option<String>, bool)> {
+    fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRow> {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
     }
 
@@ -602,6 +602,9 @@ impl Db {
         }))
     }
 }
+
+/// (id, path bytes, metadata JSON, album id, available) as read by `row_to_track`.
+type TrackRow = (TrackId, Vec<u8>, String, Option<String>, bool);
 
 /// Well-known keys for [`Db::set_state`].
 pub mod state_keys {

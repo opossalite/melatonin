@@ -54,6 +54,9 @@ pub enum PlayerCommand {
     Clear,
     SetOutputDevice(String),
     SetPreviousRestartSecs(f64),
+    /// Stop when the current track ends instead of continuing (true), or cancel that (false).
+    /// It applies to the entry playing now only: moving to another track cancels it.
+    StopAfterCurrent(bool),
     /// Playback settings changed (ReplayGain, bit-perfect, exclusive, restart threshold).
     /// Applied live: the engine rebuilds its chain and resumes at the same position.
     ConfigChanged(Box<melatonin_core::config::PlaybackConfig>),
@@ -71,6 +74,8 @@ pub struct PlayerSnapshot {
     pub repeat: RepeatMode,
     pub shuffle: bool,
     pub output_device: String,
+    /// "Stop after this track" is set for the current entry.
+    pub stop_after_current: bool,
 }
 
 pub struct Player {
@@ -82,6 +87,8 @@ pub struct Player {
     duration_ms: Option<u64>,
     /// Entry registered with the engine for gapless continuation.
     pending_next: Option<EntryId>,
+    /// "Stop after this track": the entry after which playback stops.
+    stop_after: Option<EntryId>,
     /// Set by `load_current`; the next TrackStarted for this path is that load, not a transition.
     awaiting_load: Option<PathBuf>,
     /// Restored position to apply on the first play after launch.
@@ -118,6 +125,7 @@ impl Player {
             state: PlayState::Stopped,
             duration_ms: None,
             pending_next: None,
+            stop_after: None,
             awaiting_load: None,
             restore_position_ms,
             loaded: false,
@@ -169,6 +177,7 @@ impl Player {
             repeat: self.queue.repeat(),
             shuffle: self.queue.is_shuffled(),
             output_device: self.engine.current_device(),
+            stop_after_current: self.stops_after_current(),
         }
     }
 
@@ -196,11 +205,18 @@ impl Player {
             .and_then(|t| t.meta.audio.duration_ms)
     }
 
+    fn stops_after_current(&self) -> bool {
+        self.stop_after.is_some() && self.stop_after == self.queue.current().map(|e| e.id)
+    }
+
     fn sync_next(&mut self) {
-        let next = self
-            .queue
-            .peek_next(Advance::Automatic)
-            .and_then(|i| self.queue.entries().get(i));
+        let next = if self.stops_after_current() {
+            None // nothing is queued in the engine, so it reaches the end of stream and stops
+        } else {
+            self.queue
+                .peek_next(Advance::Automatic)
+                .and_then(|i| self.queue.entries().get(i))
+        };
         self.pending_next = next.map(|e| e.id);
         self.engine.set_next(next.map(|e| e.path.clone()));
         if let Some(w) = &self.waveforms {
@@ -271,6 +287,11 @@ impl Player {
                 }
             }
             Pause => self.engine.pause(),
+            StopAfterCurrent(on) => {
+                self.stop_after = if on { self.queue.current().map(|e| e.id) } else { None };
+                self.sync_next();
+                self.emit_player();
+            }
             Stop => {
                 self.engine.stop();
                 self.loaded = false;
@@ -387,6 +408,16 @@ impl Player {
             EngineEvent::EndOfStream => {
                 self.loaded = false;
                 self.save_position(0);
+                if self.stops_after_current() {
+                    // Stop here, with the next entry ready for the next Play.
+                    self.stop_after = None;
+                    self.engine.stop();
+                    if self.queue.advance(Advance::Automatic).is_some() {
+                        self.emit_queue();
+                    }
+                    self.emit_player();
+                    return;
+                }
                 // Normally the engine continues gaplessly into `pending_next` and never
                 // reaches EOS while the queue has more. It does when `about-to-finish` fired
                 // before the next file was registered (very short tracks, or a queue edit
@@ -619,6 +650,26 @@ mod tests {
         h.pump(10, |h| h.titles.len() >= 3);
         assert_eq!(h.titles, ["a", "b", "c"]);
         assert_eq!(h.player.snapshot().current_index, Some(2));
+    }
+
+    #[test]
+    fn stop_after_current_stops_and_keeps_the_next_track_ready() {
+        let mut h = Harness::new();
+        let items = vec![h.track("a", 0.5), h.track("b", 0.4), h.track("c", 0.4)];
+        h.player.handle(PlayerCommand::Play { items, start: 0 });
+        h.player.handle(PlayerCommand::StopAfterCurrent(true));
+        assert!(h.player.snapshot().stop_after_current);
+        h.pump(4, |h| h.player.snapshot().current_index == Some(1));
+        h.pump(1, |_| false); // a stray gapless start would show up here
+        assert_eq!(h.titles, ["a"]);
+        let snap = h.player.snapshot();
+        assert_eq!(snap.current_index, Some(1), "the next track is ready");
+        assert!(!snap.stop_after_current, "the flag is used once");
+        assert_ne!(snap.state, PlayState::Playing);
+        // Play continues with b, and the flag does not come back.
+        h.player.handle(PlayerCommand::Resume);
+        h.pump(10, |h| h.titles.len() >= 3);
+        assert_eq!(h.titles, ["a", "b", "c"]);
     }
 
     #[test]

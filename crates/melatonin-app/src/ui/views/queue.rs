@@ -3,6 +3,7 @@
 //! the selected entries, "Clear" empties the queue.
 
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -14,6 +15,26 @@ use super::table::{Table, TableOpts, TableRow};
 use crate::ui::ctx::Ctx;
 use crate::ui::nav::Route;
 use crate::ui::router::Page;
+
+/// Queue entries for files dropped on the queue: audio files only, each attached to its album
+/// when the library knows it (so the Source column can link to it), else `Loose`. Folders are
+/// ignored: reading them would block the UI.
+fn dropped_items(
+    paths: &[PathBuf],
+    album_of: impl Fn(&Path) -> Option<(melatonin_core::model::AlbumId, String)>,
+) -> Vec<(PathBuf, PlaybackSource)> {
+    paths
+        .iter()
+        .filter(|p| melatonin_library::metadata::is_audio_file(p))
+        .map(|p| {
+            let source = match album_of(p) {
+                Some((id, title)) => PlaybackSource::Album { id, title },
+                None => PlaybackSource::Loose,
+            };
+            (p.clone(), source)
+        })
+        .collect()
+}
 
 pub fn build(ctx: &Ctx) -> Page {
     let table = Table::new(
@@ -71,8 +92,23 @@ pub fn build(ctx: &Ctx) -> Page {
         let ctx = ctx.clone();
         clear.connect_clicked(move |_| ctx.handle.player(PlayerCommand::Clear));
     }
+    let stop_after = gtk::ToggleButton::builder()
+        .label("Stop after this track")
+        .tooltip_text("Stop when the playing track ends")
+        .css_classes(["flat"])
+        .build();
+    let syncing = Rc::new(std::cell::Cell::new(false));
+    {
+        let (ctx, syncing) = (ctx.clone(), syncing.clone());
+        stop_after.connect_toggled(move |b| {
+            if !syncing.get() {
+                ctx.handle.player(PlayerCommand::StopAfterCurrent(b.is_active()));
+            }
+        });
+    }
     bar.append(&title);
     bar.append(&count);
+    bar.append(&stop_after);
     bar.append(&clear);
 
     let empty = adw::StatusPage::builder()
@@ -118,9 +154,16 @@ pub fn build(ctx: &Ctx) -> Page {
     {
         let weak = stack.downgrade();
         let refresh = refresh.clone();
+        let (stop_after, syncing) = (stop_after.clone(), syncing.clone());
         ctx.subscribe(move |ev| {
             if weak.upgrade().is_none() {
                 return false;
+            }
+            if let Event::Player(snap) = ev {
+                syncing.set(true);
+                stop_after.set_active(snap.stop_after_current);
+                stop_after.set_sensitive(snap.current.is_some());
+                syncing.set(false);
             }
             if matches!(ev, Event::Queue { .. } | Event::Player(_)) {
                 refresh();
@@ -130,6 +173,28 @@ pub fn build(ctx: &Ctx) -> Page {
     }
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    // Audio files dropped from a file manager are appended (they are only read, never moved).
+    {
+        let ctx = ctx.clone();
+        let drop = gtk::DropTarget::new(gtk::gdk::FileList::static_type(), gtk::gdk::DragAction::COPY);
+        drop.connect_drop(move |_, value, _, _| {
+            let Ok(list) = value.get::<gtk::gdk::FileList>() else {
+                return false;
+            };
+            let paths: Vec<PathBuf> = list.files().iter().filter_map(|f| f.path()).collect();
+            let items = dropped_items(&paths, |p| {
+                let t = ctx.db.track_by_path(p).ok().flatten()?;
+                let album = ctx.db.album(&t.album_id?).ok().flatten()?;
+                Some((album.id, album.title))
+            });
+            if items.is_empty() {
+                return false;
+            }
+            ctx.handle.player(PlayerCommand::AddToQueue(items));
+            true
+        });
+        root.add_controller(drop);
+    }
     root.append(&bar);
     root.append(&stack);
     Page {
@@ -155,5 +220,27 @@ fn row(i: usize, e: &QueueEntry) -> TableRow {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use melatonin_core::model::AlbumId;
+
+    #[test]
+    fn dropped_files_keep_only_audio_and_link_known_albums() {
+        let known = PathBuf::from("/m/a/01.flac");
+        let paths = vec![
+            known.clone(),
+            PathBuf::from("/x/notes.txt"),
+            PathBuf::from("/x/loose.MP3"),
+            PathBuf::from("/x/folder"),
+        ];
+        let id = AlbumId("abc".into());
+        let items = dropped_items(&paths, |p| (p == known).then(|| (id.clone(), "Album".to_string())));
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[0].1, PlaybackSource::Album { title, .. } if title == "Album"));
+        assert_eq!(items[1], (PathBuf::from("/x/loose.MP3"), PlaybackSource::Loose));
     }
 }

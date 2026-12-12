@@ -31,6 +31,8 @@ pub struct ScanOptions {
     pub split_separators: Vec<String>,
     /// Other configured roots. Nested roots are skipped so each file belongs to exactly one root.
     pub other_roots: Vec<PathBuf>,
+    /// Threads reading tags; 0 means [`READ_THREADS`]. Only the benchmark changes it.
+    pub read_threads: usize,
 }
 
 impl ScanOptions {
@@ -51,6 +53,7 @@ impl ScanOptions {
                 .map(|p| melatonin_core::config::expand_tilde(p))
                 .filter(|p| p != this_root)
                 .collect(),
+            read_threads: 0,
         }
     }
 }
@@ -132,8 +135,8 @@ pub fn is_network_fs(path: &Path) -> bool {
     const AFS: i64 = 0x5346_414F;
     match statfs(path) {
         Ok(s) => {
-            let t = s.f_type as i64;
-            t == NFS_SUPER_MAGIC as i64 || [SMB, SMB2, CIFS, FUSE, CEPH, V9FS, AFS].contains(&t)
+            let t = s.f_type;
+            t == NFS_SUPER_MAGIC || [SMB, SMB2, CIFS, FUSE, CEPH, V9FS, AFS].contains(&t)
         }
         Err(_) => false,
     }
@@ -263,13 +266,14 @@ pub fn scan_root(
 /// overlap I/O latency (a clear win on SSD/network shares); more only adds seeks on an HDD.
 const READ_THREADS: usize = 4;
 
-/// Read the tags of `paths` with up to [`READ_THREADS`] threads, keeping the order.
-fn read_many(paths: &[&Path], separators: &[String]) -> Vec<Result<TrackMeta, String>> {
+/// Read the tags of `paths` with up to `threads` threads, keeping the order.
+fn read_many(paths: &[&Path], separators: &[String], threads: usize) -> Vec<Result<TrackMeta, String>> {
+    let threads = if threads == 0 { READ_THREADS } else { threads };
     let one = |p: &Path| read_track_meta(p, separators).map_err(|e| e.to_string());
     if paths.len() < 8 {
         return paths.iter().map(|p| one(p)).collect();
     }
-    let chunk = paths.len().div_ceil(READ_THREADS);
+    let chunk = paths.len().div_ceil(threads);
     std::thread::scope(|scope| {
         let workers: Vec<_> = paths
             .chunks(chunk)
@@ -296,7 +300,7 @@ fn flush_pending(
         return Ok(());
     }
     let paths: Vec<&Path> = pending.iter().map(|(p, ..)| p.as_path()).collect();
-    let metas = read_many(&paths, &opts.split_separators);
+    let metas = read_many(&paths, &opts.split_separators, opts.read_threads);
     let mut batch = Vec::with_capacity(pending.len());
     for ((path, size, mtime_ns), meta) in pending.drain(..).zip(metas) {
         let meta = meta.unwrap_or_else(|e| {

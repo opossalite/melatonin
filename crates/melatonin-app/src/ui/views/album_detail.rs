@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 use melatonin_core::model::{Album, AlbumId, PlaybackSource, Track};
-use melatonin_service::{ArtworkTarget, Event, PlayerCommand};
+use melatonin_service::{ArtworkTarget, Event, LibraryCommand, PlayerCommand};
 
 use crate::ui::artwork;
 use crate::ui::ctx::{Ctx, fmt_clock, fmt_total};
@@ -48,7 +48,7 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
     page.set_margin_bottom(24);
     page.set_margin_start(24);
     page.set_margin_end(24);
-    page.append(&header(ctx, &album, tracks.len(), &sep, items.clone()));
+    page.append(&header(ctx, &album, &tracks, &sep, items.clone()));
 
     // ---- track list ----
     let list = gtk::ListBox::new();
@@ -83,6 +83,8 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
             row_target.push(Some(play_index));
             play_index += 1;
             attach_menu(&row, ctx, (t.path.clone(), source.clone()));
+            let item = (t.path.clone(), source.clone());
+            row.add_controller(crate::ui::dnd::drag_source(move || vec![item.clone()]));
         } else {
             row_target.push(None);
         }
@@ -142,11 +144,12 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
 fn header(
     ctx: &Ctx,
     album: &Album,
-    track_count: usize,
+    tracks: &[Track],
     sep: &str,
     items: Rc<Vec<(PathBuf, PlaybackSource)>>,
 ) -> gtk::Box {
     let h = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+    let track_count = tracks.len();
     let art = artwork::new_art(HEADER_ART);
     artwork::show(
         &ctx.art,
@@ -203,12 +206,60 @@ fn header(
     open.add_css_class("flat");
     let add_all = gtk::Button::with_label("Add album to playlist…");
     add_all.add_css_class("flat");
+    let set_cover = gtk::Button::with_label("Choose cover image…");
+    set_cover.add_css_class("flat");
+    let reset_cover = gtk::Button::with_label("Use the automatic cover");
+    reset_cover.add_css_class("flat");
     let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
     menu.append(&open);
     menu.append(&add_all);
+    menu.append(&set_cover);
+    menu.append(&reset_cover);
+    let split = gtk::Button::with_label("Split album…");
+    let merge = gtk::Button::with_label("Merge with another album…");
+    let undo = gtk::Button::with_label("Undo my corrections");
+    for b in [&split, &merge, &undo] {
+        b.add_css_class("flat");
+        menu.append(b);
+    }
     let pop = gtk::Popover::new();
     pop.set_child(Some(&menu));
     more.set_popover(Some(&pop));
+    split.set_sensitive(tracks.len() > 1);
+    {
+        let (ctx, id, tracks, pop) = (ctx.clone(), album.id.clone(), tracks.to_vec(), pop.clone());
+        split.connect_clicked(move |b| {
+            pop.popdown();
+            super::corrections::split_dialog(&ctx, b, &id, &tracks);
+        });
+    }
+    {
+        let (ctx, album2, first, pop) = (
+            ctx.clone(),
+            album.clone(),
+            tracks.first().map(|t| t.path.clone()),
+            pop.clone(),
+        );
+        merge.connect_clicked(move |b| {
+            pop.popdown();
+            super::corrections::merge_dialog(&ctx, b, &album2, first.clone());
+        });
+    }
+    {
+        let (ctx, id, pop) = (ctx.clone(), album.id.clone(), pop.clone());
+        undo.connect_clicked(move |b| {
+            pop.popdown();
+            let (ctx, id) = (ctx.clone(), id.clone());
+            dialogs::confirm(
+                b,
+                "Undo the corrections of this album?",
+                "Splits and merges that involve this album are removed and the album is grouped automatically again.",
+                "Undo",
+                false,
+                move || ctx.handle.library(LibraryCommand::ResetAlbum { album: id.clone() }),
+            );
+        });
+    }
     for b in [&play, &shuffle] {
         actions.append(b);
     }
@@ -233,7 +284,7 @@ fn header(
             ctx.handle.player(PlayerCommand::SetShuffle(true));
             ctx.handle.player(PlayerCommand::Play {
                 items: items.to_vec(),
-                start: 0,
+                start: gtk::glib::random_int_range(0, items.len().max(1) as i32) as usize,
             });
         });
     }
@@ -242,6 +293,55 @@ fn header(
         add_all.connect_clicked(move |b| {
             pop.popdown();
             dialogs::pick_playlist(&ctx, b, items.iter().map(|(p, _)| p.clone()).collect());
+        });
+    }
+    {
+        let (ctx, id, art, pop) = (ctx.clone(), album.id.clone(), art.clone(), pop.clone());
+        let change = move |image: Option<PathBuf>| {
+            let target = ArtworkTarget::Album(id.clone());
+            ctx.handle.library(LibraryCommand::SetArtwork {
+                kind: "album".into(),
+                key: id.as_str().to_string(),
+                image,
+            });
+            // The service answers with LibraryChanged once the new cover is stored.
+            let (ctx2, art2) = (ctx.clone(), art.clone());
+            ctx.subscribe(move |ev| {
+                if matches!(ev, Event::LibraryChanged) {
+                    ctx2.art.clear();
+                    artwork::show(&ctx2.art, &art2, target.clone(), HEADER_ART as u32);
+                    return false;
+                }
+                art2.root().is_some()
+            });
+        };
+        let change = Rc::new(change);
+        let c = change.clone();
+        reset_cover.connect_clicked({
+            let pop = pop.clone();
+            move |_| {
+                pop.popdown();
+                c(None);
+            }
+        });
+        set_cover.connect_clicked(move |b| {
+            pop.popdown();
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("Images"));
+            for m in ["image/png", "image/jpeg", "image/webp"] {
+                filter.add_mime_type(m);
+            }
+            let chooser = gtk::FileDialog::builder()
+                .title("Choose a cover image")
+                .default_filter(&filter)
+                .build();
+            let window = b.root().and_downcast::<gtk::Window>();
+            let change = change.clone();
+            chooser.open(window.as_ref(), gtk::gio::Cancellable::NONE, move |res| {
+                if let Ok(f) = res {
+                    change(f.path());
+                }
+            });
         });
     }
     {

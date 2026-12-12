@@ -39,6 +39,7 @@ fn snapshot(state: PlayState, with_track: bool) -> PlayerSnapshot {
         repeat: RepeatMode::Queue,
         shuffle: true,
         output_device: "default".into(),
+        stop_after_current: false,
     }
 }
 

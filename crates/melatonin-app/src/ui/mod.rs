@@ -15,13 +15,19 @@
 mod artwork;
 mod ctx;
 mod dialogs;
+mod dnd;
+mod layout;
 mod mpris;
 mod nav;
+mod nowplaying;
 mod playbar;
+mod reload;
 mod router;
 mod search;
+mod settings;
 mod spectrum;
 mod views;
+mod waveform;
 mod window;
 
 use std::cell::RefCell;

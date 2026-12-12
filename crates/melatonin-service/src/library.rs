@@ -5,7 +5,7 @@
 //! (spec §5). TODO(phase 3): lower this thread's I/O priority to "idle" (ioprio_set
 //! via the `ioprio` crate) so a scan on the same HDD never starves the decoder.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -41,6 +41,14 @@ pub enum LibraryCommand {
     /// Remember a piece of UI state (sort order, layout, navigation history) under one of
     /// `state_keys`. The UI thread must not write to the database, so it asks us to.
     SetUiState { key: String, value: serde_json::Value },
+    /// Use `image` as the cover of an album (`kind` "album", key = album id) or playlist
+    /// (`kind` "playlist", key = path). The image is COPIED into Melatonin's own folder; the
+    /// original is only read. `None` goes back to the automatic cover.
+    SetArtwork {
+        kind: String,
+        key: String,
+        image: Option<PathBuf>,
+    },
 }
 
 const REGROUP_DEBOUNCE: Duration = Duration::from_millis(800);
@@ -58,7 +66,7 @@ fn lower_io_priority() {
 pub fn spawn(
     paths: AppPaths,
     config: Config,
-    _fs: AppFs,
+    fs: AppFs,
     sink: EventSink,
     playlists: Sender<PlaylistCommand>,
     shutdown: Receiver<()>,
@@ -70,6 +78,7 @@ pub fn spawn(
         .spawn(move || {
             lower_io_priority();
             let mut w = Worker::new(db, config, sink, playlists);
+            w.artwork = Some((fs, paths.artwork_overrides_dir()));
             w.run(&rx, &shutdown);
         })
         .map_err(|e| ServiceError::Other(e.to_string()))?;
@@ -89,6 +98,8 @@ struct Worker {
     regroup_due: Option<Instant>,
     last_network_poll: Instant,
     cancel: Arc<AtomicBool>,
+    /// Where cover overrides are stored (set by `spawn`).
+    artwork: Option<(AppFs, PathBuf)>,
 }
 
 impl Worker {
@@ -108,6 +119,7 @@ impl Worker {
             regroup_due: None,
             last_network_poll: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
+            artwork: None,
         }
     }
 
@@ -172,6 +184,10 @@ impl Worker {
                     tracing::warn!(key, "saving UI state failed: {e}");
                 }
             }
+            LibraryCommand::SetArtwork { kind, key, image } => match self.set_artwork(&kind, &key, image.as_deref()) {
+                Ok(()) => self.sink.send(Event::LibraryChanged),
+                Err(e) => self.sink.send(Event::Toast(format!("Could not change the cover: {e}"))),
+            },
             LibraryCommand::MergeAlbums { albums } => {
                 let r = regroup::merge_albums(&mut self.db, &albums);
                 self.finish_correction(r.map(|_| ()), "save the album correction");
@@ -185,6 +201,39 @@ impl Worker {
                 self.finish_correction(r, "reset the album correction");
             }
         }
+    }
+
+    fn set_artwork(&mut self, kind: &str, key: &str, image: Option<&Path>) -> Result<(), String> {
+        if !["album", "playlist"].contains(&kind) {
+            return Err(format!("unknown cover target `{kind}`"));
+        }
+        let stored = match image {
+            None => None,
+            Some(src) => {
+                const MAX_BYTES: u64 = 50 * 1024 * 1024;
+                if std::fs::metadata(src).map_err(|e| e.to_string())?.len() > MAX_BYTES {
+                    return Err("the image is larger than 50 MB".into());
+                }
+                let ext = src
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .filter(|e| ["png", "jpg", "jpeg", "webp"].contains(&e.as_str()))
+                    .ok_or("only PNG, JPEG and WebP images can be used")?;
+                let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
+                let (fs, dir) = self.artwork.as_ref().ok_or("covers cannot be stored right now")?;
+                let dst = dir.join(format!(
+                    "{kind}-{}.{ext}",
+                    &melatonin_core::m3u::content_hash(&bytes)[..16]
+                ));
+                fs.create_dir_all(dir).map_err(|e| e.to_string())?;
+                fs.write_atomic(&dst, &bytes).map_err(|e| e.to_string())?;
+                Some(dst)
+            }
+        };
+        self.db
+            .set_artwork_override(kind, key, stored.as_deref())
+            .map_err(|e| e.to_string())
     }
 
     fn finish_correction(&mut self, result: Result<(), melatonin_storage::DbError>, what: &str) {
@@ -356,6 +405,50 @@ mod tests {
         let row = w.db.roots().unwrap().remove(0);
         let tracks = w.db.scan_stamps(row.id).unwrap().len();
         (row.available, tracks)
+    }
+
+    /// A chosen cover is copied into the app's folder (the original is untouched) and can be
+    /// reset; other image types and missing files are refused with a message.
+    #[test]
+    fn a_chosen_cover_is_copied_and_can_be_reset() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("music");
+        TinyFlac::new().tag("TITLE", "a").write(&root.join("a.flac"));
+        let (mut w, events) = worker(&root);
+        let paths = AppPaths::rooted_at(t.path());
+        let fs = AppFs::new(&paths);
+        w.artwork = Some((fs, paths.artwork_overrides_dir()));
+        let picked = t.path().join("my cover.png");
+        melatonin_testkit::write_file(&picked, &melatonin_testkit::solid_png(300, 300, [9, 9, 9]));
+        let before = std::fs::read(&picked).unwrap();
+
+        w.handle(LibraryCommand::SetArtwork {
+            kind: "album".into(),
+            key: "x".into(),
+            image: Some(picked.clone()),
+        });
+        let stored = w.db.artwork_override("album", "x").unwrap().unwrap();
+        assert!(stored.starts_with(paths.artwork_overrides_dir()) && stored.is_file());
+        assert_eq!(std::fs::read(&picked).unwrap(), before, "the chosen file is only read");
+
+        w.handle(LibraryCommand::SetArtwork {
+            kind: "album".into(),
+            key: "x".into(),
+            image: None,
+        });
+        assert!(w.db.artwork_override("album", "x").unwrap().is_none());
+
+        let text = t.path().join("notes.txt");
+        melatonin_testkit::write_file(&text, b"hi");
+        w.handle(LibraryCommand::SetArtwork {
+            kind: "album".into(),
+            key: "x".into(),
+            image: Some(text),
+        });
+        assert!(w.db.artwork_override("album", "x").unwrap().is_none());
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, Event::Toast(m) if m.contains("PNG")))
+        );
     }
 
     /// Unplugging a drive marks its root unavailable without deleting tracks; plugging it back

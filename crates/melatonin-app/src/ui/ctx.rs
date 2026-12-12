@@ -39,6 +39,14 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    /// Title and artists of a file for display: from the library, else the file name.
+    pub fn track_text(&self, path: &std::path::Path) -> (String, String) {
+        match self.db.track_by_path(path).ok().flatten() {
+            Some(t) => (t.display_title(), t.meta.artists.join(&self.artist_separator())),
+            None => (melatonin_core::model::file_stem_lossy(path), String::new()),
+        }
+    }
+
     pub fn new(handle: ServiceHandle, state: Shared, db: Db) -> Self {
         Ctx {
             art: ArtworkCache::new(handle.artwork().clone()),

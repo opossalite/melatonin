@@ -314,6 +314,16 @@ fn node_card(ctx: &Ctx, n: &PlaylistNode, index: usize) -> gtk::FlowBoxChild {
     if managed {
         attach_actions(ctx, &child, n);
         attach_drag_and_drop(ctx, &child, n);
+        if n.kind == NodeKind::Playlist {
+            let (ctx, original) = (ctx.clone(), n.path.clone());
+            child.add_controller(crate::ui::dnd::drop_target(move |items| {
+                ctx.handle.playlists(PlaylistCommand::Append {
+                    original: original.clone(),
+                    paths: items.into_iter().map(|(p, _)| p).collect(),
+                });
+                true
+            }));
+        }
     }
     child
 }

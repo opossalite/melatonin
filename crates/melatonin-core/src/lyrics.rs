@@ -42,6 +42,25 @@ impl Lyrics {
         idx.checked_sub(1)
     }
 
+    /// Text for the editor: `[mm:ss.xx]line` for synced lyrics, one line per line otherwise.
+    /// `parse_lrc(&l.to_lrc())` gives the lyrics back (to centisecond precision).
+    pub fn to_lrc(&self) -> String {
+        self.lines
+            .iter()
+            .map(|l| match (self.synced, l.time_ms) {
+                (true, Some(t)) => format!(
+                    "[{:02}:{:02}.{:02}]{}",
+                    t / 60_000,
+                    t / 1000 % 60,
+                    t % 1000 / 10,
+                    l.text
+                ),
+                _ => l.text.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn from_plain(text: &str) -> Self {
         Lyrics {
             synced: false,
@@ -179,5 +198,15 @@ mod tests {
         assert!(!l.synced);
         assert_eq!(l.lines.len(), 2);
         assert_eq!(l.active_line(1000), None);
+    }
+
+    #[test]
+    fn to_lrc_round_trips() {
+        let l = parse_lrc("[00:01.50]one\n[01:02.03]two\n");
+        assert_eq!(l.to_lrc(), "[00:01.50]one\n[01:02.03]two");
+        assert_eq!(parse_lrc(&l.to_lrc()), l);
+        let plain = Lyrics::from_plain("a\nb");
+        assert_eq!(plain.to_lrc(), "a\nb");
+        assert_eq!(parse_lrc(&plain.to_lrc()), plain);
     }
 }

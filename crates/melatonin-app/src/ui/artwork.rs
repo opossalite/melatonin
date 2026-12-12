@@ -7,7 +7,7 @@
 //! forgotten when the library changes (a cover may have appeared).
 //!
 //! Known gap: a cover that changes on disk is only picked up after a restart (textures are keyed
-//! by target, not by source file).
+//! by target, not by source file). Covers the user sets from the app clear the cache (`clear`).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -92,6 +92,14 @@ impl ArtworkCache {
                 (target, _) => self.0.client.request(target, key.1),
             }
         }
+    }
+
+    /// Drop every cached texture: a cover was changed on purpose, and it is also shown for
+    /// each of the album's tracks and in playlist mosaics, which this cache cannot map back.
+    pub fn clear(&self) {
+        let mut st = self.0.state.borrow_mut();
+        st.textures.clear();
+        st.order.clear();
     }
 
     /// Feed every service event through here.

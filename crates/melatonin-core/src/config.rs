@@ -17,7 +17,7 @@ use crate::paths::AppPaths;
 
 pub const DEFAULT_CONFIG_TOML: &str = include_str!("../default_config.toml");
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub library: LibraryConfig,
@@ -132,19 +132,6 @@ pub struct SpectrumConfig {
     pub bar_delay_ms: u32,
     pub gaps: bool,
     pub silence_timeout_ms: u32,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            library: LibraryConfig::default(),
-            playlists: PlaylistsConfig::default(),
-            playback: PlaybackConfig::default(),
-            interface: InterfaceConfig::default(),
-            lyrics: LyricsConfig::default(),
-            spectrum: SpectrumConfig::default(),
-        }
-    }
 }
 
 impl Default for LibraryConfig {

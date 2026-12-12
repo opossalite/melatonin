@@ -6,6 +6,7 @@
 
 pub mod devices;
 pub mod engine;
+pub mod reserve;
 pub mod spectrum;
 pub mod tap;
 pub mod waveform;

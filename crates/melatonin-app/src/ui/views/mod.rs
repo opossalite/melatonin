@@ -2,6 +2,7 @@
 
 pub mod album_detail;
 pub mod albums;
+pub mod corrections;
 pub mod listing;
 pub mod playlist_detail;
 pub mod playlists;

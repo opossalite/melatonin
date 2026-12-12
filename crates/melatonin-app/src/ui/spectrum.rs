@@ -15,6 +15,7 @@ use melatonin_service::ServiceHandle;
 
 use super::Shared;
 
+#[derive(Clone)]
 pub struct Spectrum {
     area: gtk::DrawingArea,
 }
@@ -131,6 +132,13 @@ impl Spectrum {
         area.connect_resize(move |_, _, _| inner2.borrow_mut().analyzer = None);
 
         Self { area }
+    }
+
+    /// Re-read the settings that were only applied once at construction.
+    pub fn apply_config(&self, state: &Shared) {
+        let i = &state.borrow().config.interface;
+        self.area.set_visible(i.show_spectrum);
+        self.area.set_content_height(i.spectrum_height as i32);
     }
 
     pub fn widget(&self) -> &gtk::DrawingArea {

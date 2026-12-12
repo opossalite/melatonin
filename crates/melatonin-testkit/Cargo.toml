@@ -8,6 +8,7 @@ description = "Test support: builds tagged audio files and a fixture music libra
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+gstreamer = "0.25.4"
 
 [lints]
 workspace = true

@@ -1,10 +1,13 @@
 //! GStreamer playback engine (spec §12). Decision record: docs/AUDIO.md.
 //!
 //! Pipeline: `playbin` (video/text/vis disabled) with
-//! * `audio-filter` = [rgvolume ! rglimiter !] tee ─┬─► (to playsink / audio-sink)
-//!                                                  └─► queue(leaky) ! audioconvert ! F32 ! appsink → SpectrumTap
-//! * `audio-sink`   = element created from the chosen `GstDevice` (pipewiresink,
-//!   alsasink hw:… for exclusive, …) or the default sink.
+//!
+//! ```text
+//! audio-filter = [rgvolume ! rglimiter !] tee ─┬─► (to playsink / audio-sink)
+//!                                              └─► queue(leaky) ! audioconvert ! F32 ! appsink → SpectrumTap
+//! audio-sink   = element created from the chosen GstDevice (pipewiresink,
+//!                alsasink hw:… for exclusive, …) or the default sink
+//! ```
 //!
 //! Gapless: the controller keeps the NEXT file registered with [`Engine::set_next`]. On
 //! playbin's `about-to-finish` (streaming thread) the engine sets it as the new `uri`.
@@ -112,6 +115,8 @@ struct Inner {
     events: Sender<EngineEvent>,
     shutdown: AtomicBool,
     sink_override: Option<String>,
+    /// The sound card held for exclusive mode (card number, reservation).
+    reservation: Mutex<Option<(String, crate::reserve::Reservation)>>,
 }
 
 pub struct Engine {
@@ -155,6 +160,7 @@ impl Engine {
             events,
             shutdown: AtomicBool::new(false),
             sink_override,
+            reservation: Mutex::new(None),
         });
         inner.configure_pipeline()?;
 
@@ -474,9 +480,18 @@ impl Inner {
             } else {
                 self.watcher.lock().as_ref().map(|w| w.devices()).unwrap_or_default()
             };
-            if let Some((_, dev)) = candidates.iter().find(|(d, _)| d.id == wanted) {
+            if let Some((info, dev)) = candidates.iter().find(|(d, _)| d.id == wanted) {
+                if s.exclusive
+                    && let Err(reason) = self.reserve_card(&wanted, &info.name)
+                {
+                    self.fallback(&wanted, &reason);
+                    return self.default_sink();
+                }
                 match dev.create_element(None) {
                     Ok(e) => {
+                        if !s.exclusive {
+                            *self.reservation.lock() = None;
+                        }
                         tune_sink(&e);
                         return Ok(e);
                     }
@@ -488,6 +503,38 @@ impl Inner {
         } else if s.exclusive {
             tracing::warn!("exclusive mode needs a specific hardware device; using the default output");
         }
+        self.default_sink()
+    }
+
+    /// Take the card for exclusive mode (spec §12): ask the sound server to let go of it. Keeps
+    /// the reservation when the same card is reopened (settings change), so we never ask
+    /// ourselves. A missing session bus is not a reason to refuse.
+    fn reserve_card(&self, device_id: &str, device_name: &str) -> Result<(), String> {
+        let Some(card) = crate::reserve::card_of(device_id) else {
+            return Ok(());
+        };
+        let mut held = self.reservation.lock();
+        if held.as_ref().is_some_and(|(c, _)| *c == card) {
+            return Ok(());
+        }
+        *held = None;
+        match crate::reserve::reserve(&card, device_name) {
+            Ok(r) => {
+                tracing::info!(card, "sound card reserved for exclusive playback");
+                *held = Some((card, r));
+                Ok(())
+            }
+            Err(e @ crate::reserve::ReserveError::InUse) => Err(e.to_string()),
+            Err(e) => {
+                tracing::warn!(card, "could not reserve the sound card, opening it anyway: {e}");
+                Ok(())
+            }
+        }
+    }
+
+    /// The system's output. Leaving exclusive mode hands the card back to the sound server.
+    fn default_sink(&self) -> Result<gst::Element, EngineError> {
+        *self.reservation.lock() = None;
         let sink = make("pipewiresink")
             .or_else(|_| make("pulsesink"))
             .or_else(|_| make("autoaudiosink"))?;
@@ -664,8 +711,10 @@ fn push_to_tap(tap: &SpectrumTap, sample: &gst::Sample) {
     let Ok(map) = buffer.map_readable() else { return };
     let floats: Vec<f32> = map
         .as_slice()
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_ne_bytes(*c))
         .collect();
     tap.push(&floats, info.channels() as usize, info.rate(), running.nseconds());
 }

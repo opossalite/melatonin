@@ -29,7 +29,8 @@ pub fn read_m3u(path: &Path) -> std::io::Result<(M3uPlaylist, Vec<u8>)> {
 /// Parse a PLS file (import only).
 pub fn parse_pls(text: &str) -> M3uPlaylist {
     use std::collections::BTreeMap;
-    let mut files: BTreeMap<u32, (Option<String>, Option<String>, Option<i64>)> = BTreeMap::new();
+    type Entry = (Option<String>, Option<String>, Option<i64>);
+    let mut files: BTreeMap<u32, Entry> = BTreeMap::new();
     for line in text.lines().map(str::trim) {
         let Some((k, v)) = line.split_once('=') else { continue };
         let k = k.trim().to_ascii_lowercase();

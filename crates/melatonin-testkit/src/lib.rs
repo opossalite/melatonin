@@ -390,3 +390,102 @@ pub fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (u64, u64)> {
     walk(dir, dir, &mut out);
     out
 }
+
+/// Real audio files in the common formats, encoded by GStreamer with tags (title, artist,
+/// album, track number). Used to check that tag reading works beyond FLAC and MP3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoded {
+    Mp3,
+    Vorbis,
+    Opus,
+    Aac,
+    Alac,
+    WavPack,
+    Flac,
+}
+
+impl Encoded {
+    pub const ALL: [Encoded; 7] = [
+        Encoded::Mp3,
+        Encoded::Vorbis,
+        Encoded::Opus,
+        Encoded::Aac,
+        Encoded::Alac,
+        Encoded::WavPack,
+        Encoded::Flac,
+    ];
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Encoded::Mp3 => "mp3",
+            Encoded::Vorbis => "ogg",
+            Encoded::Opus => "opus",
+            Encoded::Aac | Encoded::Alac => "m4a",
+            Encoded::WavPack => "wv",
+            Encoded::Flac => "flac",
+        }
+    }
+
+    fn chain(self) -> (&'static str, u32, &'static str, &'static [&'static str]) {
+        // (raw format, rate, encoder ! muxer, elements needed)
+        match self {
+            Encoded::Mp3 => (
+                "S16LE",
+                44100,
+                "lamemp3enc ! xingmux ! id3v2mux",
+                &["lamemp3enc", "xingmux", "id3v2mux"],
+            ),
+            Encoded::Vorbis => ("F32LE", 44100, "vorbisenc ! oggmux", &["vorbisenc", "oggmux"]),
+            Encoded::Opus => ("S16LE", 48000, "opusenc ! oggmux", &["opusenc", "oggmux"]),
+            Encoded::Aac => ("F32LE", 44100, "avenc_aac ! mp4mux", &["avenc_aac", "mp4mux"]),
+            Encoded::Alac => ("S16LE", 44100, "avenc_alac ! mp4mux", &["avenc_alac", "mp4mux"]),
+            Encoded::WavPack => ("S16LE", 44100, "wavpackenc ! apev2mux", &["wavpackenc", "apev2mux"]),
+            Encoded::Flac => ("S16LE", 44100, "flacenc", &["flacenc"]),
+        }
+    }
+
+    /// Write `secs` seconds of a sine with these tags. `Ok(false)` when an encoder is not
+    /// installed (the caller skips the format).
+    pub fn write(self, path: &Path, secs: f64, tags: &[(&str, &str)]) -> Result<bool, String> {
+        use gstreamer as gst;
+        use gstreamer::prelude::*;
+        gst::init().map_err(|e| e.to_string())?;
+        let (raw, rate, chain, needs) = self.chain();
+        if needs.iter().any(|e| gst::ElementFactory::find(e).is_none()) {
+            return Ok(false);
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let tags: Vec<String> = tags
+            .iter()
+            .map(|(k, v)| {
+                if v.chars().all(|c| c.is_ascii_digit()) {
+                    format!("{k}=(uint){v}") // numeric tags (track-number) must not be strings
+                } else {
+                    format!("{k}=\\\"{}\\\"", v.replace('"', ""))
+                }
+            })
+            .collect();
+        let buffers = (secs * f64::from(rate) / 1024.0).ceil() as u32;
+        let desc = format!(
+            "audiotestsrc num-buffers={buffers} samplesperbuffer=1024 ! audio/x-raw,format={raw},rate={rate},channels=2 \
+             ! taginject tags=\"{}\" ! {chain} ! filesink location=\"{}\"",
+            tags.join(","),
+            path.display()
+        );
+        let pipeline = gst::parse::launch(&desc).map_err(|e| e.to_string())?;
+        pipeline.set_state(gst::State::Playing).map_err(|e| e.to_string())?;
+        let bus = pipeline.bus().ok_or("no bus")?;
+        let msg = bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(20),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        let _ = pipeline.set_state(gst::State::Null);
+        match msg.as_ref().map(|m| m.view()) {
+            Some(gst::MessageView::Eos(_)) => Ok(true),
+            Some(gst::MessageView::Error(e)) => Err(e.error().to_string()),
+            _ => Err("encoding timed out".into()),
+        }
+    }
+}

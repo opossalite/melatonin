@@ -312,6 +312,11 @@ pub fn path_to_file_uri(p: &Path) -> String {
     s
 }
 
+/// Content fingerprint used to detect external modification of playlists (not crypto).
+pub fn content_hash(bytes: &[u8]) -> String {
+    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,9 +416,4 @@ mod tests {
         };
         assert_eq!(parse(&serialize(&pl)).entries.len(), 1);
     }
-}
-
-/// Content fingerprint used to detect external modification of playlists (not crypto).
-pub fn content_hash(bytes: &[u8]) -> String {
-    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(bytes))
 }

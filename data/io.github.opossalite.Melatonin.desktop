@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Melatonin
+GenericName=Music Player
+Comment=Play your local music collection
+Exec=melatonin
+Icon=io.github.opossalite.Melatonin
+Terminal=false
+Categories=AudioVideo;Audio;Player;Music;GTK;
+Keywords=music;player;audio;library;lyrics;spectrum;
+StartupNotify=true
+StartupWMClass=io.github.opossalite.Melatonin
+MimeType=audio/flac;audio/mpeg;audio/ogg;audio/x-vorbis+ogg;audio/opus;audio/mp4;audio/x-wav;audio/x-wavpack;audio/x-m4a;

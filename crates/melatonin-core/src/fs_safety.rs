@@ -76,14 +76,14 @@ struct AllowedRoot {
 /// Proof that the user explicitly asked for an external playlist to be overwritten.
 /// Construct it ONLY in direct response to a user action (e.g. "Copy changes to original").
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct UserAuthorization {
-    _private: (),
     pub action: &'static str,
 }
 
 impl UserAuthorization {
     pub fn user_requested(action: &'static str) -> Self {
-        Self { _private: (), action }
+        Self { action }
     }
 }
 
@@ -366,7 +366,7 @@ mod tests {
         let music = t.path().join("music");
         let pl = music.join("Playlists");
         std::fs::create_dir_all(&pl).unwrap();
-        fs.set_managed_playlist_dirs(&[pl.clone()]);
+        fs.set_managed_playlist_dirs(std::slice::from_ref(&pl));
         fs.write_atomic(&pl.join("a.m3u8"), b"#EXTM3U\n").unwrap();
         assert!(fs.write_atomic(&pl.join("cover.jpg"), b"x").is_err());
         assert!(fs.write_atomic(&pl.join("song.flac"), b"x").is_err());

@@ -20,6 +20,16 @@ cargo build --release
 ./target/release/melatonin --print-default-config  # documented config
 ```
 
+## Install
+```sh
+cargo build --release
+install -Dm755 target/release/melatonin ~/.local/bin/melatonin
+install -Dm644 data/io.github.opossalite.Melatonin.desktop ~/.local/share/applications/io.github.opossalite.Melatonin.desktop
+install -Dm644 data/icons/io.github.opossalite.Melatonin.svg ~/.local/share/icons/hicolor/scalable/apps/io.github.opossalite.Melatonin.svg
+install -Dm644 data/io.github.opossalite.Melatonin.metainfo.xml ~/.local/share/metainfo/io.github.opossalite.Melatonin.metainfo.xml
+```
+Keyboard: Space play/pause, Ctrl+←/→ previous/next, Alt+←/→ back/forward, Ctrl+F search, Ctrl+O add a music folder, Ctrl+, settings, Ctrl+Q quit.
+
 ## Configuration
 Melatonin only reads `~/.config/melatonin/config.toml` (and `themes/`). It never writes there. GUI changes go to `~/.local/share/melatonin/overrides/config.toml`, which uses the same keys and takes precedence. Start from `melatonin --print-default-config`. Minimal example:
 

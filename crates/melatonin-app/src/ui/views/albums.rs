@@ -58,9 +58,12 @@ pub fn build(ctx: &Ctx) -> Page {
     // ---- grid ----
     let factory = gtk::SignalListItemFactory::new();
     {
+        let drag_ctx = ctx.clone();
         factory.connect_setup(move |_, item| {
             let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-            item.set_child(Some(&card()));
+            let c = card();
+            add_album_drag(&drag_ctx, &c);
+            item.set_child(Some(&c));
         });
         let sep = ctx.artist_separator();
         let art = ctx.clone();
@@ -198,7 +201,32 @@ pub fn card() -> gtk::Box {
     b
 }
 
+/// Let a card be dragged onto the queue or a playlist. The card is recycled for other albums,
+/// so the album is looked up from the card when the drag starts (`bind_card` names it).
+pub fn add_album_drag(ctx: &Ctx, card: &gtk::Box) {
+    let (ctx, weak) = (ctx.clone(), card.downgrade());
+    card.add_controller(crate::ui::dnd::drag_source(move || {
+        let Some(card) = weak.upgrade() else { return Vec::new() };
+        let id = melatonin_core::model::AlbumId(card.widget_name().to_string());
+        let Some(album) = ctx.db.album(&id).ok().flatten() else {
+            return Vec::new();
+        };
+        let source = melatonin_core::model::PlaybackSource::Album {
+            id: album.id.clone(),
+            title: album.title.clone(),
+        };
+        ctx.db
+            .album_tracks(&id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| t.available)
+            .map(|t| (t.path, source.clone()))
+            .collect()
+    }));
+}
+
 pub fn bind_card(card: &gtk::Box, album: &Album, sep: &str, ctx: &Ctx) {
+    card.set_widget_name(album.id.as_str());
     let art = card.first_child().and_downcast::<gtk::Stack>().unwrap();
     let title = art.next_sibling().and_downcast::<gtk::Label>().unwrap();
     let artists = title.next_sibling().and_downcast::<gtk::Label>().unwrap();

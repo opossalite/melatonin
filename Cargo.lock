@@ -1571,6 +1571,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml_edit",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -1591,6 +1592,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "zbus",
 ]
 
 [[package]]
@@ -1708,6 +1710,7 @@ dependencies = [
 name = "melatonin-testkit"
 version = "0.1.0"
 dependencies = [
+ "gstreamer",
  "image",
 ]
 

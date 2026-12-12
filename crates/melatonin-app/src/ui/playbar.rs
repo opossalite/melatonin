@@ -1,29 +1,54 @@
-//! Bottom playback bar (spec §9).
-//!
-//! STATUS: transport buttons, time toggle, volume, shuffle/repeat wired. TODO (phase 7):
-//! artwork + clickable title/artist (navigate to the queue entry's source), the
-//! waveform seekbar (custom DrawingArea fed by the waveform cache), and the output
-//! device popover (ServiceHandle → Event::Devices).
+//! Bottom playback bar (spec §9, plan 7.8): cover (click to enlarge), title and artists from the
+//! library (the title links to where the track came from), transport, the waveform seek bar,
+//! stop / shuffle / repeat, the output-device menu and volume.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
 use adw::prelude::*;
 use melatonin_audio::PlayState;
-use melatonin_core::model::RepeatMode;
-use melatonin_service::{PlayerCommand, PlayerSnapshot, ServiceHandle};
+use melatonin_audio::devices::{DeviceKind, OutputDevice};
+use melatonin_core::model::{PlaybackSource, RepeatMode};
+use melatonin_service::{ArtworkTarget, Event, PlayerCommand, PlayerSnapshot};
 
+use super::Shared;
+use super::artwork;
+use super::ctx::{Ctx, fmt_clock};
+use super::nav::Route;
+use super::waveform::SeekBar;
+
+/// A track's waveform peaks, as the service sends them.
+type Peaks = (std::path::PathBuf, Vec<u8>);
+
+const ART: i32 = 56;
+const BIG_ART: i32 = 720;
+
+#[derive(Clone)]
 pub struct Playbar {
     root: gtk::Box,
-    title: gtk::Label,
+    ctx: Ctx,
+    art: gtk::Stack,
+    title: gtk::Button,
     artist: gtk::Label,
     play: gtk::Button,
-    seek: gtk::Scale,
-    time: gtk::Label,
+    seekbar: SeekBar,
     volume: gtk::Scale,
     shuffle: gtk::ToggleButton,
     repeat: gtk::Button,
+    /// Every device the engine reported.
+    devices: Rc<RefCell<Vec<OutputDevice>>>,
+    /// The devices shown in the popover, in row order.
+    shown_devices: Rc<RefCell<Vec<OutputDevice>>>,
+    current_device: Rc<RefCell<String>>,
+    device_list: gtk::ListBox,
+    state: Shared,
+    /// Queue entry shown now: when it changes the waveform and the cover are replaced.
+    entry: Cell<Option<u64>>,
+    current_path: Rc<RefCell<Option<std::path::PathBuf>>>,
+    /// The last waveform received, which can arrive just before the player's track change.
+    last_waveform: Rc<RefCell<Option<Peaks>>>,
+    source: Rc<RefCell<Option<PlaybackSource>>>,
     duration_ms: Rc<Cell<Option<u64>>>,
     repeat_mode: Rc<Cell<RepeatMode>>,
     updating: Rc<Cell<bool>>,
@@ -32,32 +57,47 @@ pub struct Playbar {
 fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
     let b = gtk::Button::from_icon_name(icon);
     b.set_tooltip_text(Some(tooltip));
+    b.update_property(&[gtk::accessible::Property::Label(tooltip)]);
     b.add_css_class("flat");
     b
 }
 
-fn fmt_ms(ms: u64) -> String {
-    let s = ms / 1000;
-    if s >= 3600 {
-        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-    } else {
-        format!("{}:{:02}", s / 60, s % 60)
+fn device_icon(k: DeviceKind) -> &'static str {
+    match k {
+        DeviceKind::Usb => "audio-card-symbolic",
+        DeviceKind::Bluetooth => "bluetooth-symbolic",
+        DeviceKind::Hdmi => "video-display-symbolic",
+        DeviceKind::Internal | DeviceKind::Unknown => "audio-speakers-symbolic",
     }
 }
 
 impl Playbar {
-    pub fn new(handle: ServiceHandle) -> Self {
+    pub fn new(ctx: &Ctx, state: Shared) -> Self {
+        let handle = ctx.handle.clone();
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 16);
         root.add_css_class("mel-playbar");
 
-        // Left: track info.
+        // Left: cover and track info.
+        let art = artwork::new_art(ART);
+        let art_button = gtk::Button::builder()
+            .child(&art)
+            .css_classes(["flat"])
+            .tooltip_text("Show the cover larger")
+            .build();
+        art_button.update_property(&[gtk::accessible::Property::Label("Show the cover larger")]);
         let info = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        info.set_width_request(280);
-        let title = gtk::Label::builder()
+        info.set_width_request(260);
+        info.set_valign(gtk::Align::Center);
+        let title = gtk::Button::builder()
+            .css_classes(["flat"])
+            .halign(gtk::Align::Start)
+            .build();
+        let title_label = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
-        title.add_css_class("mel-title");
+        title_label.add_css_class("mel-title");
+        title.set_child(Some(&title_label));
         let artist = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -67,7 +107,7 @@ impl Playbar {
         info.append(&artist);
 
         // Center: transport + seek.
-        let center = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let center = gtk::Box::new(gtk::Orientation::Vertical, 0);
         center.set_hexpand(true);
         let transport = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         transport.set_halign(gtk::Align::Center);
@@ -80,33 +120,45 @@ impl Playbar {
         transport.append(&prev);
         transport.append(&play);
         transport.append(&next);
-        let seek_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.001);
-        seek.set_hexpand(true);
-        seek.add_css_class("mel-seek");
-        seek.update_property(&[gtk::accessible::Property::Label("Seek")]);
+        let seekbar = SeekBar::new(state.clone(), handle.clone());
         let time = gtk::Label::new(Some("0:00"));
         time.add_css_class("mel-dim");
+        time.set_width_chars(13);
         let time_btn = gtk::Button::builder()
             .child(&time)
             .css_classes(["flat"])
             .tooltip_text("Toggle elapsed / remaining")
             .build();
-        seek_row.append(&seek);
+        time_btn.update_property(&[gtk::accessible::Property::Label("Toggle elapsed or remaining time")]);
+        let seek_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        seek_row.append(seekbar.widget());
         seek_row.append(&time_btn);
         center.append(&transport);
         center.append(&seek_row);
 
         // Right: stop, shuffle, repeat, output, volume.
         let right = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        right.set_valign(gtk::Align::Center);
         let stop = icon_button("media-playback-stop-symbolic", "Stop");
         let shuffle = gtk::ToggleButton::builder()
             .icon_name("media-playlist-shuffle-symbolic")
             .tooltip_text("Shuffle")
             .css_classes(["flat"])
             .build();
+        shuffle.update_property(&[gtk::accessible::Property::Label("Shuffle")]);
         let repeat = icon_button("media-playlist-repeat-symbolic", "Repeat: off");
-        let output = icon_button("audio-speakers-symbolic", "Output device");
+        let device_list = gtk::ListBox::new();
+        device_list.set_selection_mode(gtk::SelectionMode::None);
+        device_list.add_css_class("navigation-sidebar");
+        let device_pop = gtk::Popover::new();
+        device_pop.set_child(Some(&device_list));
+        let output = gtk::MenuButton::builder()
+            .icon_name("audio-speakers-symbolic")
+            .tooltip_text("Output device")
+            .popover(&device_pop)
+            .css_classes(["flat"])
+            .build();
+        output.update_property(&[gtk::accessible::Property::Label("Output device")]);
         let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
         volume.set_width_request(120);
         volume.add_css_class("mel-volume");
@@ -121,20 +173,31 @@ impl Playbar {
             right.append(w);
         }
 
+        root.append(&art_button);
         root.append(&info);
         root.append(&center);
         root.append(&right);
 
         let this = Self {
             root,
+            ctx: ctx.clone(),
+            art,
             title,
             artist,
             play: play.clone(),
-            seek: seek.clone(),
-            time: time.clone(),
+            seekbar: seekbar.clone(),
             volume: volume.clone(),
             shuffle: shuffle.clone(),
             repeat: repeat.clone(),
+            devices: Rc::default(),
+            shown_devices: Rc::default(),
+            current_device: Rc::default(),
+            device_list,
+            state,
+            entry: Cell::new(None),
+            current_path: Rc::default(),
+            last_waveform: Rc::default(),
+            source: Rc::default(),
             duration_ms: Rc::new(Cell::new(None)),
             repeat_mode: Rc::new(Cell::new(RepeatMode::Off)),
             updating: Rc::new(Cell::new(false)),
@@ -169,38 +232,66 @@ impl Playbar {
                 h.player(PlayerCommand::SetVolume(s.value()));
             }
         });
-        let (h, dur, upd) = (handle.clone(), this.duration_ms.clone(), this.updating.clone());
-        seek.connect_change_value(move |_, _, v| {
-            if !upd.get()
-                && let Some(d) = dur.get()
-            {
-                h.player(PlayerCommand::Seek((v.clamp(0.0, 1.0) * d as f64) as u64));
-            }
-            gtk::glib::Propagation::Proceed
-        });
-        let remaining = Rc::new(Cell::new(false));
-        let r = remaining.clone();
-        time_btn.connect_clicked(move |_| r.set(!r.get()));
+        let remaining = Rc::new(Cell::new(
+            ctx.db
+                .state::<bool>(melatonin_storage::state_keys::TIME_DISPLAY_REMAINING)
+                .ok()
+                .flatten()
+                .unwrap_or(false),
+        ));
+        {
+            let (r, h) = (remaining.clone(), handle.clone());
+            time_btn.connect_clicked(move |_| {
+                r.set(!r.get());
+                h.save_ui_state(melatonin_storage::state_keys::TIME_DISPLAY_REMAINING, &r.get());
+            });
+        }
+
+        // Title → where the track came from.
+        {
+            let (ctx, source) = (ctx.clone(), this.source.clone());
+            this.title.connect_clicked(move |_| match source.borrow().as_ref() {
+                Some(PlaybackSource::Album { id, .. }) => ctx.navigate(Route::Album(id.clone())),
+                Some(PlaybackSource::Playlist { path, .. }) => ctx.navigate(Route::Playlist(path.clone())),
+                Some(PlaybackSource::Loose) | None => ctx.navigate(Route::Queue),
+            });
+        }
+        // Cover → enlarged.
+        {
+            let (ctx, path) = (ctx.clone(), this.current_path.clone());
+            art_button.connect_clicked(move |b| {
+                let Some(p) = path.borrow().clone() else { return };
+                let big = artwork::new_art(BIG_ART);
+                artwork::show(&ctx.art, &big, ArtworkTarget::Track(p), 768);
+                let dialog = adw::Dialog::builder().title("Cover").child(&big).build();
+                dialog.present(Some(b));
+            });
+        }
+        // Output device list.
+        {
+            let (devices, ctx2, pop) = (this.shown_devices.clone(), ctx.clone(), device_pop);
+            this.device_list.connect_row_activated(move |_, row| {
+                let id = devices.borrow().get(row.index() as usize).map(|d| d.id.clone());
+                if let Some(id) = id {
+                    ctx2.handle.player(PlayerCommand::SetOutputDevice(id));
+                }
+                pop.popdown();
+            });
+        }
 
         // Position polling (cheap GStreamer query), 4 Hz.
-        let (clock, dur, upd, seek_w, time_w) = (
-            handle.clock.clone(),
-            this.duration_ms.clone(),
-            this.updating.clone(),
-            seek.clone(),
-            time.clone(),
-        );
+        let (clock, dur, seekbar, time_w) = (handle.clock.clone(), this.duration_ms.clone(), seekbar, time);
         gtk::glib::timeout_add_local(Duration::from_millis(250), move || {
             let pos = clock.position_ms().unwrap_or(0);
+            seekbar.set_position(pos);
             if let Some(d) = dur.get().filter(|d| *d > 0) {
-                upd.set(true);
-                seek_w.set_value(pos as f64 / d as f64);
-                upd.set(false);
                 time_w.set_label(&if remaining.get() {
-                    format!("-{}", fmt_ms(d.saturating_sub(pos)))
+                    format!("-{}", fmt_clock(d.saturating_sub(pos)))
                 } else {
-                    format!("{} / {}", fmt_ms(pos), fmt_ms(d))
+                    format!("{} / {}", fmt_clock(pos), fmt_clock(d))
                 });
+            } else {
+                time_w.set_label("0:00");
             }
             gtk::glib::ControlFlow::Continue
         });
@@ -211,20 +302,100 @@ impl Playbar {
         &self.root
     }
 
-    pub fn update(&self, s: &PlayerSnapshot) {
+    pub fn on_event(&self, ev: &Event) {
+        match ev {
+            Event::Player(s) => self.update(s),
+            Event::Waveform { path, peaks } => {
+                if self.current_path.borrow().as_ref() == Some(path) {
+                    self.seekbar.set_peaks(peaks.clone());
+                }
+                *self.last_waveform.borrow_mut() = Some((path.clone(), peaks.clone()));
+            }
+            Event::Devices(list) => {
+                *self.devices.borrow_mut() = list.clone();
+                self.render_devices();
+            }
+            _ => {}
+        }
+    }
+
+    /// Rebuild the output list (also after a settings change: exclusive mode shows more).
+    pub fn render_devices(&self) {
+        self.device_list.remove_all();
+        // "(exclusive)" entries only make sense when exclusive mode is on.
+        let exclusive_on = self.state.borrow().config.playback.exclusive;
+        let current = self.current_device.borrow().clone();
+        let shown: Vec<OutputDevice> = self
+            .devices
+            .borrow()
+            .iter()
+            .filter(|d| exclusive_on || !d.exclusive)
+            .cloned()
+            .collect();
+        for d in &shown {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row.append(&gtk::Image::from_icon_name(device_icon(d.kind)));
+            let name = if d.exclusive {
+                format!("{} (exclusive)", d.name)
+            } else {
+                d.name.clone()
+            };
+            let label = gtk::Label::new(Some(&name));
+            label.set_hexpand(true);
+            label.set_xalign(0.0);
+            row.append(&label);
+            let check = gtk::Image::from_icon_name("object-select-symbolic");
+            check.set_visible(d.id == current);
+            row.append(&check);
+            self.device_list.append(&row);
+        }
+        *self.shown_devices.borrow_mut() = shown;
+    }
+
+    fn update(&self, s: &PlayerSnapshot) {
         self.updating.set(true);
         let playing = s.state == PlayState::Playing;
+        let tip = if playing { "Pause" } else { "Play" };
         self.play.set_icon_name(if playing {
             "media-playback-pause-symbolic"
         } else {
             "media-playback-start-symbolic"
         });
-        self.play.set_tooltip_text(Some(if playing { "Pause" } else { "Play" }));
+        self.play.set_tooltip_text(Some(tip));
+        self.play.update_property(&[gtk::accessible::Property::Label(tip)]);
         self.duration_ms.set(s.duration_ms);
-        if let Some(e) = &s.current {
-            // TODO(phase 7): use library metadata (title/artists) instead of the file name.
-            self.title.set_label(&melatonin_core::model::file_stem_lossy(&e.path));
-            self.artist.set_label(e.source.label());
+        self.seekbar.set_duration(s.duration_ms);
+
+        let entry_id = s.current.as_ref().map(|e| e.id);
+        if entry_id != self.entry.get() {
+            self.entry.set(entry_id);
+            self.seekbar.clear();
+            *self.current_path.borrow_mut() = s.current.as_ref().map(|e| e.path.clone());
+            if let (Some(e), Some((path, peaks))) = (&s.current, &*self.last_waveform.borrow())
+                && &e.path == path
+            {
+                self.seekbar.set_peaks(peaks.clone());
+            }
+            *self.source.borrow_mut() = s.current.as_ref().map(|e| e.source.clone());
+            match &s.current {
+                Some(e) => {
+                    let (title, artists) = self.ctx.track_text(&e.path);
+                    if let Some(l) = self.title.child().and_downcast::<gtk::Label>() {
+                        l.set_label(&title);
+                    }
+                    self.title
+                        .set_tooltip_text(Some(&format!("Go to {}", e.source.label())));
+                    self.artist.set_label(&artists);
+                    artwork::show(&self.ctx.art, &self.art, ArtworkTarget::Track(e.path.clone()), 64);
+                }
+                None => {
+                    if let Some(l) = self.title.child().and_downcast::<gtk::Label>() {
+                        l.set_label("");
+                    }
+                    self.artist.set_label("");
+                    self.art.set_visible_child_name("none");
+                }
+            }
         }
         self.volume.set_value(s.volume);
         self.volume.set_sensitive(!s.volume_locked);
@@ -237,12 +408,16 @@ impl Playbar {
         };
         self.repeat.set_icon_name(icon);
         self.repeat.set_tooltip_text(Some(tip));
+        self.repeat.update_property(&[gtk::accessible::Property::Label(tip)]);
         if s.repeat == RepeatMode::Off {
             self.repeat.remove_css_class("accent");
         } else {
             self.repeat.add_css_class("accent");
         }
-        let _ = (&self.seek, &self.time);
+        if *self.current_device.borrow() != s.output_device {
+            *self.current_device.borrow_mut() = s.output_device.clone();
+            self.render_devices();
+        }
         self.updating.set(false);
     }
 }
