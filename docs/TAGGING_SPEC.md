@@ -3,6 +3,7 @@ Melatonin — Metadata, Artwork, and Audio Integrity Specification
 Document type: Feature and implementation specification
 Project: Melatonin
 Status: Requirements established; implementation pending
+Implementation plan and the decisions that refine this spec (e.g. 4.2 singles, 8.5 verification schedule): docs/TAGGING_PLAN.md
 
 ---
 

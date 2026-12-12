@@ -16,4 +16,10 @@ disallowed-methods = [
   { path = "std::fs::OpenOptions::write", reason = "use melatonin_core::fs_safety::AppFs" },
   { path = "std::fs::OpenOptions::append", reason = "use melatonin_core::fs_safety::AppFs" },
   { path = "std::fs::OpenOptions::truncate", reason = "use melatonin_core::fs_safety::AppFs" },
+  # Tag writes (AGENTS rule 3): only melatonin-tagedit/src/formats on a temp copy.
+  { path = "lofty::file::AudioFile::save_to", reason = "tag writes only in melatonin-tagedit/src/formats (TAGGING_PLAN)" },
+  { path = "lofty::tag::TagExt::save_to", reason = "tag writes only in melatonin-tagedit/src/formats (TAGGING_PLAN)" },
+  { path = "lofty::tag::TagExt::save_to_path", reason = "tag writes only in melatonin-tagedit/src/formats (TAGGING_PLAN)" },
+  { path = "lofty::tag::TagExt::remove_from", reason = "tag writes only in melatonin-tagedit/src/formats (TAGGING_PLAN)" },
+  { path = "lofty::tag::TagExt::remove_from_path", reason = "tag writes only in melatonin-tagedit/src/formats (TAGGING_PLAN)" },
 ]

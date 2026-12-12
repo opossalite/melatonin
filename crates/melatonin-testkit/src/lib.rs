@@ -22,6 +22,24 @@ pub fn solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     out.into_inner()
 }
 
+/// A PNG of noise (it does not compress): for large-picture tests.
+pub fn noise_png(width: u32, height: u32) -> Vec<u8> {
+    let mut x: u32 = 0x9E37_79B9;
+    let img = image::RgbImage::from_fn(width, height, |_, _| {
+        let mut px = [0u8; 3];
+        for c in &mut px {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *c = x as u8;
+        }
+        image::Rgb(px)
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).expect("encode png");
+    out.into_inner()
+}
+
 /// A solid-colour JPEG.
 pub fn solid_jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     let img = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
@@ -54,6 +72,8 @@ pub fn wav_bytes(secs: f32, rate: u32) -> Vec<u8> {
 pub struct TinyFlac {
     comments: Vec<(String, String)>,
     picture: Option<Vec<u8>>,
+    extra_pictures: Vec<(u32, String, String, Vec<u8>)>,
+    raw_blocks: Vec<(u8, Vec<u8>)>,
     seconds: u32,
     sample_rate: u32,
 }
@@ -63,6 +83,8 @@ impl Default for TinyFlac {
         TinyFlac {
             comments: vec![],
             picture: None,
+            extra_pictures: vec![],
+            raw_blocks: vec![],
             seconds: 180,
             sample_rate: 44100,
         }
@@ -82,6 +104,18 @@ impl TinyFlac {
         for (k, v) in tags {
             self.comments.push(((*k).into(), (*v).into()));
         }
+        self
+    }
+    /// Add another PICTURE block (type, mime, description, bytes), after the `art` one.
+    pub fn picture(mut self, pic_type: u32, mime: &str, description: &str, data: Vec<u8>) -> Self {
+        self.extra_pictures
+            .push((pic_type, mime.into(), description.into(), data));
+        self
+    }
+    /// Add a raw metadata block (e.g. 2 = APPLICATION, 3 = SEEKTABLE, 5 = CUESHEET), to check that
+    /// blocks the editor does not know survive a write.
+    pub fn raw_block(mut self, kind: u8, body: Vec<u8>) -> Self {
+        self.raw_blocks.push((kind, body));
         self
     }
     /// Embed `png` as the front cover.
@@ -119,21 +153,33 @@ impl TinyFlac {
             vc.extend((line.len() as u32).to_le_bytes());
             vc.extend(line.as_bytes());
         }
-        block(&mut out, 4, self.picture.is_none(), &vc);
-        // PICTURE (front cover)
-        if let Some(png) = &self.picture {
+        // Remaining blocks: raw blocks, the `art` picture, extra pictures. The last one gets the
+        // last-block flag.
+        let mut rest: Vec<(u8, Vec<u8>)> = self.raw_blocks.clone();
+        let pic_block = |t: u32, mime: &str, desc: &str, data: &[u8]| {
             let mut p = Vec::new();
-            p.extend(3u32.to_be_bytes()); // front cover
-            for s in ["image/png", ""] {
+            p.extend(t.to_be_bytes());
+            for s in [mime, desc] {
                 p.extend((s.len() as u32).to_be_bytes());
                 p.extend(s.as_bytes());
             }
             for v in [1u32, 1, 24, 0] {
                 p.extend(v.to_be_bytes()); // width, height, depth, colours (informational)
             }
-            p.extend((png.len() as u32).to_be_bytes());
-            p.extend(png);
-            block(&mut out, 6, true, &p);
+            p.extend((data.len() as u32).to_be_bytes());
+            p.extend(data);
+            p
+        };
+        if let Some(png) = &self.picture {
+            rest.push((6, pic_block(3, "image/png", "", png)));
+        }
+        for (t, mime, desc, data) in &self.extra_pictures {
+            rest.push((6, pic_block(*t, mime, desc, data)));
+        }
+        block(&mut out, 4, rest.is_empty(), &vc);
+        let n = rest.len();
+        for (i, (kind, body)) in rest.into_iter().enumerate() {
+            block(&mut out, kind, i + 1 == n, &body);
         }
         out
     }
@@ -143,11 +189,16 @@ impl TinyFlac {
     }
 }
 
-/// An MP3 with an ID3v2.4 tag and a few silent MPEG frames.
+/// An MP3 with an ID3v2.4 (or v2.3) tag and a few silent MPEG frames.
 #[derive(Debug, Clone, Default)]
 pub struct TinyMp3 {
     text: Vec<(String, String)>,
     user_text: Vec<(String, String)>,
+    v23: bool,
+    raw_frames: Vec<(String, Vec<u8>)>,
+    pictures: Vec<(u8, String, String, Vec<u8>)>,
+    id3v1_title: Option<String>,
+    frames: usize,
 }
 
 impl TinyMp3 {
@@ -164,6 +215,32 @@ impl TinyMp3 {
         self.user_text.push((description.into(), value.into()));
         self
     }
+    /// Write an ID3v2.3 tag instead of v2.4 (text frames in Latin-1).
+    pub fn v23(mut self) -> Self {
+        self.v23 = true;
+        self
+    }
+    /// A frame with any id and a raw body (e.g. an unknown `XYZW` frame or a `PRIV` frame).
+    pub fn raw_frame(mut self, id: &str, body: Vec<u8>) -> Self {
+        self.raw_frames.push((id.into(), body));
+        self
+    }
+    /// An `APIC` frame.
+    pub fn apic(mut self, pic_type: u8, mime: &str, description: &str, data: Vec<u8>) -> Self {
+        self.pictures.push((pic_type, mime.into(), description.into(), data));
+        self
+    }
+    /// Also append an ID3v1 tag with this title.
+    pub fn id3v1(mut self, title: &str) -> Self {
+        self.id3v1_title = Some(title.into());
+        self
+    }
+    /// Number of 417-byte MPEG frames (default 8). Each frame gets a different payload byte, so a
+    /// change in the audio is detectable.
+    pub fn mpeg_frames(mut self, n: usize) -> Self {
+        self.frames = n;
+        self
+    }
 
     pub fn build(&self) -> Vec<u8> {
         fn syncsafe(n: usize) -> [u8; 4] {
@@ -174,34 +251,65 @@ impl TinyMp3 {
                 n as u8 & 0x7F,
             ]
         }
-        fn frame(id: &str, body: &[u8]) -> Vec<u8> {
+        let v23 = self.v23;
+        let size = |n: usize| if v23 { (n as u32).to_be_bytes() } else { syncsafe(n) };
+        let frame = |id: &str, body: &[u8]| -> Vec<u8> {
             let mut f = id.as_bytes().to_vec();
-            f.extend(syncsafe(body.len()));
+            f.extend(size(body.len()));
             f.extend([0, 0]);
             f.extend(body);
             f
-        }
+        };
+        // v2.4: UTF-8 (3). v2.3 has no UTF-8: Latin-1 (0).
+        let enc = if v23 { 0u8 } else { 3u8 };
         let mut frames = Vec::new();
         for (id, text) in &self.text {
-            let mut b = vec![3u8]; // UTF-8
+            let mut b = vec![enc];
             b.extend(text.as_bytes());
             frames.extend(frame(id, &b));
         }
         for (desc, value) in &self.user_text {
-            let mut b = vec![3u8];
+            let mut b = vec![enc];
             b.extend(desc.as_bytes());
             b.push(0);
             b.extend(value.as_bytes());
             frames.extend(frame("TXXX", &b));
         }
-        let mut out = b"ID3\x04\x00\x00".to_vec();
+        for (t, mime, desc, data) in &self.pictures {
+            let mut b = vec![enc];
+            b.extend(mime.as_bytes());
+            b.push(0);
+            b.push(*t);
+            b.extend(desc.as_bytes());
+            b.push(0);
+            b.extend(data);
+            frames.extend(frame("APIC", &b));
+        }
+        for (id, body) in &self.raw_frames {
+            frames.extend(frame(id, body));
+        }
+        let mut out = if v23 {
+            b"ID3\x03\x00\x00".to_vec()
+        } else {
+            b"ID3\x04\x00\x00".to_vec()
+        };
         out.extend(syncsafe(frames.len()));
         out.extend(frames);
         // MPEG-1 Layer III, 128 kbit/s, 44.1 kHz, no padding: 417-byte frames.
-        for _ in 0..8 {
-            let mut f = vec![0u8; 417];
+        let n = if self.frames == 0 { 8 } else { self.frames };
+        for i in 0..n {
+            let mut f = vec![(i % 251) as u8; 417];
             f[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
             out.extend(f);
+        }
+        if let Some(title) = &self.id3v1_title {
+            let mut t = b"TAG".to_vec();
+            let mut field = title.as_bytes().to_vec();
+            field.resize(30, 0);
+            t.extend(field);
+            t.resize(127, 0);
+            t.push(255); // genre: none
+            out.extend(t);
         }
         out
     }
@@ -447,6 +555,16 @@ impl Encoded {
     /// Write `secs` seconds of a sine with these tags. `Ok(false)` when an encoder is not
     /// installed (the caller skips the format).
     pub fn write(self, path: &Path, secs: f64, tags: &[(&str, &str)]) -> Result<bool, String> {
+        self.encode(path, secs, tags, false)
+    }
+
+    /// Like [`Encoded::write`], but MP4 tags stay where mp4mux puts stream tags: in
+    /// `moov.trak.udta`, which few taggers handle (a read-only case for the tag editor).
+    pub fn write_track_level_mp4_tags(self, path: &Path, secs: f64, tags: &[(&str, &str)]) -> Result<bool, String> {
+        self.encode(path, secs, tags, true)
+    }
+
+    fn encode(self, path: &Path, secs: f64, tags: &[(&str, &str)], track_level: bool) -> Result<bool, String> {
         use gstreamer as gst;
         use gstreamer::prelude::*;
         gst::init().map_err(|e| e.to_string())?;
@@ -468,9 +586,13 @@ impl Encoded {
             })
             .collect();
         let buffers = (secs * f64::from(rate) / 1024.0).ceil() as u32;
+        // mp4mux puts stream tags in `trak.udta` and global ones in `moov.udta`, where taggers
+        // (and lofty) expect them.
+        let mp4 = matches!(self, Encoded::Aac | Encoded::Alac) && !track_level;
+        let scope = if mp4 { "global" } else { "stream" };
         let desc = format!(
             "audiotestsrc num-buffers={buffers} samplesperbuffer=1024 ! audio/x-raw,format={raw},rate={rate},channels=2 \
-             ! taginject tags=\"{}\" ! {chain} ! filesink location=\"{}\"",
+             ! taginject scope={scope} tags=\"{}\" ! {chain} ! filesink location=\"{}\"",
             tags.join(","),
             path.display()
         );
@@ -483,9 +605,42 @@ impl Encoded {
         );
         let _ = pipeline.set_state(gst::State::Null);
         match msg.as_ref().map(|m| m.view()) {
-            Some(gst::MessageView::Eos(_)) => Ok(true),
+            Some(gst::MessageView::Eos(_)) => {
+                if mp4 {
+                    // audiotestsrc's own stream tag still lands in `trak.udta`: blank it out.
+                    let mut bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                    free_track_udta(&mut bytes);
+                    std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+                }
+                Ok(true)
+            }
             Some(gst::MessageView::Error(e)) => Err(e.error().to_string()),
             _ => Err("encoding timed out".into()),
         }
     }
+}
+
+/// Rename every `moov.trak.udta` atom to `free`, so an MP4 has only movie-level tags.
+fn free_track_udta(bytes: &mut [u8]) {
+    fn walk(b: &mut [u8], start: usize, end: usize, path: &[&[u8; 4]]) {
+        let mut at = start;
+        while at + 8 <= end {
+            let size = u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize;
+            if size < 8 || at + size > end {
+                return;
+            }
+            if let Some((want, rest)) = path.split_first()
+                && b[at + 4..at + 8] == want[..]
+            {
+                if rest.is_empty() {
+                    b[at + 4..at + 8].copy_from_slice(b"free");
+                } else {
+                    walk(b, at + 8, at + size, rest);
+                }
+            }
+            at += size;
+        }
+    }
+    let len = bytes.len();
+    walk(bytes, 0, len, &[b"moov", b"trak", b"udta"]);
 }

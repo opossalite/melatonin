@@ -15,6 +15,14 @@
 //! 5. Writing to an *external* playlist (copy-back of an override) requires a
 //!    [`UserAuthorization`] token and may only overwrite an existing playlist file.
 //!
+//! 6. Inside a *library* root (music folders, registered with [`AppFs::set_library_roots`]) the
+//!    ordinary write functions refuse everything. Only the tag editor's three entry points work
+//!    there (docs/TAGGING_PLAN.md T3.1, AGENTS rule 1):
+//!    - [`AppFs::replace_verified`]: copy to a hidden temp file, let the caller write tags into the
+//!      copy, let the caller verify the audio, and rename over the original only when it is the same;
+//!    - [`AppFs::create_library_file`]: a NEW external artwork file, never clobbering;
+//!    - [`AppFs::trash_library_image`]: move an external image to the desktop Trash (never unlink).
+//!
 //! The config directory (`~/.config/melatonin`) is never an allowed root.
 
 use std::ffi::OsStr;
@@ -33,6 +41,14 @@ pub const PLAYLIST_EXTENSIONS: &[&str] = &["m3u8", "m3u"];
 pub enum SafetyError {
     #[error("refusing to modify {path}: {reason}")]
     Refused { path: PathBuf, reason: &'static str },
+    #[error("{path} is hard-linked; it is skipped so the other links keep their content")]
+    HardLinked { path: PathBuf },
+    #[error("writing {path} failed: {message}")]
+    WriteFailed { path: PathBuf, message: String },
+    #[error("verifying {path} failed: {message}")]
+    VerifyFailed { path: PathBuf, message: String },
+    #[error("{path} was not replaced: {reason}")]
+    NotSame { path: PathBuf, reason: String },
     #[error("I/O error on {path}: {source}")]
     Io {
         path: PathBuf,
@@ -64,7 +80,37 @@ pub enum RootKind {
     Unrestricted,
     /// Only playlist files and directories (managed playlist dirs).
     PlaylistsOnly,
+    /// A music library root: only the verified tag-editor operations (rule 6).
+    LibraryTagWrites,
 }
+
+/// The verify closure's answer in [`AppFs::replace_verified`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioCheck {
+    /// The audio (and everything else that must not change) is identical: commit.
+    Same,
+    /// Something differs: do not commit. The reason is shown to the user.
+    Differs(String),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplaceOptions {
+    /// Give the new file the original's modification time (decision D3).
+    pub preserve_mtime: bool,
+}
+
+/// What [`AppFs::replace_verified`] committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceOutcome {
+    /// The file that was replaced (a symlink's target).
+    pub path: PathBuf,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
+/// Image extensions an external artwork file may have (for [`AppFs::trash_library_image`] and
+/// [`AppFs::create_library_file`]).
+pub const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 
 #[derive(Debug, Clone)]
 struct AllowedRoot {
@@ -118,6 +164,19 @@ impl AppFs {
         }
     }
 
+    /// Register the music library roots (or replace the set when config changes). Only the tag
+    /// editor's verified operations may write there.
+    pub fn set_library_roots(&self, dirs: &[PathBuf]) {
+        let mut roots = self.roots.write().expect("poisoned");
+        roots.retain(|r| r.kind != RootKind::LibraryTagWrites);
+        for d in dirs {
+            roots.push(AllowedRoot {
+                path: canonical_or_lexical(d),
+                kind: RootKind::LibraryTagWrites,
+            });
+        }
+    }
+
     fn add_root(&self, path: &Path, kind: RootKind) {
         self.roots.write().expect("poisoned").push(AllowedRoot {
             path: canonical_or_lexical(path),
@@ -164,7 +223,191 @@ impl AppFs {
                 path,
                 "only playlist files may be written inside a playlist directory",
             )),
+            RootKind::LibraryTagWrites => Err(SafetyError::refused(
+                path,
+                "music folders are changed only by the tag editor's verified save",
+            )),
         }
+    }
+
+    /// Replace a music file with a tag-edited copy, only if `verify` says the audio is unchanged.
+    ///
+    /// 1. `original` is resolved (a symlink's target is edited) and must be a regular, writable,
+    ///    non-hard-linked file inside a library root.
+    /// 2. It is copied to `<dir>/.<name>.melatonin-<pid>-<n>.tmp` (hidden, no audio extension, so the
+    ///    scanner and watcher ignore it). Permission bits are copied.
+    /// 3. `write` gets the temp file opened read/write (for lofty's `save_to`). The original is
+    ///    never opened for writing.
+    /// 4. The temp is synced, then `verify(original, temp)` runs.
+    /// 5. Only on [`AudioCheck::Same`] is the temp renamed over the original (and, with
+    ///    `preserve_mtime`, given its modification time first).
+    ///
+    /// On every failure, including a panic in a closure, the temp file is removed and the original
+    /// is untouched.
+    pub fn replace_verified(
+        &self,
+        original: &Path,
+        opts: ReplaceOptions,
+        write: impl FnOnce(&mut File) -> std::result::Result<(), String>,
+        verify: impl FnOnce(&Path, &Path) -> std::result::Result<AudioCheck, String>,
+    ) -> Result<ReplaceOutcome> {
+        let target = self.library_file_target(original)?;
+        let meta = fs::metadata(&target).map_err(|e| SafetyError::io(&target, e))?;
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err(SafetyError::HardLinked { path: target });
+            }
+        }
+        if meta.permissions().readonly() {
+            return Err(SafetyError::refused(&target, "the file is read-only"));
+        }
+        let tmp = TempGuard::new(temp_path_beside(&target)?);
+        // Reserve the name (fails if it exists), then copy the content and permissions.
+        #[allow(clippy::disallowed_methods)]
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp.0)
+            .map_err(|e| SafetyError::io(&tmp.0, e))?;
+        #[allow(clippy::disallowed_methods)]
+        fs::copy(&target, &tmp.0).map_err(|e| SafetyError::io(&tmp.0, e))?;
+        {
+            use std::os::unix::fs::MetadataExt;
+            let tmp_meta = fs::metadata(&tmp.0).map_err(|e| SafetyError::io(&tmp.0, e))?;
+            if tmp_meta.uid() != meta.uid() {
+                return Err(SafetyError::refused(
+                    &target,
+                    "the file belongs to another user; replacing it would change its owner",
+                ));
+            }
+        }
+        {
+            #[allow(clippy::disallowed_methods)]
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tmp.0)
+                .map_err(|e| SafetyError::io(&tmp.0, e))?;
+            write(&mut f).map_err(|message| SafetyError::WriteFailed {
+                path: target.clone(),
+                message,
+            })?;
+            if opts.preserve_mtime
+                && let Ok(mtime) = meta.modified()
+            {
+                f.set_times(fs::FileTimes::new().set_modified(mtime))
+                    .map_err(|e| SafetyError::io(&tmp.0, e))?;
+            }
+            f.sync_all().map_err(|e| SafetyError::io(&tmp.0, e))?;
+        }
+        match verify(&target, &tmp.0) {
+            Ok(AudioCheck::Same) => {}
+            Ok(AudioCheck::Differs(reason)) => return Err(SafetyError::NotSame { path: target, reason }),
+            Err(message) => return Err(SafetyError::VerifyFailed { path: target, message }),
+        }
+        // The original may have been replaced while we verified (another program): refuse.
+        let now = fs::metadata(&target).map_err(|e| SafetyError::io(&target, e))?;
+        if now.len() != meta.len() || now.modified().ok() != meta.modified().ok() {
+            return Err(SafetyError::NotSame {
+                path: target,
+                reason: "the file changed on disk while it was being saved".into(),
+            });
+        }
+        #[allow(clippy::disallowed_methods)]
+        fs::rename(&tmp.0, &target).map_err(|e| SafetyError::io(&target, e))?;
+        tmp.disarm();
+        if let Some(dir) = target.parent()
+            && let Ok(d) = File::open(dir)
+        {
+            let _ = d.sync_all();
+        }
+        let done = fs::metadata(&target).map_err(|e| SafetyError::io(&target, e))?;
+        Ok(ReplaceOutcome {
+            path: target,
+            size: done.len(),
+            mtime_ns: mtime_ns(&done),
+        })
+    }
+
+    /// Replace an existing external artwork file with `bytes` through [`Self::replace_verified`]
+    /// (the verify closure typically checks the temp's SHA-256).
+    pub fn replace_library_image(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        verify: impl FnOnce(&Path, &Path) -> std::result::Result<AudioCheck, String>,
+    ) -> Result<ReplaceOutcome> {
+        if !is_image_file(path) {
+            return Err(SafetyError::refused(path, "not an image file"));
+        }
+        self.replace_verified(
+            path,
+            ReplaceOptions::default(),
+            |f| {
+                use std::io::{Seek, SeekFrom};
+                f.set_len(0)
+                    .and_then(|_| f.seek(SeekFrom::Start(0)).map(|_| ()))
+                    .and_then(|_| f.write_all(bytes))
+                    .map_err(|e| e.to_string())
+            },
+            verify,
+        )
+    }
+
+    /// Create a NEW external artwork file in a library folder (never overwrites).
+    pub fn create_library_file(&self, path: &Path, contents: &[u8]) -> Result<()> {
+        if !is_image_file(path) {
+            return Err(SafetyError::refused(
+                path,
+                "only image files may be created in music folders",
+            ));
+        }
+        if self.check_writable(path)? != RootKind::LibraryTagWrites {
+            return Err(SafetyError::refused(path, "not inside a music library folder"));
+        }
+        #[allow(clippy::disallowed_methods)]
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| SafetyError::io(path, e))?;
+        let r = f.write_all(contents).and_then(|_| f.sync_all());
+        if let Err(e) = r {
+            drop(f);
+            #[allow(clippy::disallowed_methods)]
+            let _ = fs::remove_file(path);
+            return Err(SafetyError::io(path, e));
+        }
+        Ok(())
+    }
+
+    /// Move an external artwork image to the desktop Trash (decision D4). Never unlinks.
+    pub fn trash_library_image(&self, path: &Path) -> Result<()> {
+        if !is_image_file(path) {
+            return Err(SafetyError::refused(path, "only image files may be moved to the Trash"));
+        }
+        let target = self.library_file_target(path)?;
+        trash::delete(&target).map_err(|e| SafetyError::WriteFailed {
+            path: target.clone(),
+            message: format!("could not move to the Trash: {e}"),
+        })
+    }
+
+    /// The real file behind `path` (symlinks followed), checked to be a regular file in a library root.
+    fn library_file_target(&self, path: &Path) -> Result<PathBuf> {
+        if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(SafetyError::refused(path, "invalid path"));
+        }
+        let target = path.canonicalize().map_err(|e| SafetyError::io(path, e))?;
+        let meta = fs::symlink_metadata(&target).map_err(|e| SafetyError::io(&target, e))?;
+        if !meta.is_file() {
+            return Err(SafetyError::refused(&target, "not a regular file"));
+        }
+        if self.check(&target, false)? != RootKind::LibraryTagWrites {
+            return Err(SafetyError::refused(&target, "not inside a music library folder"));
+        }
+        Ok(target)
     }
 
     /// Atomically replace (or create) `path` with `contents`:
@@ -258,6 +501,61 @@ impl AppFs {
             return Err(SafetyError::refused(path, "not a regular file"));
         }
         write_atomic_unchecked(path, contents)
+    }
+}
+
+pub fn is_image_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .map(|e| IMAGE_EXTENSIONS.iter().any(|p| p.eq_ignore_ascii_case(e)))
+        .unwrap_or(false)
+}
+
+/// Whether `name` is one of the temp files [`AppFs`] creates (the scanner must skip them).
+pub fn is_app_temp_file(name: &str) -> bool {
+    name.starts_with('.')
+        && (name.ends_with(".tmp") && name.contains(".melatonin-") || name.contains(".melatonin-tmp-"))
+}
+
+fn mtime_ns(meta: &fs::Metadata) -> i64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.mtime()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(meta.mtime_nsec())
+}
+
+fn temp_path_beside(target: &Path) -> Result<PathBuf> {
+    let dir = target
+        .parent()
+        .ok_or_else(|| SafetyError::refused(target, "no parent directory"))?;
+    let name = target
+        .file_name()
+        .ok_or_else(|| SafetyError::refused(target, "no file name"))?;
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".melatonin-{}-{n}.tmp", std::process::id()));
+    Ok(dir.join(tmp_name))
+}
+
+/// Removes the temp file on drop unless disarmed (also on panic).
+struct TempGuard(PathBuf, std::cell::Cell<bool>);
+
+impl TempGuard {
+    fn new(p: PathBuf) -> Self {
+        Self(p, std::cell::Cell::new(true))
+    }
+    fn disarm(&self) {
+        self.1.set(false);
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.1.get() {
+            #[allow(clippy::disallowed_methods)]
+            let _ = fs::remove_file(&self.0);
+        }
     }
 }
 
@@ -416,5 +714,187 @@ mod tests {
             fs.overwrite_external_playlist(&audio, b"x", UserAuthorization::user_requested("test"))
                 .is_err()
         );
+    }
+
+    /// A temp dir with app paths and a registered music library at `<tmp>/music`.
+    fn library() -> (tempfile::TempDir, PathBuf, AppFs) {
+        let (t, _paths, fs) = setup();
+        let music = t.path().join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        fs.set_library_roots(std::slice::from_ref(&music));
+        (t, music, fs)
+    }
+
+    fn no_temp_left(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .all(|e| !e.unwrap().file_name().to_string_lossy().contains(".melatonin-"))
+    }
+
+    fn append(text: &'static [u8]) -> impl FnOnce(&mut File) -> std::result::Result<(), String> {
+        move |f| {
+            use std::io::{Seek, SeekFrom};
+            f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+            f.write_all(text).map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn ordinary_writes_are_refused_in_music_folders() {
+        let (_t, music, fs) = library();
+        let song = music.join("a.flac");
+        std::fs::write(&song, b"audio").unwrap();
+        assert!(fs.write_atomic(&song, b"x").is_err());
+        assert!(fs.remove_file(&song).is_err());
+        assert!(fs.write_atomic(&music.join("new.txt"), b"x").is_err());
+        assert!(fs.rename_no_clobber(&song, &music.join("b.flac")).is_err());
+        assert_eq!(std::fs::read(&song).unwrap(), b"audio");
+    }
+
+    #[test]
+    fn a_verified_copy_replaces_the_original() {
+        let (_t, music, fs) = library();
+        let song = music.join("a.flac");
+        std::fs::write(&song, b"audio").unwrap();
+        let out = fs
+            .replace_verified(&song, ReplaceOptions::default(), append(b"+tags"), |orig, tmp| {
+                assert_eq!(
+                    std::fs::read(orig).unwrap(),
+                    b"audio",
+                    "original untouched while verifying"
+                );
+                assert_eq!(std::fs::read(tmp).unwrap(), b"audio+tags");
+                Ok(AudioCheck::Same)
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(&song).unwrap(), b"audio+tags");
+        assert_eq!(out.size, 10);
+        assert!(no_temp_left(&music));
+    }
+
+    #[test]
+    fn nothing_is_replaced_when_writing_or_verifying_fails() {
+        let (_t, music, fs) = library();
+        let song = music.join("a.flac");
+        std::fs::write(&song, b"audio").unwrap();
+        let o = ReplaceOptions::default();
+        let r = fs.replace_verified(&song, o, append(b"x"), |_, _| Ok(AudioCheck::Differs("changed".into())));
+        assert!(matches!(r, Err(SafetyError::NotSame { .. })));
+        let r = fs.replace_verified(&song, o, |_| Err("lofty said no".into()), |_, _| Ok(AudioCheck::Same));
+        assert!(matches!(r, Err(SafetyError::WriteFailed { .. })));
+        let r = fs.replace_verified(&song, o, append(b"x"), |_, _| Err("could not decode".into()));
+        assert!(matches!(r, Err(SafetyError::VerifyFailed { .. })));
+        let fs2 = fs.clone();
+        let song2 = song.clone();
+        let panicked = std::panic::catch_unwind(move || {
+            let _ = fs2.replace_verified(&song2, o, |_| panic!("boom"), |_, _| Ok(AudioCheck::Same));
+        });
+        assert!(panicked.is_err());
+        assert_eq!(std::fs::read(&song).unwrap(), b"audio");
+        assert!(no_temp_left(&music));
+    }
+
+    #[test]
+    fn hard_links_read_only_files_and_outside_paths_are_refused() {
+        let (t, music, fs) = library();
+        let o = ReplaceOptions::default();
+        let ok = |_: &Path, _: &Path| Ok(AudioCheck::Same);
+        let song = music.join("a.flac");
+        std::fs::write(&song, b"audio").unwrap();
+        std::fs::hard_link(&song, music.join("link.flac")).unwrap();
+        assert!(matches!(
+            fs.replace_verified(&song, o, append(b"x"), ok),
+            Err(SafetyError::HardLinked { .. })
+        ));
+        let ro = music.join("ro.flac");
+        std::fs::write(&ro, b"audio").unwrap();
+        let mut p = std::fs::metadata(&ro).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(&ro, p).unwrap();
+        assert!(fs.replace_verified(&ro, o, append(b"x"), ok).is_err());
+        let outside = t.path().join("elsewhere.flac");
+        std::fs::write(&outside, b"audio").unwrap();
+        assert!(fs.replace_verified(&outside, o, append(b"x"), ok).is_err());
+        for f in [&song, &ro, &outside] {
+            assert_eq!(std::fs::read(f).unwrap(), b"audio");
+        }
+        assert!(no_temp_left(&music));
+    }
+
+    #[test]
+    fn a_symlink_is_followed_and_kept() {
+        let (_t, music, fs) = library();
+        let real = music.join("real.flac");
+        std::fs::write(&real, b"audio").unwrap();
+        let link = music.join("link.flac");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let out = fs
+            .replace_verified(&link, ReplaceOptions::default(), append(b"!"), |_, _| {
+                Ok(AudioCheck::Same)
+            })
+            .unwrap();
+        assert_eq!(out.path, real.canonicalize().unwrap());
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&link).unwrap(), b"audio!");
+    }
+
+    #[test]
+    fn mtime_is_kept_only_when_asked() {
+        let (_t, music, fs) = library();
+        let song = music.join("a.flac");
+        std::fs::write(&song, b"audio").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        File::options()
+            .write(true)
+            .open(&song)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let keep = ReplaceOptions { preserve_mtime: true };
+        fs.replace_verified(&song, keep, append(b"x"), |_, _| Ok(AudioCheck::Same))
+            .unwrap();
+        assert_eq!(std::fs::metadata(&song).unwrap().modified().unwrap(), old);
+        fs.replace_verified(&song, ReplaceOptions::default(), append(b"y"), |_, _| {
+            Ok(AudioCheck::Same)
+        })
+        .unwrap();
+        assert_ne!(std::fs::metadata(&song).unwrap().modified().unwrap(), old);
+    }
+
+    #[test]
+    fn library_images_can_be_created_but_not_clobbered() {
+        let (_t, music, fs) = library();
+        fs.create_library_file(&music.join("cover.jpg"), b"jpeg").unwrap();
+        assert!(fs.create_library_file(&music.join("cover.jpg"), b"other").is_err());
+        assert!(fs.create_library_file(&music.join("song.flac"), b"x").is_err());
+        assert_eq!(std::fs::read(music.join("cover.jpg")).unwrap(), b"jpeg");
+        fs.replace_library_image(&music.join("cover.jpg"), b"png!", |_, tmp| {
+            Ok(if std::fs::read(tmp).unwrap() == b"png!" {
+                AudioCheck::Same
+            } else {
+                AudioCheck::Differs("bytes".into())
+            })
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(music.join("cover.jpg")).unwrap(), b"png!");
+        assert!(fs.trash_library_image(&music.join("song.flac")).is_err(), "only images");
+    }
+
+    #[test]
+    fn app_temp_files_are_recognised() {
+        assert!(is_app_temp_file(".a.flac.melatonin-12-3.tmp"));
+        assert!(is_app_temp_file(".x.m3u8.melatonin-tmp-1-2"));
+        assert!(!is_app_temp_file("a.flac"));
+        assert!(!is_app_temp_file(".hidden.flac"));
+    }
+
+    /// Moves a real file to the user's Trash, so it is not run by default.
+    #[test]
+    #[ignore]
+    fn images_go_to_the_trash() {
+        let (_t, music, fs) = library();
+        fs.create_library_file(&music.join("cover.png"), b"png").unwrap();
+        fs.trash_library_image(&music.join("cover.png")).unwrap();
+        assert!(!music.join("cover.png").exists());
     }
 }

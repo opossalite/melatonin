@@ -396,7 +396,7 @@ SQLite is used for application data, separating library metadata and indexing, p
 
 Melatonin never modifies the user's original music files or original image files. This is a hard architectural constraint, not a UI preference.
 
-The application must not edit tags, rewrite audio files, delete, move, or rename original music, or modify original embedded artwork or image files. The library subsystem exposes read-only access to source media. Application-owned data may be created, modified, and deleted as needed.
+Playback, scanning, verification and every other subsystem only read source media. The single exception is the tag editor (`docs/TAGGING_SPEC.md`, `docs/TAGGING_PLAN.md`): after the user explicitly confirms a preview and presses Save, it may change tags and artwork (embedded, and external image files such as `cover.jpg`). It writes to a temporary copy, verifies that the audio is unchanged (TAGGING_SPEC §7–8), and only then replaces the original. Audio streams are never re-encoded, and a file is replaced only after its audio payload was verified identical. Removed external images go to the desktop Trash. Music files are never deleted, moved or renamed. Application-owned data may be created, modified, and deleted as needed.
 
 External playlists inside the music library are also read-only on disk. Changes are stored as overrides until the user explicitly copies them back. Exceptions require explicit user authorization and a separate review.
 

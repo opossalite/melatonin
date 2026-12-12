@@ -1,6 +1,6 @@
 # Rules for AI agents working on Melatonin
 
-Read in this order: this file → `docs/ARCHITECTURE.md` → `docs/IMPLEMENTATION_PLAN.md` (pick the first unchecked task) → `Specification.md` for anything unclear.
+Read in this order: this file → `docs/ARCHITECTURE.md` → `docs/IMPLEMENTATION_PLAN.md` (pick the first unchecked task) → `Specification.md` for anything unclear. For tag editing, artwork, verification and ReplayGain work: `docs/TAGGING_PLAN.md` (its §0 decisions override `docs/TAGGING_SPEC.md`).
 
 ## Build environment
 The host is Fedora Silverblue. The toolchain and libraries live in the **`diamond` distrobox (Arch)**. `cargo` on the host is a wrapper that runs inside it automatically. GTK 4.24, libadwaita 1.10 and GStreamer 1.28 are installed there.
@@ -11,9 +11,9 @@ The host is Fedora Silverblue. The toolchain and libraries live in the **`diamon
 - Run isolated (never touch the user's real data): a script exporting `XDG_CONFIG_HOME/XDG_DATA_HOME/XDG_CACHE_HOME` to a scratch dir and `MELATONIN_AUDIO_SINK=fakesink`, then `exec target/debug/melatonin`.
 
 ## Hard rules
-1. **Never modify user music or image files** (spec §18). All filesystem mutation goes through `melatonin_core::fs_safety::AppFs`. Never add `#[allow(clippy::disallowed_methods)]` outside `fs_safety.rs` and test code.
+1. **Never modify user music or image files** (spec §18), with one exception: `melatonin-tagedit`'s save pipeline, after an explicit Save the user confirmed in the preview (`docs/TAGGING_PLAN.md`). It replaces a file only through `AppFs::replace_verified`, which refuses unless the audio was verified identical. All filesystem mutation goes through `melatonin_core::fs_safety::AppFs`. Never add `#[allow(clippy::disallowed_methods)]` outside `fs_safety.rs`, `melatonin-tagedit/src/formats/` and test code.
 2. **Never write to `~/.config/melatonin`.** Settings go to `overrides/config.toml` via `config::write_override`.
-3. **Never call lofty write/save APIs.**
+3. **lofty write/save APIs only in `melatonin-tagedit/src/formats/`**, and only on the temp copy that `AppFs::replace_verified` hands to the write closure. `clippy.toml` bans them everywhere else.
 4. No `unsafe` (workspace lint `unsafe_code = "deny"`).
 5. The UI thread does no blocking I/O, no network, and no DB writes. Use service commands and events.
 6. No hardcoded colours in the UI. Use the `mel-*` CSS classes or `Theme` fields.

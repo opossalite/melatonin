@@ -43,6 +43,8 @@ melatonin-library     lofty metadata, scanner, watcher, regroup, artwork thumbna
 melatonin-playlists   discovery tree, managed edits, overrides, conflicts, PLS import
 melatonin-lyrics      local/embedded/online resolution, cache, providers (LRCLIB …)
 melatonin-audio       GStreamer engine, devices, spectrum DSP, sample tap, waveform
+melatonin-tagedit     tag editing: native tag read/write per format (lofty), audio payload comparison,
+                      embedded checksums, the verified save pipeline (docs/TAGGING_PLAN.md)
 melatonin-mpris       MPRIS2 bridge (stub)
 melatonin-service     background threads wiring everything. UI-toolkit-agnostic API
 melatonin-app         binary `melatonin`: CLI + GTK UI only
@@ -72,7 +74,18 @@ Rules:
 2. AppFs only allows targets under app-owned roots: data dir, cache dir (unrestricted), and managed playlist dirs (playlist files and folders only, so a managed dir inside the music library can never touch audio or images). Paths are canonicalised (symlink escapes refused), `..` is refused, and symlink targets are never written or deleted.
 3. External playlists are written only through `overwrite_external_playlist`, which needs a `UserAuthorization` token. Only the "Copy changes to original" action creates one. It only overwrites existing playlist files.
 4. The config dir is never an allowed root, so the program cannot write there even by mistake.
-5. lofty is only used to read. Regression tests: `fs_safety` tests, `thumbnail_generation_writes_only_to_cache`, and `external_edits_go_to_override_and_original_is_untouched`. Phase 9 adds a whole-library before/after hash test.
+5. lofty writes only in `melatonin-tagedit/src/formats/` (banned elsewhere by `clippy.toml`), on a temp copy inside `AppFs::replace_verified`, which renames it over the original only when the verify closure (payload comparison) says the audio is identical. Library roots are a separate `RootKind::LibraryTagWrites` used only by `replace_verified`, `create_library_file` and `trash_library_file`. Otherwise lofty is only used to read. Regression tests: `fs_safety` tests, `thumbnail_generation_writes_only_to_cache`, and `external_edits_go_to_override_and_original_is_untouched`. Phase 9 adds a whole-library before/after hash test.
+
+## 4b. Tag editing (docs/TAGGING_PLAN.md)
+
+```
+UI (ui/tagedit, edits an EditSession in memory) ──TagEditCommand::Save──► tagedit worker (service)
+  → melatonin_tagedit::save::save_batch → per file: read latest tags → AppFs::replace_verified(
+        write  = formats::write(temp, latest, ops),
+        verify = re-read == tagedit::apply(latest, ops) && payload::compare(original, temp) == Same)
+  → FileReport events → rescan saved paths
+```
+Pure logic (`tagmodel`, `tagedit::apply`, verification statuses) is in `melatonin-core`; format I/O is in `melatonin-tagedit`.
 
 ## 5. Album grouping (deterministic rules; spec §5, §22)
 
@@ -194,3 +207,10 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Backdrop click on a dialog | A capture-phase click on the window closes the visible dialog only if both press and release were outside it |
 | Spectrum colours "classic" | Only the spectrum's own colours change; the seek bar keeps the theme's waveform colours |
 | Saved album corrections / lyrics overrides | Corrections are ignored. Lyrics overrides still load read-only until L.4 |
+| Tag save corrupts audio or loses tags | Temp copy beside the file; commit only if the re-read tags equal `apply(latest, ops)` and the audio payload is byte-identical; re-checked after the commit (`melatonin-tagedit/src/save.rs`, failure-injection tests) |
+| Tags damaged so that only lenient parsing works | Read leniently; `FileTags::preservation_warning` tells the user what a save will drop (formats/mod.rs) |
+| MP4 tags stored per track (`trak.udta`, GStreamer mp4mux) | lofty would duplicate them on save → file is read-only with a reason (formats/mp4.rs) |
+| ID3v2.3 file upgraded to v2.4 on save | The version is taken before ops are applied and passed to `use_id3v23` (formats/mod.rs) |
+| Hard-linked, read-only, other-owner or outside-library file | `replace_verified` refuses; the batch reports it and continues (fs_safety.rs) |
+| Audio or file changed between opening the editor and Save, or during the save | Payload baseline compared at step 3; size+mtime re-checked before the rename (save.rs, fs_safety.rs) |
+| External cover file changed since the editor showed it | Replace/remove compare its SHA-256 first; removal goes to the Trash (save.rs) |
