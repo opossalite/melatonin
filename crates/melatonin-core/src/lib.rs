@@ -7,7 +7,9 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod artwork;
+pub mod cache;
 pub mod config;
+pub mod config_migrate;
 pub mod edit_session;
 pub mod fs_safety;
 pub mod grouping;

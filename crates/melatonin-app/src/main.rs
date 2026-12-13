@@ -6,7 +6,8 @@
 mod ui;
 
 use clap::Parser;
-use melatonin_core::config;
+use melatonin_core::config::{self};
+use melatonin_core::config_migrate;
 use melatonin_core::paths::AppPaths;
 
 #[derive(Parser, Debug)]
@@ -37,6 +38,11 @@ fn main() -> anyhow::Result<()> {
     }
 
     let _log_guard = init_logging(&paths);
+
+    // Old key names in Melatonin's own override file are rewritten once (the loader already honored them in memory).
+    if let Err(e) = config_migrate::migrate_override_file(&melatonin_core::fs_safety::AppFs::new(&paths), &paths) {
+        tracing::warn!("could not update old settings keys: {e}");
+    }
 
     // A broken config must not prevent startup: use defaults and tell the user.
     let (cfg, startup_warnings) = match loaded {

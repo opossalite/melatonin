@@ -35,8 +35,8 @@ roots = []
 exclude_names = ["lost+found", "@eaDir", "$RECYCLE.BIN"]
 # Absolute directory PATHS skipped, together with everything below them.
 exclude_paths = []
-# Skip files and directories whose names start with ".".
-exclude_hidden = true
+# Scan and show files and folders whose names start with ".". Off: they are skipped.
+show_hidden = false
 # Directories with these names are not scanned for albums. Their playlists are
 # picked up as external playlists.
 playlist_dir_names = ["playlist", "playlists", "Playlist", "Playlists"]
@@ -82,6 +82,14 @@ bit_perfect = false
 # Exclusive output: open the ALSA hardware device directly. This blocks every other
 # application from using that device while Melatonin plays. Implies bit_perfect.
 exclusive = false
+# Fade in milliseconds when pausing, stopping, seeking or starting a track by hand, so the
+# sound never stops or starts mid-waveform (which pops). Too short to hear as a fade.
+# Gapless transitions are never faded. 0 = off. Not applied with exclusive/bit-perfect output.
+fade_ms = 15
+# How much sound the output stream buffers, in milliseconds (20 to 1000). 0 = the default, 200. Pausing and seeking
+# wait for what is buffered to play out, so a smaller number feels snappier. Too small can crackle on a busy
+# computer. Takes effect the next time the output is opened (restart Melatonin).
+output_buffer_ms = 0
 # "Previous" restarts the current track if more than this many seconds have played.
 previous_restarts_after_secs = 3.0
 
@@ -91,16 +99,12 @@ previous_restarts_after_secs = 3.0
 theme = "spotify-dark"
 # Placed between multiple artists when displaying them.
 artist_separator = ", "
-# Closing the window keeps playback running. Use Quit (Ctrl+Q) to exit.
-close_to_background = true
 # Show a tray icon (StatusNotifierItem) where the desktop supports one.
 tray_icon = false
 # Desktop notification on track change.
 notifications = false
 # Show the musical spectrum above the playback bar.
 show_spectrum = true
-# Spectrum height in pixels.
-spectrum_height = 96
 # Right-hand "now playing" panel: show the cover.
 now_playing_show_cover = true
 # ... the title and artists (together).
@@ -119,11 +123,16 @@ providers = ["lrclib", "lrcmux", "lyrics.ovh"]
 prefer_synced = true
 # Network timeout per provider, in seconds.
 timeout_secs = 8
+# "Save lyrics…" saves synchronized lyrics as .lrc. Plain lyrics are saved as "txt" or as "lrc" (an LRC file
+# without time stamps).
+plain_extension = "txt"
 
 [spectrum]
+# Height of the spectrum above the playback bar, in pixels.
+height = 96
 # These follow DeaDBeeF Musical Spectrum (ddb_musical_spectrum).
-# Colors: "theme" (the active theme's) or "classic" (the original plugin's red-to-blue on black).
-# Also in the spectrum's right-click menu.
+# Colors: "theme" (the active theme's), "classic" (the original plugin's red-to-blue on black) or "custom"
+# (the colors below). Also in the spectrum's settings window (right-click the spectrum).
 colors = "theme"
 # FFT size, a power of two from 512 to 32768.
 fft_size = 8192
@@ -140,8 +149,9 @@ transpose = 0
 # Displayed amplitude range in dBFS.
 amp_min_db = -60.0
 amp_max_db = 0.0
-# Hermite interpolation for low bands that share an FFT bin.
-interpolate = false
+# Hermite interpolation through the low bands that share an FFT bin: smooth bass instead of steps (as in the
+# original plugin, where it is on by default).
+interpolate = true
 # Redraw interval in ms. 25 ms = 40 fps.
 refresh_ms = 25
 # Peak markers and their gravity. A falloff of -1 disables it.
@@ -153,19 +163,13 @@ peak_delay_ms = 500
 bar_gravity = false
 bar_falloff = 100.0
 bar_delay_ms = 100
-# Leave a 1 px gap between bars.
-gaps = true
 # Horizontal lines every 10 dB behind the bars.
 grid = true
-# Show the frequency, note and level under the mouse pointer, like the original plugin.
+# Show the note under the mouse pointer.
 hover = true
-# Gap between bars in pixels (when gaps is on), and empty space on both sides of each bar (only bars wider than 4 px).
-gap_px = 1
-spacing_px = 0
-# Width of one bar in pixels. 0 fits the bars to the widget. Otherwise they are placed by `align`
-# ("left", "center" or "right"). Only for the "musical" style.
-bar_width_px = 0
-align = "center"
+# Width of each bar as a percentage of the room it has, 1 to 100. 100: the bars touch. A percentage, not pixels,
+# so resizing the window keeps the look. Only for the "musical" style.
+bar_width_percent = 80
 # "fill" (solid bars or area), "outline" (only the edges) or "led" (bars made of thin lines).
 draw = "fill"
 # Shade the columns of the white and the black piano keys behind the bars.
@@ -176,10 +180,21 @@ octave_grid = false
 hover_octaves = true
 # Note names under the bars.
 note_labels = false
+# Level labels (dB) on the left and right edge.
+labels_left = false
+labels_right = false
 # Peak markers in the peak color. false: they take the bar gradient's color at their height.
 peak_color = true
 # Clear the bars and stop redrawing after this much silence, in ms.
 silence_timeout_ms = 3000
+
+# Used when colors = "custom". The gradient runs from the bottom to the top of the bars.
+[spectrum.custom_colors]
+background = "#000000"
+gradient = ["#002064", "#0094a0", "#80ff78", "#ffff00", "#ff8000", "#ff0000"]
+peak = "#a40000"
+grid = "#555555"
+labels = "#ffffff"
 
 [tag_editor]
 # Give a saved file its old modification time. Off: the time changes, so other programs notice the new tags.

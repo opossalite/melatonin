@@ -50,7 +50,7 @@ impl ScanOptions {
                 .iter()
                 .map(|p| melatonin_core::config::expand_tilde(p))
                 .collect(),
-            exclude_hidden: cfg.exclude_hidden,
+            exclude_hidden: !cfg.show_hidden,
             playlist_dir_names: cfg.playlist_dir_names.clone(),
             split: melatonin_core::config::SplitRules {
                 default: cfg.artist_split_separators.clone(),

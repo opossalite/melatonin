@@ -64,6 +64,12 @@ fn id3v2_version(tags: &FileTags) -> Option<u8> {
     tags.block(TagKind::Id3v2).and_then(|b| b.version)
 }
 
+/// Whether this is an MP3 with an ID3v2.3 (or older, which Melatonin reads as 2.3) tag: it cannot store several
+/// values in one field, and ID3v2.4 is the current version.
+pub fn is_id3v23(tags: &FileTags) -> bool {
+    tags.format == crate::tagmodel::AudioFormat::Mp3 && id3v2_version(tags).is_some_and(|v| v <= 3)
+}
+
 /// The ops that set `field` to `values` in one file, WRITING several values the way the profile says for this
 /// file's format (`multi_value`): separate entries, one joined entry, or a joined entry plus an `ARTISTS` list.
 /// A format that cannot store separate values (ID3v2.3) is written joined. One value, or none, is written as is.
@@ -804,6 +810,13 @@ mod tests {
         assert!(!needs_id3v24_upgrade(&p, &tags, &one));
         // Keep (default): never.
         assert!(!needs_id3v24_upgrade(&Profile::default(), &tags, &ops));
+    }
+
+    #[test]
+    fn only_mp3_files_with_id3v23_are_flagged() {
+        assert!(is_id3v23(&mp3(&[], 3)));
+        assert!(!is_id3v23(&mp3(&[], 4)));
+        assert!(!is_id3v23(&flac(&[("ARTIST", "x")])));
     }
 
     #[test]

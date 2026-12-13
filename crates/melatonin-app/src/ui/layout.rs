@@ -5,6 +5,11 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The window never gets smaller than this, and never changes size by itself (a long album name or a longer lyrics
+/// source name must not resize it). Only the user dragging an edge does.
+pub const MIN_WINDOW_WIDTH: i32 = 900;
+pub const MIN_WINDOW_HEIGHT: i32 = 600;
+
 /// Below this width the now-playing panel is hidden.
 pub const HIDE_NOW_PLAYING_BELOW: i32 = 1000;
 /// Below this width the sidebar is hidden too.
@@ -59,8 +64,8 @@ impl Default for Layout {
 impl Layout {
     /// Saved values can be stale (another monitor, hand-edited): clamp them to sane ranges.
     pub fn sanitized(mut self) -> Self {
-        self.window_width = self.window_width.clamp(480, 10_000);
-        self.window_height = self.window_height.clamp(360, 10_000);
+        self.window_width = self.window_width.clamp(MIN_WINDOW_WIDTH, 10_000);
+        self.window_height = self.window_height.clamp(MIN_WINDOW_HEIGHT, 10_000);
         self.sidebar_width = self.sidebar_width.clamp(MIN_SIDEBAR, MAX_SIDEBAR);
         self.now_playing_width = self.now_playing_width.clamp(MIN_NOW_PLAYING, MAX_NOW_PLAYING);
         self
@@ -120,7 +125,7 @@ mod tests {
             ..Layout::default()
         }
         .sanitized();
-        assert_eq!((silly.window_width, silly.window_height), (480, 10_000));
+        assert_eq!((silly.window_width, silly.window_height), (MIN_WINDOW_WIDTH, 10_000));
         assert_eq!(
             (silly.sidebar_width, silly.now_playing_width),
             (MIN_SIDEBAR, MAX_NOW_PLAYING)

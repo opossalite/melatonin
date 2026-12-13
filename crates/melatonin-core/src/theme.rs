@@ -227,8 +227,24 @@ struct SpectrumPalette {
 
 /// The spectrum colors to draw with: the theme's, or the classic palette laid over them (the seek
 /// bar's waveform colors always come from the theme).
-pub fn spectrum_colors(theme: &SpectrumColors, scheme: SpectrumColorScheme) -> SpectrumColors {
+pub fn spectrum_colors(
+    theme: &SpectrumColors,
+    scheme: SpectrumColorScheme,
+    custom: &crate::config::SpectrumCustomColors,
+) -> SpectrumColors {
     match scheme {
+        SpectrumColorScheme::Custom => SpectrumColors {
+            background: custom.background,
+            gradient: if custom.gradient.len() >= 2 {
+                custom.gradient.clone()
+            } else {
+                theme.gradient.clone()
+            },
+            peak: custom.peak,
+            grid: custom.grid,
+            labels: custom.labels,
+            ..theme.clone()
+        },
         SpectrumColorScheme::Theme => theme.clone(),
         SpectrumColorScheme::Classic => {
             let p: SpectrumPalette = toml::from_str(include_str!("../themes/spectrum-classic.toml"))
@@ -529,6 +545,30 @@ pub fn to_css(t: &Theme) -> String {
              gridview.mel-content > child:focus-visible, flowbox.mel-content > flowboxchild:focus-visible \
              { outline: 2px solid currentColor; outline-offset: -2px; }",
         ),
+        // The selected card (one click) shows it on the card itself, in the selection color.
+        format!(
+            "gridview.mel-content > child:selected .mel-card, flowbox.mel-content > flowboxchild:selected .mel-card, \
+             gridview.mel-content > child:selected .mel-card:hover, flowbox.mel-content > flowboxchild:selected .mel-card:hover \
+             {{ background-color: {}; }}",
+            c.selection.to_css()
+        ),
+        // Chip lists: the chips are cards themselves, so the flowbox child around each must draw nothing (it showed a
+        // second box on hover and focus).
+        r(
+            "flowbox.mel-chips > flowboxchild, flowbox.mel-chips > flowboxchild:hover, \
+             flowbox.mel-chips > flowboxchild:selected, flowbox.mel-chips > flowboxchild:focus, \
+             flowbox.mel-chips > flowboxchild:focus-visible { background: none; box-shadow: none; outline: none; padding: 2px; }",
+        ),
+        // The line that shows where a dragged track will land (between rows).
+        format!(
+            ".mel-drop-line {{ background-color: {}; min-height: 2px; border-radius: 1px; }}",
+            c.accent.to_css()
+        ),
+        // The same line drawn on a list row's own edge: above or below it.
+        format!(
+            "row.mel-drop-above {{ box-shadow: inset 0 2px 0 0 {a}; }} row.mel-drop-below {{ box-shadow: inset 0 -2px 0 0 {a}; }}",
+            a = c.accent.to_css()
+        ),
         format!(
             ".mel-row {{ border-radius: {}px; padding: {}px {}px; }}",
             sh.radius_small,
@@ -685,8 +725,12 @@ mod tests {
     fn the_classic_spectrum_palette_replaces_only_the_spectrum_colors() {
         let t = tempfile::tempdir().unwrap();
         let th = load_theme(&dirs(&t), "spotify-dark").unwrap();
-        assert_eq!(spectrum_colors(&th.spectrum, SpectrumColorScheme::Theme), th.spectrum);
-        let c = spectrum_colors(&th.spectrum, SpectrumColorScheme::Classic);
+        let custom = crate::config::SpectrumCustomColors::default();
+        assert_eq!(
+            spectrum_colors(&th.spectrum, SpectrumColorScheme::Theme, &custom),
+            th.spectrum
+        );
+        let c = spectrum_colors(&th.spectrum, SpectrumColorScheme::Classic, &custom);
         assert_eq!(c.gradient.len(), 6);
         assert_eq!(c.gradient[0], Color::parse("#002064").unwrap(), "bottom is dark blue");
         assert_eq!(c.gradient[5], Color::parse("#FF0000").unwrap(), "top is red");
@@ -695,6 +739,30 @@ mod tests {
             c.waveform_played, th.spectrum.waveform_played,
             "the seek bar keeps the theme"
         );
+    }
+
+    #[test]
+    fn custom_spectrum_colors_come_from_the_config_and_start_as_the_classic_palette() {
+        let t = tempfile::tempdir().unwrap();
+        let th = load_theme(&dirs(&t), "spotify-dark").unwrap();
+        let mut custom = crate::config::SpectrumCustomColors::default();
+        let classic = spectrum_colors(&th.spectrum, SpectrumColorScheme::Classic, &custom);
+        let c = spectrum_colors(&th.spectrum, SpectrumColorScheme::Custom, &custom);
+        assert_eq!(
+            (c.background, c.gradient.clone(), c.peak, c.grid, c.labels),
+            (
+                classic.background,
+                classic.gradient,
+                classic.peak,
+                classic.grid,
+                classic.labels
+            )
+        );
+        custom.peak = Color::parse("#123456").unwrap();
+        custom.gradient = vec![Color::parse("#000").unwrap()]; // too short to be a gradient: the theme's is used
+        let c = spectrum_colors(&th.spectrum, SpectrumColorScheme::Custom, &custom);
+        assert_eq!(c.peak, Color::parse("#123456").unwrap());
+        assert_eq!(c.gradient, th.spectrum.gradient);
     }
 
     #[test]

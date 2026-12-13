@@ -1,7 +1,7 @@
 //! The tag editor window (docs/TAGGING_PLAN.md T5, TAGGING_SPEC §6).
 //!
 //! Everything the user changes is staged in memory (`EditSession`). Nothing is written until they
-//! press "Review and save…", read the preview and confirm. The service does the writing.
+//! press "Review and save", read the preview and confirm. The service does the writing.
 //!
 //! STATUS: fields page (profile fields, mixed values shown as a placeholder), raw tag view
 //! (read-only), reorder + "Number by list order", ReplayGain analysis, preview, save with
@@ -198,6 +198,8 @@ struct Editor {
     raw: gtk::Label,
     pending: gtk::Label,
     banner: adw::Banner,
+    /// Shown while an ID3v2.3 file is selected (or among the files, when nothing is selected).
+    id3_banner: adw::Banner,
     toasts: adw::ToastOverlay,
     /// Request ids this window waits for: opening, saving, analyzing.
     open_request: u64,
@@ -219,6 +221,7 @@ enum RowKind {
 #[derive(Clone)]
 enum DropAt {
     Before(PathBuf),
+    After(PathBuf),
     DiscStart(usize),
 }
 
@@ -455,14 +458,22 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, title: &str, paths: Vec<P
     // ---- header ----
     let pending = gtk::Label::new(Some("No changes"));
     pending.add_css_class("mel-dim");
-    let save = gtk::Button::with_label("Review and save…");
+    let save = gtk::Button::with_label("Review and save");
     save.add_css_class("suggested-action");
+    // No close button in the corner: Cancel (and Escape) close the window, asking first when there are edits.
+    let cancel = gtk::Button::with_label("Cancel");
     let header = adw::HeaderBar::new();
+    header.set_show_end_title_buttons(false);
     header.set_title_widget(Some(&switcher));
     header.pack_start(&pending);
     header.pack_end(&save);
+    header.pack_end(&cancel);
     let banner = adw::Banner::new("");
     banner.set_revealed(false);
+    let id3_banner = adw::Banner::new(
+        "This file uses ID3v2.3, which is older than ID3v2.4 and cannot store several values in one tag.",
+    );
+    id3_banner.set_revealed(false);
 
     let split = gtk::Paned::new(gtk::Orientation::Horizontal);
     split.set_start_child(Some(&left));
@@ -472,6 +483,7 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, title: &str, paths: Vec<P
     split.set_position(340);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
     body.append(&banner);
+    body.append(&id3_banner);
     split.set_vexpand(true);
     body.append(&split);
     let toasts = adw::ToastOverlay::new();
@@ -501,6 +513,7 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, title: &str, paths: Vec<P
         raw: raw.clone(),
         pending: pending.clone(),
         banner: banner.clone(),
+        id3_banner: id3_banner.clone(),
         toasts: toasts.clone(),
         open_request: request,
         save_request: 0,
@@ -580,6 +593,20 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, title: &str, paths: Vec<P
         restyle.connect_clicked(move |_| restyle_artists(&ed2));
         let ed2 = ed.clone();
         save.connect_clicked(move |_| review(&ed2));
+        let w = window.clone();
+        cancel.connect_clicked(move |_| w.close());
+        let esc = gtk::ShortcutController::new();
+        esc.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("Escape"),
+            Some(gtk::CallbackAction::new({
+                let w = window.clone();
+                move |_, _| {
+                    w.close();
+                    gtk::glib::Propagation::Stop
+                }
+            })),
+        ));
+        window.add_controller(esc);
     }
     {
         let ed2 = ed.clone();
@@ -668,7 +695,7 @@ fn rebuild_list(ed: &Ed, reselect: &[PathBuf]) {
             row.set_child(Some(&l));
             row.set_selectable(false);
             row.set_activatable(false);
-            row.add_controller(drop_controller(ed, DropAt::DiscStart(d)));
+            row.add_controller(drop_controller(ed, DropAt::DiscStart(d), &row));
             list.append(&row);
             labels.push(l);
             map.push(RowKind::Disc(d));
@@ -687,7 +714,7 @@ fn rebuild_list(ed: &Ed, reselect: &[PathBuf]) {
                     .map(|t| gtk::gdk::ContentProvider::for_value(&t.to_value()))
             });
             row.add_controller(drag);
-            row.add_controller(drop_controller(ed, DropAt::Before(p.clone())));
+            row.add_controller(drop_controller(ed, DropAt::Before(p.clone()), &row));
             list.append(&row);
             labels.push(l);
             map.push(RowKind::Track(p.clone()));
@@ -709,11 +736,56 @@ fn rebuild_list(ed: &Ed, reselect: &[PathBuf]) {
     }
 }
 
-/// A row that accepts a dragged track.
-fn drop_controller(ed: &Ed, at: DropAt) -> gtk::DropTarget {
+/// Mark where a drop on `row` would land with a line above or below it (never a highlight on the whole row).
+fn show_drop_line(row: &gtk::ListBoxRow, below: Option<bool>) {
+    row.remove_css_class("mel-drop-above");
+    row.remove_css_class("mel-drop-below");
+    match below {
+        Some(true) => row.add_css_class("mel-drop-below"),
+        Some(false) => row.add_css_class("mel-drop-above"),
+        None => {}
+    }
+}
+
+/// A row that accepts a dragged track. A drop on its upper half lands before it, on its lower half after it
+/// (a disc heading: at the start of the disc). A line shows which while dragging.
+fn drop_controller(ed: &Ed, at: DropAt, row: &gtk::ListBoxRow) -> gtk::DropTarget {
     let drop = gtk::DropTarget::new(String::static_type(), gtk::gdk::DragAction::MOVE);
     let ed = ed.clone();
-    drop.connect_drop(move |_, value, _, _| {
+    let lower = {
+        let (row, at) = (row.downgrade(), at.clone());
+        move |y: f64| match (row.upgrade(), &at) {
+            (_, DropAt::DiscStart(_)) => true,
+            (Some(row), _) => y >= f64::from(row.height()) / 2.0,
+            (None, _) => false,
+        }
+    };
+    {
+        let (row, lower) = (row.downgrade(), lower.clone());
+        drop.connect_motion(move |_, _, y| {
+            if let Some(row) = row.upgrade() {
+                show_drop_line(&row, Some(lower(y)));
+            }
+            gtk::gdk::DragAction::MOVE
+        });
+    }
+    {
+        let row = row.downgrade();
+        drop.connect_leave(move |_| {
+            if let Some(row) = row.upgrade() {
+                show_drop_line(&row, None);
+            }
+        });
+    }
+    let row = row.downgrade();
+    drop.connect_drop(move |_, value, _, y| {
+        if let Some(row) = row.upgrade() {
+            show_drop_line(&row, None);
+        }
+        let at = match (&at, lower(y)) {
+            (DropAt::Before(p), true) => DropAt::After(p.clone()),
+            (at, _) => at.clone(),
+        };
         let Some(path) = value
             .get::<String>()
             .ok()
@@ -722,7 +794,7 @@ fn drop_controller(ed: &Ed, at: DropAt) -> gtk::DropTarget {
             return false;
         };
         // The rows are rebuilt by the drop, so wait until this drop is over.
-        let (ed, at) = (ed.clone(), at.clone());
+        let ed = ed.clone();
         gtk::glib::idle_add_local_once(move || drop_on(&ed, path, &at));
         true
     });
@@ -734,6 +806,7 @@ fn drop_on(ed: &Ed, dragged: PathBuf, at: &DropAt) {
         let mut e = ed.borrow_mut();
         match at {
             DropAt::Before(t) => e.layout.move_before(&dragged, t),
+            DropAt::After(t) => e.layout.move_after(&dragged, t),
             DropAt::DiscStart(d) => e.layout.move_to(&dragged, *d, 0),
         }
     };
@@ -779,6 +852,21 @@ fn refresh_fields(ed: &Ed) {
             .and_then(|p| e.files.get(p))
             .map(raw_text)
             .unwrap_or_default();
+        // The warning about old ID3 tags covers the selected files, or every file when none is selected.
+        let shown: Vec<&FileTags> = if e.selection.is_empty() {
+            e.files.values().collect()
+        } else {
+            e.selection.iter().filter_map(|p| e.files.get(p)).collect()
+        };
+        let old = shown.iter().filter(|t| edit_session::is_id3v23(t)).count();
+        e.id3_banner.set_title(&match (old, shown.len()) {
+            (1, 1) => "This file uses ID3v2.3, which is older than ID3v2.4 and cannot store several values in one tag."
+                .to_owned(),
+            (n, _) => format!(
+                "{n} of these files use ID3v2.3, which is older than ID3v2.4 and cannot store several values in one tag."
+            ),
+        });
+        e.id3_banner.set_revealed(old > 0);
         (updates, raw, e.busy.clone())
     };
     busy.set(true);
@@ -1124,6 +1212,7 @@ fn refresh_artwork(ed: &Ed) {
     // Add a picture of a chosen type.
     let names: Vec<&str> = PICTURE_TYPES.iter().map(|(_, n)| *n).collect();
     let kinds = gtk::DropDown::from_strings(&names);
+    super::readable::dropdown(&kinds);
     kinds.set_tooltip_text(Some("Type of the new picture"));
     let add = gtk::Button::with_label("Add image…");
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);

@@ -106,6 +106,7 @@ fn fill(ctx: &Ctx, body: &gtk::Box, data: &Rc<SearchData>, query: &str) {
             let album = &data.albums[hit.handle as usize];
             let card = albums::card();
             albums::add_album_drag(ctx, &card);
+            albums::add_album_menu(ctx, &card);
             albums::bind_card(&card, album, &sep, ctx);
             flow.append(&card);
             ids.push(album.id.clone());

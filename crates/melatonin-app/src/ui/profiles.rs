@@ -90,6 +90,7 @@ fn combo(title: &str, subtitle: &str, items: &[&str], selected: u32, on: impl Fn
         .model(&gtk::StringList::new(items))
         .selected(selected)
         .build();
+    super::readable::combo_row(&row);
     row.connect_selected_notify(move |r| on(r.selected()));
     row
 }
@@ -740,6 +741,7 @@ fn copy_dialog(dialog: &adw::PreferencesDialog, w: &Writer, name: &str, current:
     );
     let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let from = gtk::DropDown::from_strings(&sources.iter().map(String::as_str).collect::<Vec<_>>());
+    super::readable::dropdown(&from);
     body.append(&gtk::Label::builder().label("Copy from").xalign(0.0).build());
     body.append(&from);
     let checks: Vec<(Section, gtk::CheckButton)> = Section::ALL
@@ -790,6 +792,7 @@ pub fn new_profile_dialog(dialog: &adw::PreferencesDialog, w: &Writer, refresh: 
     let mut choices = vec!["Built-in defaults".to_owned()];
     choices.extend(names.iter().map(|n| format!("A copy of “{n}”")));
     let from = gtk::DropDown::from_strings(&choices.iter().map(String::as_str).collect::<Vec<_>>());
+    super::readable::dropdown(&from);
     body.append(&name_entry);
     body.append(&gtk::Label::builder().label("Start from").xalign(0.0).build());
     body.append(&from);

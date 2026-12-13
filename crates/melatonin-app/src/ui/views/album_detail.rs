@@ -254,11 +254,19 @@ fn header(
     let title = gtk::Label::new(Some(&album.title));
     title.add_css_class("mel-title-xl");
     title.set_xalign(0.0);
+    // Wraps to three lines, then "…" (and the full name on hover). An ellipsized label has no minimum width of its
+    // own: a long album name must never make the window wider.
     title.set_wrap(true);
+    title.set_lines(3);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title.set_tooltip_text(Some(&album.title));
     let artists = gtk::Label::new(Some(&album.artists.join(sep)));
     artists.add_css_class("mel-title");
     artists.set_xalign(0.0);
     artists.set_wrap(true);
+    artists.set_lines(2);
+    artists.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    artists.set_tooltip_text(Some(&album.artists.join(sep)));
     let mut facts = Vec::new();
     if let Some(y) = album.year {
         facts.push(y.to_string());

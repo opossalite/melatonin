@@ -50,6 +50,8 @@ pub fn build(
         .default_width(saved_layout.window_width)
         .default_height(saved_layout.window_height)
         .maximized(saved_layout.maximized)
+        .width_request(super::layout::MIN_WINDOW_WIDTH)
+        .height_request(super::layout::MIN_WINDOW_HEIGHT)
         .build();
     let toasts = adw::ToastOverlay::new();
 
@@ -75,13 +77,16 @@ pub fn build(
     header.set_title_widget(Some(&search));
     let settings = gtk::Button::from_icon_name("emblem-system-symbolic");
     settings.set_tooltip_text(Some("Settings"));
-    let toggle_right = gtk::ToggleButton::builder()
+    // The button for the right panel opens a menu: show or hide the panel, and what it shows.
+    let toggle_right = gtk::CheckButton::with_label("Show the panel");
+    toggle_right.set_active(saved_layout.now_playing_visible);
+    let right_menu = gtk::MenuButton::builder()
         .icon_name("sidebar-show-right-symbolic")
-        .active(saved_layout.now_playing_visible)
-        .tooltip_text("Show now playing")
+        .tooltip_text("Now playing panel")
         .build();
+    right_menu.update_property(&[gtk::accessible::Property::Label("Now playing panel")]);
     header.pack_end(&settings);
-    header.pack_end(&toggle_right);
+    header.pack_end(&right_menu);
 
     // ---- panels ----
     let sidebar = gtk::ListBox::new();
@@ -210,14 +215,19 @@ pub fn build(
     // dialogs). Both the press and the release must land outside, so a text-selection drag that ends
     // outside the dialog does not close it.
     {
+        // "Outside" = outside the dialog's card (its child), measured in window coordinates. The AdwDialog widget
+        // itself, and `pick()` results inside its widget tree, also cover the dimmed backdrop, so they cannot tell.
         let outside = |window: &adw::ApplicationWindow, x: f64, y: f64| -> bool {
             let Some(dialog) = window.visible_dialog() else {
                 return false;
             };
-            match window.pick(x, y, gtk::PickFlags::DEFAULT) {
-                Some(w) => w != *dialog.upcast_ref::<gtk::Widget>() && !w.is_ancestor(&dialog),
-                None => true,
-            }
+            let card = dialog.child().unwrap_or_else(|| dialog.clone().upcast());
+            let Some(bounds) = card.compute_bounds(window) else {
+                return false;
+            };
+            let outside = !bounds.contains_point(&gtk::graphene::Point::new(x as f32, y as f32));
+            tracing::debug!(x, y, ?outside, card = ?(bounds.x(), bounds.y(), bounds.width(), bounds.height()), "click while a dialog is open");
+            outside
         };
         let click = gtk::GestureClick::new();
         click.set_button(gtk::gdk::BUTTON_PRIMARY);
@@ -242,6 +252,19 @@ pub fn build(
 
     let now_panel = super::nowplaying::NowPlaying::new(&ctx);
     let nowplaying = now_panel.widget().clone();
+    {
+        // The panel's options go under the header button, below "Show the panel".
+        let pop = now_panel.options_popover();
+        if let Some(options) = pop.child().and_downcast::<gtk::Box>() {
+            toggle_right.set_margin_start(6);
+            toggle_right.set_margin_end(6);
+            toggle_right.set_margin_top(3);
+            toggle_right.set_margin_bottom(3);
+            options.prepend(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            options.prepend(&toggle_right);
+        }
+        right_menu.set_popover(Some(&pop));
+    }
 
     let right_paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -428,6 +451,10 @@ pub fn build(
         let toasts = toasts.clone();
         Rc::new(move |t: &str| toasts.add_toast(adw::Toast::new(t)))
     };
+    {
+        let toast_fn = toast_fn.clone();
+        ctx.set_toaster(move |t| toast_fn(t));
+    }
     let reloader = super::reload::Reloader::new(state.clone(), handle.clone(), toast_fn.clone(), {
         let (state, spectrum, playbar, now_panel) =
             (state.clone(), spectrum.clone(), playbar.clone(), now_panel.clone());
@@ -515,23 +542,12 @@ pub fn build(
     window.add_controller(keys);
 
     let hold: super::mpris::BackgroundHold = Default::default();
-    // Closing hides the window when close_to_background is set (playback continues).
+    // Closing the window quits. (Playing on in the background needs the tray applet, L.3.)
     {
-        let state = state.clone();
-        let app = app.clone();
         let handle = handle.clone();
-        let hold = hold.clone();
-        window.connect_close_request(move |w| {
-            if state.borrow().config.interface.close_to_background {
-                w.set_visible(false);
-                // Keep the application alive with no visible window (one guard, however
-                // often the window is closed).
-                hold.borrow_mut().get_or_insert_with(|| app.hold());
-                gtk::glib::Propagation::Stop
-            } else {
-                handle.shutdown();
-                gtk::glib::Propagation::Proceed
-            }
+        window.connect_close_request(move |_| {
+            handle.shutdown();
+            gtk::glib::Propagation::Proceed
         });
     }
 

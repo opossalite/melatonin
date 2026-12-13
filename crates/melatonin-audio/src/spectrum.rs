@@ -7,11 +7,18 @@
 //! [`crate::tap::SpectrumTap`] every `refresh_ms`, then draws `bars()` and `peaks()`
 //! (normalized 0..=1) with theme colors.
 //!
-//! Deviations from the original are documented inline (search "DEVIATION").
+//! Behaves like the original in every step that matters for the picture: the FFT, the window (Hann ×2,
+//! Blackman-Harris ×2.7), the level `10·log10(4·|X|²/N²)`, the band frequency table, the maximum over the bins between
+//! the midpoints to the neighbor keys (`spectrum_get_value`, where band 0 takes band 1's value), the Hermite
+//! interpolation (tension 0.35) over the low-frequency bands that share an FFT bin (`spectrum_bands_fill`,
+//! `create_frequency_table`'s `low_res_indices`), and the gravity of bars and peaks in the original's order.
+//!
+//! Deviations are documented inline (search "DEVIATION"): the bins array has N/2 entries (indexes are clamped to
+//! it), and the interpolation's last control point repeats the final value where the original reads one past its array.
 
 use std::sync::Arc;
 
-use melatonin_core::config::{SpectrumAlign, SpectrumConfig, SpectrumStyle, SpectrumWindow};
+use melatonin_core::config::{SpectrumConfig, SpectrumStyle, SpectrumWindow};
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
 
 /// A4 index in the original's note table (C0 = 0).
@@ -34,10 +41,13 @@ pub struct SpectrumAnalyzer {
     /// Current band level in dB above `amp_min` (0 = floor).
     bars_db: Vec<f64>,
     peaks_db: Vec<f64>,
-    peak_delay: Vec<u32>,
+    peak_delay: Vec<i32>,
     peak_velocity: Vec<f64>,
-    bar_delay: Vec<u32>,
+    bar_delay: Vec<i32>,
     bar_velocity: Vec<f64>,
+    /// `low_res_indices`: the bands where the FFT bin changes in the low-frequency part (plus three after it), which
+    /// are the control points of the interpolation.
+    low_res: Vec<usize>,
 }
 
 impl SpectrumAnalyzer {
@@ -49,6 +59,7 @@ impl SpectrumAnalyzer {
         let window = window_table(cfg.window, n);
         let (frequencies, keys) = frequency_table(cfg, sample_rate.max(1), n, solid_bands);
         let bands = keys.len();
+        let low_res = low_res_indices(&keys);
         Self {
             cfg: cfg.clone(),
             sample_rate,
@@ -66,6 +77,7 @@ impl SpectrumAnalyzer {
             peak_velocity: vec![0.0; bands],
             bar_delay: vec![0; bands],
             bar_velocity: vec![0.0; bands],
+            low_res,
         }
     }
 
@@ -107,8 +119,10 @@ impl SpectrumAnalyzer {
             }
         }
         let range = self.range_db();
-        for b in 0..self.keys.len() {
-            let amp = self.band_value(b);
+        let amps = self.band_amplitudes();
+        for (b, amp) in amps.into_iter().enumerate() {
+            // A band without data (NaN, -inf) reads as the floor.
+            let amp = if amp.is_finite() { amp } else { self.cfg.amp_min_db };
             let level = (amp - self.cfg.amp_min_db).clamp(0.0, range);
             self.set_band(b, level);
         }
@@ -141,38 +155,48 @@ impl SpectrumAnalyzer {
             .map(move |v| (v / r).clamp(0.0, 1.0))
     }
 
-    /// `spectrum_get_value`: max over the bins between the midpoints to the neighbor keys.
-    fn band_value(&self, b: usize) -> f64 {
-        let k1 = self.keys[b] as f64;
-        let k0 = if b > 0 { self.keys[b - 1] as f64 } else { k1 };
-        let k2 = if b + 1 < self.keys.len() {
-            self.keys[b + 1] as f64
-        } else {
-            k1
-        };
+    /// `spectrum_bands_fill`: the level of every band in dB. With `interpolate`, the bands from the first to the last
+    /// control point of `low_res` follow a Hermite curve through the bins' levels (this smooths the bass, where several
+    /// notes fall on the same bin or on neighboring ones); the others take the maximum over their bins.
+    fn band_amplitudes(&self) -> Vec<f64> {
+        let bands = self.keys.len();
+        let mut out = vec![f64::MIN; bands];
+        let mut next = 0;
+        let idx = &self.low_res;
+        if self.cfg.interpolate && idx.len() >= 2 {
+            let y: Vec<f64> = idx
+                .iter()
+                .map(|&b| self.spectrum[self.keys[b].min(self.spectrum.len() - 1)])
+                .collect();
+            for i in 0..idx.len() - 1 {
+                let (x0, x1) = (idx[i], idx[i + 1]);
+                for (band, slot) in out.iter_mut().enumerate().take(x1).skip(x0) {
+                    let mu = (band - x0) as f64 / (x1 - x0) as f64;
+                    *slot = hermite(&y, mu, i as isize - 1, 0.35, 0.0);
+                }
+            }
+            next = idx[idx.len() - 1];
+        }
+        for (band, slot) in out.iter_mut().enumerate().skip(next) {
+            *slot = self.band_value(band);
+        }
+        out
+    }
+
+    /// `spectrum_get_value`: max over the bins between the midpoints to the neighbor keys. Band 0 uses band 1's range.
+    fn band_value(&self, band: usize) -> f64 {
+        let last = self.keys.len() - 1;
+        let band = band.max(1).min(last);
+        let k0 = self.keys[band.saturating_sub(1)] as f64;
+        let k1 = self.keys[band] as f64;
+        let k2 = self.keys[(band + 1).min(last)] as f64;
         let half = self.n / 2;
         let start = (((k1 - k0) / 2.0 + k0).ceil() as usize).min(half - 1);
         let end = (((k2 - k1) / 2.0 + k1).ceil() as usize).min(half - 1);
         if start >= end {
-            if self.cfg.interpolate {
-                return self.interpolated(b);
-            }
             return self.spectrum[end];
         }
         self.spectrum[start..end].iter().copied().fold(f64::MIN, f64::max)
-    }
-
-    /// DEVIATION: the original uses Hermite interpolation over `low_res_indices`.
-    /// Here, low bands that share a bin interpolate linearly in the fractional-bin domain,
-    /// which looks almost the same and is simpler to verify.
-    fn interpolated(&self, b: usize) -> f64 {
-        let exact = self.frequencies[b] * self.n as f64 / self.sample_rate as f64;
-        let i = exact.floor() as usize;
-        let t = exact - i as f64;
-        let half = self.n / 2;
-        let a = self.spectrum[i.min(half - 1)];
-        let c = self.spectrum[(i + 1).min(half - 1)];
-        a + (c - a) * t
     }
 
     /// `spectrum_band_set` + `update_gravity` for bars and peaks.
@@ -185,7 +209,7 @@ impl SpectrumAnalyzer {
                 level,
                 &mut self.bar_delay[b],
                 &mut self.bar_velocity[b],
-                (self.cfg.bar_delay_ms as f64 / refresh).ceil() as u32,
+                (self.cfg.bar_delay_ms / self.cfg.refresh_ms.max(1)) as i32,
                 self.cfg.bar_falloff / 1e6 * refresh,
                 refresh,
             );
@@ -200,7 +224,7 @@ impl SpectrumAnalyzer {
                 bar,
                 &mut self.peak_delay[b],
                 &mut self.peak_velocity[b],
-                (self.cfg.peak_delay_ms as f64 / refresh).ceil() as u32,
+                (self.cfg.peak_delay_ms / self.cfg.refresh_ms.max(1)) as i32,
                 self.cfg.peak_falloff / 1e6 * refresh,
                 refresh,
             );
@@ -210,26 +234,78 @@ impl SpectrumAnalyzer {
     }
 }
 
-/// One gravity step: hold for `delay_ticks`, then fall with increasing velocity.
+/// `spectrum_band_gravity`, in the original's order: while the value is above the target it first holds (the delay
+/// counts down through 0 to -1, so `delay_ticks + 1` ticks), then falls: it moves by the current velocity and only
+/// afterwards speeds up. Reaching the target resets the hold and the velocity.
 fn gravity(
     value: &mut f64,
     target: f64,
-    delay: &mut u32,
+    delay: &mut i32,
     velocity: &mut f64,
-    delay_ticks: u32,
+    delay_ticks: i32,
     accel: f64,
     refresh: f64,
 ) {
-    if target >= *value {
+    if *value > target {
+        if *delay < 0 {
+            *value -= *velocity * refresh;
+            *velocity += accel;
+        } else {
+            *delay -= 1;
+        }
+    }
+    if *value <= target {
         *value = target;
         *delay = delay_ticks;
         *velocity = 0.0;
-    } else if *delay > 0 {
-        *delay -= 1;
-    } else {
-        *velocity += accel;
-        *value = (*value - *velocity * refresh).max(target);
     }
+}
+
+/// `low_res_indices` of `create_frequency_table`: up to the last band that shares its FFT bin with the one before it,
+/// the bands where the bin changes; then the next three bands.
+fn low_res_indices(keys: &[usize]) -> Vec<usize> {
+    if keys.is_empty() {
+        return vec![];
+    }
+    let mut low_res_end = 0;
+    for i in 1..keys.len() {
+        if keys[i] > 0 && keys[i - 1] == keys[i] {
+            low_res_end = i;
+        }
+    }
+    let mut out = Vec::new();
+    let mut last_key = 0;
+    for (i, &key) in keys.iter().enumerate().take(low_res_end + 1) {
+        if key != last_key {
+            out.push(i);
+        }
+        last_key = key;
+    }
+    out.extend(low_res_end + 1..(low_res_end + 4).min(keys.len()));
+    out
+}
+
+/// `hermite_interpolate` (tension, bias as in the original): the curve between `y[start + 1]` and `y[start + 2]` at
+/// `mu` in 0..1. Before the first point the line through the first two is extended. DEVIATION: past the last point
+/// the last value repeats (the original reads one element beyond its array).
+fn hermite(y: &[f64], mu: f64, start: isize, tension: f64, bias: f64) -> f64 {
+    let at = |k: isize| y[(k.max(0) as usize).min(y.len() - 1)];
+    let (y0, start) = if start < 0 {
+        (y[0] - (at(1) - y[0]), -1)
+    } else {
+        (at(start), start)
+    };
+    let (y1, y2, y3) = (at(start + 1), at(start + 2), at(start + 3));
+    let (mu2, mu3) = (mu * mu, mu * mu * mu);
+    let mut m0 = (y1 - y0) * (1.0 + bias) * (1.0 - tension) / 2.0;
+    m0 += (y2 - y1) * (1.0 - bias) * (1.0 - tension) / 2.0;
+    let mut m1 = (y2 - y1) * (1.0 + bias) * (1.0 - tension) / 2.0;
+    m1 += (y3 - y2) * (1.0 - bias) * (1.0 - tension) / 2.0;
+    let a0 = 2.0 * mu3 - 3.0 * mu2 + 1.0;
+    let a1 = mu3 - 2.0 * mu2 + mu;
+    let a2 = mu3 - mu2;
+    let a3 = -2.0 * mu3 + 3.0 * mu2;
+    a0 * y1 + a1 * m0 + a2 * m1 + a3 * y2
 }
 
 /// `window_table_fill`.
@@ -275,65 +351,56 @@ pub fn frequency_table(cfg: &SpectrumConfig, sample_rate: u32, n: usize, solid_b
 }
 
 /// Where the bars go horizontally: the same numbers for drawing and for finding the bar under the pointer.
+///
+/// Every edge is a whole pixel: bars drawn at fractional positions with antialiasing off land on different pixels and
+/// leave hairline gaps. With `bar_width_percent = 100` each bar ends exactly where the next one starts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layout {
     /// Number of bars.
     pub bands: usize,
-    /// Left edge of the first bar's slot.
-    pub x0: f64,
-    /// Distance from one bar's slot to the next.
+    /// Distance from one bar's slot to the next (fractional).
     pub pitch: f64,
-    /// Where the visible bar starts inside its slot (the spacing).
-    pub bar_x: f64,
-    /// Width of the visible bar.
-    pub bar_w: f64,
+    /// Width of a bar as a percentage of its slot.
+    pub percent: f64,
 }
 
 impl Layout {
     pub fn new(cfg: &SpectrumConfig, bands: usize, width: f64) -> Self {
         let bands = bands.max(1);
-        let fit = width / bands as f64;
-        let fixed = cfg.style == SpectrumStyle::Musical && cfg.bar_width_px > 0;
-        let pitch = if fixed {
-            // A fixed width that does not fit shrinks to fit.
-            f64::from(cfg.bar_width_px.clamp(1, 64)).min(fit)
-        } else {
-            fit
-        };
-        let total = pitch * bands as f64;
-        let x0 = match cfg.align {
-            _ if !fixed => 0.0,
-            SpectrumAlign::Left => 0.0,
-            SpectrumAlign::Center => (width - total) / 2.0,
-            SpectrumAlign::Right => width - total,
-        };
-        let gap = if cfg.gaps && pitch > 2.0 {
-            f64::from(cfg.gap_px).min(pitch - 1.0)
-        } else {
-            0.0
-        };
-        let spacing = if cfg.spacing_px > 0 && pitch - gap > 4.0 {
-            f64::from(cfg.spacing_px).min((pitch - gap - 1.0) / 2.0)
-        } else {
-            0.0
-        };
         Self {
             bands,
-            x0,
-            pitch,
-            bar_x: spacing,
-            bar_w: (pitch - gap - 2.0 * spacing).max(1.0),
+            pitch: width / bands as f64,
+            percent: f64::from(cfg.bar_width_percent.clamp(1, 100)),
         }
     }
 
-    /// Left edge of band `i`'s slot.
+    /// Left edge of band `i`'s slot (not snapped).
     pub fn slot_x(&self, i: usize) -> f64 {
-        self.x0 + i as f64 * self.pitch
+        i as f64 * self.pitch
+    }
+
+    /// The slot of band `i` between whole pixels: (left, right).
+    pub fn slot_edges(&self, i: usize) -> (f64, f64) {
+        let left = (i as f64 * self.pitch).round();
+        let right = ((i + 1) as f64 * self.pitch).round();
+        (left, right.max(left + 1.0))
+    }
+
+    /// The visible bar of band `i`, centered in its slot: (left, right) in whole pixels, at least 1 px wide.
+    pub fn bar_edges(&self, i: usize) -> (f64, f64) {
+        let (left, right) = self.slot_edges(i);
+        if self.percent >= 100.0 {
+            return (left, right);
+        }
+        let slot = right - left;
+        let bar = (slot * self.percent / 100.0).round().clamp(1.0, slot);
+        let x = left + ((slot - bar) / 2.0).floor();
+        (x, x + bar)
     }
 
     /// The band whose slot contains `x`.
     pub fn band_at(&self, x: f64) -> Option<usize> {
-        let i = ((x - self.x0) / self.pitch).floor();
+        let i = (x / self.pitch).floor();
         (i >= 0.0 && (i as usize) < self.bands).then_some(i as usize)
     }
 }
@@ -471,6 +538,75 @@ mod tests {
         assert!(bars[30] < 0.2);
     }
 
+    /// Values worked out by hand from `hermite_interpolate` in the original (tension 0.35, bias 0).
+    #[test]
+    fn hermite_matches_the_original_formula() {
+        // A straight line stays a line: the midpoint is the average of the two middle points.
+        assert!((hermite(&[0.0, 10.0, 20.0, 30.0], 0.5, 0, 0.35, 0.0) - 15.0).abs() < 1e-12);
+        // Before the first point the original extends the line through the first two (y0 = 2·y[0] − y[1]).
+        let y = [0.0, 10.0, 20.0];
+        assert_eq!(hermite(&y, 0.0, -1, 0.35, 0.0), 0.0);
+        assert!((hermite(&y, 1.0, -1, 0.35, 0.0) - 10.0).abs() < 1e-12);
+        // The curve passes through its two middle points.
+        let z = [0.0, 5.0, 6.0, 20.0];
+        assert_eq!(hermite(&z, 0.0, 0, 0.35, 0.0), 5.0);
+        assert!((hermite(&z, 1.0, 0, 0.35, 0.0) - 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn low_res_control_points_follow_the_original_rule() {
+        // Bands 1, 2 share bin 3 and band 4 shares bin 4: the low part ends at band 4.
+        let keys = [3, 3, 3, 4, 4, 5, 7, 9, 12, 15];
+        assert_eq!(low_res_indices(&keys), vec![0, 3, 5, 6, 7]);
+        assert_eq!(low_res_indices(&[]), Vec::<usize>::new());
+    }
+
+    /// Regression (user, 2026-12-13): the bass was blocky because notes that share an FFT bin showed the same level.
+    #[test]
+    fn interpolation_removes_the_bass_plateaus() {
+        let plateaus = |interpolate: bool| {
+            let cfg = SpectrumConfig {
+                interpolate,
+                bar_gravity: false,
+                ..SpectrumConfig::default()
+            };
+            let mut a = SpectrumAnalyzer::new(&cfg, 48000, 0);
+            // White noise lights every bin with a different level.
+            let mut x: u32 = 12345;
+            let noise: Vec<f32> = (0..a.fft_size())
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    (x as f32 / u32::MAX as f32 - 0.5) * 0.6
+                })
+                .collect();
+            a.process(&[&noise]);
+            let bars: Vec<f64> = a.bars().take(40).collect();
+            bars.windows(2)
+                .filter(|w| w[0] > 0.0 && (w[0] - w[1]).abs() < 1e-9)
+                .count()
+        };
+        let (off, on) = (plateaus(false), plateaus(true));
+        assert!(off >= 8, "without interpolation there are steps: {off}");
+        assert!(on < off / 2, "with interpolation the bass is smooth: {on} vs {off}");
+    }
+
+    /// The original subtracts the velocity first and only then speeds up, and holds one tick longer than its delay.
+    #[test]
+    fn gravity_follows_the_originals_order() {
+        let (mut value, mut delay, mut velocity) = (10.0, 0, 0.0);
+        let mut seen = vec![];
+        for _ in 0..4 {
+            gravity(&mut value, 0.0, &mut delay, &mut velocity, 2, 1.0, 1.0);
+            seen.push(value);
+        }
+        assert_eq!(seen, vec![10.0, 10.0, 9.0, 7.0]);
+        // Reaching the target resets the hold and the velocity.
+        gravity(&mut value, 100.0, &mut delay, &mut velocity, 2, 1.0, 1.0);
+        assert_eq!((value, delay, velocity), (100.0, 2, 0.0));
+    }
+
     #[test]
     fn silence_and_gravity() {
         let cfg = SpectrumConfig::default();
@@ -575,45 +711,51 @@ mod tests {
         assert!(grid_lines(&cfg, 120.0, 0.0).is_empty());
     }
     #[test]
-    fn layout_fits_or_places_fixed_bars() {
-        let mut cfg = SpectrumConfig::default();
-        let l = Layout::new(&cfg, 100, 1000.0);
-        assert_eq!((l.x0, l.pitch, l.bar_w), (0.0, 10.0, 9.0));
-        assert_eq!(l.band_at(25.0), Some(2));
-        assert_eq!(l.band_at(1000.0), None);
-        // Fixed 4 px bars: centered, right, left; too wide shrinks to fit.
-        cfg.bar_width_px = 4;
-        cfg.align = SpectrumAlign::Center;
-        let l = Layout::new(&cfg, 100, 1000.0);
-        assert_eq!((l.x0, l.pitch), (300.0, 4.0));
-        assert_eq!(l.band_at(299.0), None);
-        assert_eq!(l.band_at(300.0), Some(0));
-        cfg.align = SpectrumAlign::Right;
-        assert_eq!(Layout::new(&cfg, 100, 1000.0).x0, 600.0);
-        cfg.align = SpectrumAlign::Left;
-        assert_eq!(Layout::new(&cfg, 100, 1000.0).x0, 0.0);
-        cfg.bar_width_px = 20;
-        assert_eq!(Layout::new(&cfg, 100, 1000.0).pitch, 10.0);
-        // The solid style ignores the fixed width.
-        cfg.style = SpectrumStyle::Solid;
-        cfg.bar_width_px = 4;
-        assert_eq!(Layout::new(&cfg, 1000, 1000.0).pitch, 1.0);
+    fn full_width_bars_touch_with_no_gap_anywhere() {
+        // 126 bars (one per semitone) in an awkward width: slot edges fall between pixels.
+        let cfg = SpectrumConfig {
+            bar_width_percent: 100,
+            ..Default::default()
+        };
+        for width in [1669.0, 1273.0, 900.0, 1000.0] {
+            let l = Layout::new(&cfg, 126, width);
+            assert_eq!(l.bar_edges(0).0, 0.0);
+            for i in 0..125 {
+                assert_eq!(
+                    l.bar_edges(i).1,
+                    l.bar_edges(i + 1).0,
+                    "gap after bar {i} in {width} px"
+                );
+            }
+            assert_eq!(
+                l.bar_edges(125).1,
+                width.round(),
+                "reaches the right edge in {width} px"
+            );
+            assert!(
+                (0..126).all(|i| l.bar_edges(i).0.fract() == 0.0 && l.bar_edges(i).1.fract() == 0.0),
+                "whole pixels"
+            );
+        }
     }
 
     #[test]
-    fn layout_gap_and_spacing() {
+    fn bar_width_is_a_share_of_the_slot() {
         let mut cfg = SpectrumConfig {
-            gap_px: 2,
-            spacing_px: 1,
+            bar_width_percent: 50,
             ..Default::default()
         };
-        let l = Layout::new(&cfg, 50, 1000.0); // pitch 20
-        assert_eq!((l.bar_x, l.bar_w), (1.0, 20.0 - 2.0 - 2.0));
-        cfg.gaps = false;
-        assert_eq!(Layout::new(&cfg, 50, 1000.0).bar_w, 18.0);
-        // Narrow bars get neither gap nor spacing.
-        let l = Layout::new(&cfg, 500, 1000.0); // pitch 2
-        assert_eq!((l.bar_x, l.bar_w), (0.0, 2.0));
+        let l = Layout::new(&cfg, 100, 1000.0); // slots of 10 px
+        assert_eq!(l.bar_edges(3), (32.0, 37.0), "5 px, centered in 30..40");
+        assert_eq!(l.band_at(25.0), Some(2));
+        assert_eq!(l.band_at(1000.0), None);
+        // Whatever the percentage, a bar is at least 1 px wide and stays inside its slot.
+        cfg.bar_width_percent = 1;
+        let l = Layout::new(&cfg, 100, 1000.0);
+        let (a, b) = l.bar_edges(7);
+        assert!(b - a >= 1.0 && a >= 70.0 && b <= 80.0, "{a} {b}");
+        let narrow = Layout::new(&cfg, 500, 500.0); // 1 px slots
+        assert_eq!(narrow.bar_edges(10), (10.0, 11.0));
     }
 
     #[test]

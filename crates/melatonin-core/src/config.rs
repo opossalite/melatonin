@@ -300,7 +300,8 @@ pub struct LibraryConfig {
     pub roots: Vec<PathBuf>,
     pub exclude_names: Vec<String>,
     pub exclude_paths: Vec<PathBuf>,
-    pub exclude_hidden: bool,
+    /// Scan and show files and folders whose names start with ".". Default off.
+    pub show_hidden: bool,
     pub playlist_dir_names: Vec<String>,
     pub watch: bool,
     pub network_rescan_minutes: u32,
@@ -372,6 +373,10 @@ pub struct PlaybackConfig {
     pub clipping_prevention: bool,
     pub bit_perfect: bool,
     pub exclusive: bool,
+    /// Short fade (ms) on pause, stop, seek and when a track is started by hand; 0 = off.
+    pub fade_ms: u32,
+    /// Length of the output stream's buffer in ms; 0 = the sink's default (200 ms).
+    pub output_buffer_ms: u32,
     pub previous_restarts_after_secs: f64,
 }
 
@@ -380,11 +385,9 @@ pub struct PlaybackConfig {
 pub struct InterfaceConfig {
     pub theme: String,
     pub artist_separator: String,
-    pub close_to_background: bool,
     pub tray_icon: bool,
     pub notifications: bool,
     pub show_spectrum: bool,
-    pub spectrum_height: u32,
     pub now_playing_show_cover: bool,
     pub now_playing_show_title: bool,
     pub now_playing_show_tech: bool,
@@ -398,6 +401,8 @@ pub struct LyricsConfig {
     pub providers: Vec<String>,
     pub prefer_synced: bool,
     pub timeout_secs: u32,
+    /// Extension of saved plain (unsynchronized) lyrics: "txt" or "lrc" (an LRC file without time stamps).
+    pub plain_extension: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,15 +432,6 @@ pub enum SpectrumDraw {
     Led,
 }
 
-/// Where the bars sit when they do not fill the width (`bar_width_px`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SpectrumAlign {
-    Left,
-    Center,
-    Right,
-}
-
 /// Which colors the spectrum uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -444,12 +440,45 @@ pub enum SpectrumColorScheme {
     Theme,
     /// The original plugin's colors (red to blue on black).
     Classic,
+    /// The colors in `[spectrum.custom_colors]`.
+    Custom,
+}
+
+/// The spectrum's own colors, used when `spectrum.colors = "custom"`. Starts as the classic palette.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpectrumCustomColors {
+    pub background: crate::theme::Color,
+    /// Bottom to top.
+    pub gradient: Vec<crate::theme::Color>,
+    pub peak: crate::theme::Color,
+    pub grid: crate::theme::Color,
+    pub labels: crate::theme::Color,
+}
+
+impl Default for SpectrumCustomColors {
+    fn default() -> Self {
+        let c = |s: &str| crate::theme::Color::parse(s).expect("valid built-in color");
+        Self {
+            background: c("#000000"),
+            gradient: ["#002064", "#0094a0", "#80ff78", "#ffff00", "#ff8000", "#ff0000"]
+                .iter()
+                .map(|s| c(s))
+                .collect(),
+            peak: c("#a40000"),
+            grid: c("#555555"),
+            labels: c("#ffffff"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpectrumConfig {
+    /// Height of the spectrum above the playback bar, in pixels.
+    pub height: u32,
     pub colors: SpectrumColorScheme,
+    pub custom_colors: SpectrumCustomColors,
     pub fft_size: u32,
     pub window: SpectrumWindow,
     pub style: SpectrumStyle,
@@ -468,19 +497,13 @@ pub struct SpectrumConfig {
     pub bar_gravity: bool,
     pub bar_falloff: f64,
     pub bar_delay_ms: u32,
-    pub gaps: bool,
     /// Horizontal lines every 10 dB behind the bars.
     pub grid: bool,
     /// Show the frequency, note and level under the mouse pointer.
     pub hover: bool,
-    /// Gap between bars in pixels, when `gaps` is on.
-    pub gap_px: u32,
-    /// Empty space on both sides of each bar in pixels (only for bars wider than 4 px).
-    pub spacing_px: u32,
-    /// Width of one bar in pixels. 0 fits the bars to the widget.
-    pub bar_width_px: u32,
-    /// Where the bars sit when `bar_width_px` leaves room.
-    pub align: SpectrumAlign,
+    /// Width of each bar as a percentage of the room it has (1 to 100). 100 = the bars touch. The window's size
+    /// changes the room, so a percentage, not pixels, keeps the look.
+    pub bar_width_percent: u32,
     pub draw: SpectrumDraw,
     /// Shade the columns of the white piano keys.
     pub white_keys: bool,
@@ -492,6 +515,9 @@ pub struct SpectrumConfig {
     pub hover_octaves: bool,
     /// Note names under the bars.
     pub note_labels: bool,
+    /// Level labels (dB) on the left and right edge, next to the lines every 10 dB.
+    pub labels_left: bool,
+    pub labels_right: bool,
     /// Peak markers in the peak color. Off: they take the bar gradient's color at their height.
     pub peak_color: bool,
     pub silence_timeout_ms: u32,
@@ -503,7 +529,7 @@ impl Default for LibraryConfig {
             roots: vec![],
             exclude_names: vec!["lost+found".into(), "@eaDir".into(), "$RECYCLE.BIN".into()],
             exclude_paths: vec![],
-            exclude_hidden: true,
+            show_hidden: false,
             playlist_dir_names: vec![
                 "playlist".into(),
                 "playlists".into(),
@@ -548,6 +574,8 @@ impl Default for PlaybackConfig {
             clipping_prevention: true,
             bit_perfect: false,
             exclusive: false,
+            fade_ms: 15,
+            output_buffer_ms: 0,
             previous_restarts_after_secs: 3.0,
         }
     }
@@ -558,11 +586,9 @@ impl Default for InterfaceConfig {
         Self {
             theme: "spotify-dark".into(),
             artist_separator: ", ".into(),
-            close_to_background: true,
             tray_icon: false,
             notifications: false,
             show_spectrum: true,
-            spectrum_height: 96,
             now_playing_show_cover: true,
             now_playing_show_title: true,
             now_playing_show_tech: false,
@@ -578,6 +604,7 @@ impl Default for LyricsConfig {
             providers: vec!["lrclib".into(), "lrcmux".into(), "lyrics.ovh".into()],
             prefer_synced: true,
             timeout_secs: 8,
+            plain_extension: "txt".into(),
         }
     }
 }
@@ -586,7 +613,9 @@ impl Default for SpectrumConfig {
     fn default() -> Self {
         // Defaults mirror ddb_musical_spectrum's config.c.
         Self {
+            height: 96,
             colors: SpectrumColorScheme::Theme,
+            custom_colors: SpectrumCustomColors::default(),
             fft_size: 8192,
             window: SpectrumWindow::Hann,
             style: SpectrumStyle::Musical,
@@ -596,7 +625,7 @@ impl Default for SpectrumConfig {
             transpose: 0,
             amp_min_db: -60.0,
             amp_max_db: 0.0,
-            interpolate: false,
+            interpolate: true,
             refresh_ms: 25,
             peaks: true,
             peak_falloff: 50.0,
@@ -604,19 +633,17 @@ impl Default for SpectrumConfig {
             bar_gravity: false,
             bar_falloff: 100.0,
             bar_delay_ms: 100,
-            gaps: true,
             grid: true,
             hover: true,
-            gap_px: 1,
-            spacing_px: 0,
-            bar_width_px: 0,
-            align: SpectrumAlign::Center,
+            bar_width_percent: 80,
             draw: SpectrumDraw::Fill,
             white_keys: false,
             black_keys: false,
             octave_grid: false,
             hover_octaves: true,
             note_labels: false,
+            labels_left: false,
+            labels_right: false,
             peak_color: true,
             silence_timeout_ms: 3000,
         }
@@ -664,11 +691,45 @@ pub enum ConfigError {
     Write(#[from] crate::fs_safety::SafetyError),
 }
 
+/// A problem found in a settings file while loading, listed in Settings → Advanced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigNotice {
+    /// A key Melatonin does not know (a typo, or left over from an older version). It is ignored.
+    Unknown { file: PathBuf, key: String },
+    /// A key with an old name or place (still honored this run); `new` is `None` when the option was removed.
+    Renamed {
+        file: PathBuf,
+        old: String,
+        new: Option<String>,
+    },
+}
+
+impl ConfigNotice {
+    pub fn file(&self) -> &Path {
+        match self {
+            ConfigNotice::Unknown { file, .. } | ConfigNotice::Renamed { file, .. } => file,
+        }
+    }
+
+    /// One plain-language line, without the file name.
+    pub fn describe(&self) -> String {
+        match self {
+            ConfigNotice::Unknown { key, .. } => format!("`{key}` is not a Melatonin setting and is ignored"),
+            ConfigNotice::Renamed {
+                old, new: Some(new), ..
+            } => format!("`{old}` is now called `{new}`"),
+            ConfigNotice::Renamed { old, new: None, .. } => format!("`{old}` was removed and does nothing"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
     pub config: Config,
     /// Human-readable warnings (unknown keys etc.), shown in the UI / log.
     pub warnings: Vec<String>,
+    /// The same problems, structured, for Settings → Advanced.
+    pub notices: Vec<ConfigNotice>,
 }
 
 /// Read and merge all layers. A missing file is not an error; a malformed one is
@@ -677,11 +738,23 @@ pub fn load(paths: &AppPaths) -> Result<LoadedConfig, ConfigError> {
     let mut merged: toml::Table = toml::from_str(DEFAULT_CONFIG_TOML).expect("embedded default config must parse");
     let default_table = merged.clone();
     let mut warnings = Vec::new();
+    let mut notices = Vec::new();
 
     for file in [paths.config_file(), paths.override_config_file()] {
-        if let Some(layer) = read_layer(&file)? {
+        if let Some((layer, applied)) = read_layer(&file)? {
+            for a in applied {
+                notices.push(ConfigNotice::Renamed {
+                    file: file.clone(),
+                    old: a.from,
+                    new: a.to,
+                });
+            }
             for unknown in unknown_keys(&default_table, &layer, "") {
                 warnings.push(format!("{}: unknown key `{unknown}` (ignored)", file.display()));
+                notices.push(ConfigNotice::Unknown {
+                    file: file.clone(),
+                    key: unknown,
+                });
             }
             drop_replaced_profiles(&mut merged, &layer);
             deep_merge(&mut merged, layer);
@@ -692,7 +765,11 @@ pub fn load(paths: &AppPaths) -> Result<LoadedConfig, ConfigError> {
     let config: Config = toml::Value::Table(merged)
         .try_into()
         .map_err(|e: toml::de::Error| ConfigError::Invalid(e.to_string()))?;
-    Ok(LoadedConfig { config, warnings })
+    Ok(LoadedConfig {
+        config,
+        warnings,
+        notices,
+    })
 }
 
 /// Marks a `[profiles.<name>]` table that is the whole profile: an earlier layer's table of that name is dropped
@@ -726,7 +803,8 @@ fn drop_deleted_profiles(merged: &mut toml::Table) {
     }
 }
 
-fn read_layer(path: &Path) -> Result<Option<toml::Table>, ConfigError> {
+/// One file's table, with old key names already migrated in memory (`config_migrate`), and what was migrated.
+fn read_layer(path: &Path) -> Result<Option<(toml::Table, Vec<crate::config_migrate::Applied>)>, ConfigError> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -737,10 +815,13 @@ fn read_layer(path: &Path) -> Result<Option<toml::Table>, ConfigError> {
             });
         }
     };
-    toml::from_str(&text).map(Some).map_err(|e| ConfigError::Parse {
-        path: path.into(),
-        message: e.to_string(),
-    })
+    let (text, applied) = crate::config_migrate::migrate_text(&text);
+    toml::from_str(&text)
+        .map(|t| Some((t, applied)))
+        .map_err(|e| ConfigError::Parse {
+            path: path.into(),
+            message: e.to_string(),
+        })
 }
 
 /// Deep-merge `top` into `base`. Tables merge recursively; everything else replaces.
@@ -1040,6 +1121,62 @@ roots = ["/o"]
         assert!(matches!(load(&paths), Err(ConfigError::Parse { .. })));
         std::fs::write(paths.config_file(), "[playback]\nreplaygain = \"loud\"\n").unwrap();
         assert!(matches!(load(&paths), Err(ConfigError::Invalid(_))));
+    }
+
+    /// Renamed keys keep working from both files; the user's own config.toml is never rewritten (docs/UI_FEEDBACK_2026-12-13.md B1).
+    #[test]
+    fn old_key_names_still_load_and_are_reported() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = AppPaths::rooted_at(t.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let user_text = "[library]\nexclude_hidden = false\n[interface]\nclose_to_background = false\n";
+        std::fs::write(paths.config_file(), user_text).unwrap();
+        let fs = AppFs::new(&paths);
+        fs.create_dir_all(&paths.overrides_dir()).unwrap();
+        fs.write_atomic(
+            &paths.override_config_file(),
+            b"[interface]\nspectrum_height = 160\nbogus = 1\n",
+        )
+        .unwrap();
+        let loaded = load(&paths).unwrap();
+        assert_eq!(loaded.config.spectrum.height, 160);
+        assert!(
+            loaded.config.library.show_hidden,
+            "exclude_hidden = false means show_hidden"
+        );
+        assert!(loaded.notices.contains(&ConfigNotice::Renamed {
+            file: paths.override_config_file(),
+            old: "interface.spectrum_height".into(),
+            new: Some("spectrum.height".into()),
+        }));
+        assert!(loaded.notices.contains(&ConfigNotice::Renamed {
+            file: paths.config_file(),
+            old: "interface.close_to_background".into(),
+            new: None,
+        }));
+        assert!(
+            loaded
+                .notices
+                .iter()
+                .any(|n| matches!(n, ConfigNotice::Unknown { key, .. } if key == "interface.bogus"))
+        );
+        assert_eq!(std::fs::read_to_string(paths.config_file()).unwrap(), user_text);
+        // The override file IS rewritten, once.
+        let applied = crate::config_migrate::migrate_override_file(&fs, &paths).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(
+            crate::config_migrate::migrate_override_file(&fs, &paths)
+                .unwrap()
+                .is_empty()
+        );
+        let after = load(&paths).unwrap();
+        assert_eq!(after.config.spectrum.height, 160);
+        assert!(
+            !after
+                .notices
+                .iter()
+                .any(|n| n.file() == paths.override_config_file() && matches!(n, ConfigNotice::Renamed { .. }))
+        );
     }
 
     #[test]

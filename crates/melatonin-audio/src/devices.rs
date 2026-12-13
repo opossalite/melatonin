@@ -177,6 +177,31 @@ impl Drop for DeviceWatcher {
     }
 }
 
+/// Whether a PulseAudio server (on Fedora/Arch: PipeWire's `pipewire-pulse`) can be reached.
+/// `pulsesink` is preferred over `pipewiresink`: with `pipewiresink` every stream start produced
+/// xruns and an audible stutter on a USB DAC (pw-top ERR 3–9 per start, 0 with pulsesink;
+/// docs/UI_FEEDBACK_2026-12-13.md A3). A cheap check (an env var and one `stat`).
+pub fn pulse_server_available() -> bool {
+    pulse_server_reachable(
+        std::env::var_os("PULSE_SERVER").is_some(),
+        std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::Path::new(&d).join("pulse/native").exists()),
+    )
+}
+
+/// Pure part of [`pulse_server_available`]: an explicit `PULSE_SERVER`, or the native socket in the runtime dir.
+pub fn pulse_server_reachable(env_server_set: bool, runtime_socket_exists: Option<bool>) -> bool {
+    env_server_set || runtime_socket_exists == Some(true)
+}
+
+/// The `pulsesink` `device` name for an output id. `pipewire-pulse` names each sink after the
+/// PipeWire node, so `pw:<node.name>` maps to `<node.name>`. Other ids have no PulseAudio name.
+pub fn pulse_device_name(device_id: &str) -> Option<&str> {
+    device_id
+        .strip_prefix("pw:")
+        .or_else(|| device_id.strip_prefix("pulse:"))
+        .filter(|n| !n.is_empty())
+}
+
 /// ALSA hardware outputs for exclusive mode (even when PipeWire hides the ALSA provider).
 pub fn alsa_hw_devices() -> Vec<(OutputDevice, gst::Device)> {
     let Some(provider) = gst::DeviceProviderFactory::by_name("alsadeviceprovider") else {
@@ -205,4 +230,32 @@ pub fn alsa_hw_devices() -> Vec<(OutputDevice, gst::Device)> {
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pulse_server_detection() {
+        assert!(pulse_server_reachable(true, None));
+        assert!(pulse_server_reachable(false, Some(true)));
+        assert!(!pulse_server_reachable(false, Some(false)));
+        assert!(!pulse_server_reachable(false, None));
+    }
+
+    #[test]
+    fn pipewire_ids_map_to_pulse_sink_names() {
+        assert_eq!(
+            pulse_device_name("pw:alsa_output.usb-Schiit_Audio_Schiit_Modius-00.analog-stereo"),
+            Some("alsa_output.usb-Schiit_Audio_Schiit_Modius-00.analog-stereo")
+        );
+        assert_eq!(
+            pulse_device_name("pulse:bluez_output.00_11.1"),
+            Some("bluez_output.00_11.1")
+        );
+        assert_eq!(pulse_device_name("alsa:hw:2"), None);
+        assert_eq!(pulse_device_name(DEFAULT_DEVICE_ID), None);
+        assert_eq!(pulse_device_name("pw:"), None);
+    }
 }

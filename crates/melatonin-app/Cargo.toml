@@ -20,6 +20,7 @@ melatonin-storage = { version = "0.1.0", path = "../melatonin-storage" }
 melatonin-tagedit = { version = "0.1.0", path = "../melatonin-tagedit" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+toml = "1.2.3"
 toml_edit = "0.25.21"
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
@@ -35,4 +36,3 @@ path = "src/main.rs"
 [dev-dependencies]
 melatonin-testkit = { path = "../melatonin-testkit" }
 tempfile = "3.27.0"
-toml = "1.2.3"

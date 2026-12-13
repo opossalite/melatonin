@@ -144,6 +144,7 @@ mod tests {
         Ok(LoadedConfig {
             config: c,
             warnings: vec![],
+            notices: vec![],
         })
     }
 

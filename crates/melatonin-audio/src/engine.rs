@@ -5,8 +5,9 @@
 //! ```text
 //! audio-filter = [rgvolume ! rglimiter !] tee ─┬─► (to playsink / audio-sink)
 //!                                              └─► queue(leaky) ! audioconvert ! F32 ! appsink → SpectrumTap
-//! audio-sink   = element created from the chosen GstDevice (pipewiresink,
-//!                alsasink hw:… for exclusive, …) or the default sink
+//! audio-sink   = pulsesink (through pipewire-pulse) for the default output and for PipeWire
+//!                devices, because pipewiresink stutters at each stream start; the GstDevice's
+//!                own element otherwise (alsasink hw:… for exclusive, …)
 //! ```
 //!
 //! Gapless: the controller keeps the NEXT file registered with [`Engine::set_next`]. On
@@ -15,7 +16,9 @@
 //! is emitted and the controller advances its queue. If nothing is registered, playback
 //! ends with [`EngineEvent::EndOfStream`].
 //!
-//! Bit-perfect mode: no rgvolume/rglimiter, `native-audio` flag (no audioconvert or
+//! Fades: pause, stop, seek and manual starts fade over `fade_ms` (`fade.rs`); gapless transitions do not.
+//!
+//! Bit-perfect mode: no fades, no rgvolume/rglimiter, `native-audio` flag (no audioconvert or
 //! audioresample inside playsink), no soft volume, volume locked at 100%.
 //!
 //! Threading: all methods may be called from any thread. Bus messages are handled on
@@ -36,6 +39,7 @@ use melatonin_core::config::{PlaybackConfig, ReplayGainMode};
 use parking_lot::Mutex;
 
 use crate::devices::{self, DEFAULT_DEVICE_ID, DeviceWatcher, OutputDevice};
+use crate::fade::Fade;
 use crate::tap::SpectrumTap;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +50,11 @@ pub struct EngineSettings {
     pub clipping_prevention: bool,
     pub bit_perfect: bool,
     pub exclusive: bool,
+    /// Fade length in ms for pause, stop, seek and manual starts (0 = off). Not applied in bit-perfect mode.
+    pub fade_ms: u32,
+    /// Length of the sound server stream's buffer in ms (0 = the sink's default, 200 ms). A shorter buffer makes
+    /// pausing and seeking react sooner; too short can crackle.
+    pub output_buffer_ms: u32,
 }
 
 impl From<&PlaybackConfig> for EngineSettings {
@@ -58,6 +67,8 @@ impl From<&PlaybackConfig> for EngineSettings {
             // Exclusive implies bit-perfect: there is nothing to gain from DSP on a hw device we own.
             bit_perfect: c.bit_perfect || c.exclusive,
             exclusive: c.exclusive,
+            fade_ms: c.fade_ms,
+            output_buffer_ms: c.output_buffer_ms,
         }
     }
 }
@@ -125,6 +136,8 @@ struct Inner {
     sink_override: Option<String>,
     /// The sound card held for exclusive mode (card number, reservation).
     reservation: Mutex<Option<(String, crate::reserve::Reservation)>>,
+    /// Fades around manual transport changes (`fade.rs`); its probe exists only outside bit-perfect mode.
+    fade: Arc<Fade>,
 }
 
 pub struct Engine {
@@ -154,6 +167,7 @@ impl Engine {
         gst::init().map_err(|e| EngineError::Init(e.to_string()))?;
         let playbin = make("playbin")?;
         let tap = Arc::new(SpectrumTap::new());
+        let fade = Arc::new(Fade::new(settings.fade_ms));
         let inner = Arc::new(Inner {
             playbin,
             tap,
@@ -172,6 +186,7 @@ impl Engine {
             shutdown: AtomicBool::new(false),
             sink_override,
             reservation: Mutex::new(None),
+            fade,
         });
         inner.configure_pipeline()?;
 
@@ -195,6 +210,12 @@ impl Engine {
         })
     }
 
+    /// The audio output element, for tests that inspect what reaches it.
+    #[doc(hidden)]
+    pub fn audio_sink(&self) -> Option<gst::Element> {
+        self.inner.playbin.property::<Option<gst::Element>>("audio-sink")
+    }
+
     pub fn spectrum_tap(&self) -> Arc<SpectrumTap> {
         Arc::clone(&self.inner.tap)
     }
@@ -212,9 +233,12 @@ impl Engine {
         *i.queued.lock() = None;
         *i.last_group.lock() = None;
         i.restarting.store(false, Ordering::SeqCst);
+        // Fade the old track out before cutting it, and the new one in (both only when something is audible).
+        self.fade_out_and_wait();
         *i.current.lock() = Some(path.to_path_buf());
         i.tap.clear();
         let uri = path_to_uri(path)?;
+        i.fade.fade_in_after_flush();
         i.playbin
             .set_state(gst::State::Ready)
             .map_err(|e| EngineError::Gst(e.to_string()))?;
@@ -246,8 +270,56 @@ impl Engine {
         }
     }
 
+    /// Pause after a short fade-out. The sink still holds audio that was faded to silence, so the stream is
+    /// moved back to where the silence starts: resuming loses nothing and fades in from there.
     pub fn pause(&self) {
-        let _ = self.inner.playbin.set_state(gst::State::Paused);
+        let i = &self.inner;
+        let silent = self.fade_out_and_wait();
+        let _ = i.playbin.set_state(gst::State::Paused);
+        if i.fade_enabled() {
+            if let Some(t) = silent {
+                let cut_rt = i.sink_stream_to_running_ns(t);
+                i.fade.fade_in_after_flush();
+                let _ = i.playbin.state(gst::ClockTime::from_seconds(2));
+                // Keep the spectrum's history across the seek-back (it looks as it did before the fades existed).
+                if let Some(rt) = cut_rt {
+                    i.tap.continue_after(rt);
+                }
+                let sought = i.playbin.seek_simple(
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                    gst::ClockTime::from_nseconds(t),
+                );
+                if sought.is_err() {
+                    i.tap.cancel_continue();
+                }
+            } else {
+                i.fade.fade_in();
+            }
+        }
+    }
+
+    /// While playing (outside bit-perfect mode): fade out, then wait until the silence is audible. Returns the
+    /// stream time (ns) where the silence starts. Blocks the caller (the player thread) for about the sink's
+    /// buffered time; never longer than the ramp plus 800 ms.
+    fn fade_out_and_wait(&self) -> Option<u64> {
+        let i = &self.inner;
+        if !i.fade_enabled() || i.playbin.current_state() != gst::State::Playing {
+            return None;
+        }
+        i.fade.fade_out();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(u64::from(i.fade.ramp_ms()) + 800);
+        while Instant::now() < deadline {
+            if let Some(silent) = i.fade.silent_from_ns()
+                && i.sink_position_ns().is_some_and(|p| p >= silent)
+            {
+                tracing::trace!(waited_ms = started.elapsed().as_millis() as u64, "fade-out audible");
+                return Some(silent);
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        tracing::debug!("fade-out: gave up waiting for the silence to be audible");
+        i.fade.silent_from_ns()
     }
 
     pub fn stop(&self) {
@@ -255,23 +327,34 @@ impl Engine {
         *i.next.lock() = None;
         *i.queued.lock() = None;
         i.restarting.store(false, Ordering::SeqCst);
+        self.fade_out_and_wait();
         let _ = i.playbin.set_state(gst::State::Ready);
+        i.fade.fade_in_after_flush();
         i.tap.clear();
         let _ = i.events.send(EngineEvent::StateChanged(PlayState::Stopped));
     }
 
     pub fn seek(&self, ms: u64) {
+        self.fade_out_and_wait();
+        self.inner.fade.fade_in_after_flush();
         let _ = self.inner.playbin.seek_simple(
             gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
             gst::ClockTime::from_mseconds(ms),
         );
     }
 
+    /// Position of the audio at the output. Not `playbin`'s answer: that is the furthest sink, and the spectrum's
+    /// unsynced appsink runs ahead of the output by playsink's queue (about 1 s), which made lyrics and the seek bar early.
     pub fn position_ms(&self) -> Option<u64> {
         self.inner
-            .playbin
-            .query_position::<gst::ClockTime>()
-            .map(|t| t.mseconds())
+            .sink_position_ns()
+            .or_else(|| {
+                self.inner
+                    .playbin
+                    .query_position::<gst::ClockTime>()
+                    .map(|t| t.nseconds())
+            })
+            .map(|ns| ns / 1_000_000)
     }
 
     pub fn duration_ms(&self) -> Option<u64> {
@@ -286,7 +369,17 @@ impl Engine {
     }
 
     /// Running time (ns) of the audio currently coming out of the speakers.
+    /// From the output's position when it has one: while paused after the pause's seek-back, the pipeline's own
+    /// running time is stale (it resets only on resume), and the frozen spectrum would show a later moment.
+    /// During playback both agree to the ms (measured through pulsesink).
     pub fn audible_running_time(&self) -> Option<u64> {
+        if let Some(rt) = self
+            .inner
+            .sink_position_ns()
+            .and_then(|p| self.inner.sink_stream_to_running_ns(p))
+        {
+            return Some(rt);
+        }
         let rt = self.inner.playbin.current_running_time()?.nseconds();
         Some(rt.saturating_sub(self.inner.latency_ns.load(Ordering::Relaxed)))
     }
@@ -396,6 +489,13 @@ impl Inner {
         self.playbin.set_property("audio-filter", &self.build_filter(&s)?);
         let sink = self.build_sink(&s)?;
         self.watch_sink_formats(&sink);
+        // The fade runs on the sink's input: upstream of playsink's queue it would be ~1 s ahead of the speakers.
+        if !s.bit_perfect
+            && s.fade_ms > 0
+            && let Some(pad) = sink.static_pad("sink")
+        {
+            self.install_fade_probe(&pad);
+        }
         self.playbin.set_property("audio-sink", &sink);
         let vol = if s.bit_perfect { 1.0 } else { *self.user_volume.lock() };
         self.playbin.set_property("volume", vol);
@@ -429,7 +529,74 @@ impl Inner {
         });
     }
 
+    /// Stream position (ns) of the audio output itself. `playbin`'s own position query answers with the
+    /// furthest sink, which includes the spectrum's unsynced appsink: that runs ahead of what is audible.
+    fn sink_position_ns(&self) -> Option<u64> {
+        let sink = self.playbin.property::<Option<gst::Element>>("audio-sink")?;
+        sink.query_position::<gst::ClockTime>().map(|t| t.nseconds())
+    }
+
+    /// Running time of a stream time at the audio output (both are per-segment; the spectrum tap uses running time).
+    fn sink_stream_to_running_ns(&self, stream_ns: u64) -> Option<u64> {
+        let sink = self.playbin.property::<Option<gst::Element>>("audio-sink")?;
+        let event = sink.static_pad("sink")?.sticky_event::<gst::event::Segment>(0)?;
+        let seg = event.segment().downcast_ref::<gst::ClockTime>()?.clone();
+        let ts = seg.position_from_stream_time(gst::ClockTime::from_nseconds(stream_ns))?;
+        seg.to_running_time(ts).map(|t| t.nseconds())
+    }
+
+    fn fade_enabled(&self) -> bool {
+        let s = self.settings.lock();
+        !s.bit_perfect && s.fade_ms > 0
+    }
+
+    /// Apply [`Fade`] to the buffers entering the audio sink. Outside bit-perfect mode the filter bin makes them
+    /// F32; any other format is passed through unfaded.
+    fn install_fade_probe(&self, pad: &gst::Pad) {
+        let fade = Arc::clone(&self.fade);
+        pad.add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |pad, info| {
+                if let Some(gst::PadProbeData::Event(ev)) = &info.data {
+                    if let gst::EventView::Segment(_) = ev.view() {
+                        fade.on_segment();
+                    }
+                    return gst::PadProbeReturn::Ok;
+                }
+                if !fade.is_active() {
+                    return gst::PadProbeReturn::Ok;
+                }
+                let Some(audio) = pad
+                    .current_caps()
+                    .and_then(|c| gst_audio::AudioInfo::from_caps(&c).ok())
+                    .filter(|a| a.format() == gst_audio::AUDIO_FORMAT_F32)
+                else {
+                    return gst::PadProbeReturn::Ok;
+                };
+                let segment = pad.sticky_event::<gst::event::Segment>(0);
+                if let Some(gst::PadProbeData::Buffer(buffer)) = &mut info.data {
+                    let stream_ns = buffer.pts().map(|pts| {
+                        segment
+                            .as_ref()
+                            .and_then(|e| {
+                                e.segment()
+                                    .downcast_ref::<gst::ClockTime>()
+                                    .and_then(|s| s.to_stream_time(pts))
+                            })
+                            .unwrap_or(pts)
+                            .nseconds()
+                    });
+                    if let Ok(mut map) = buffer.make_mut().map_writable() {
+                        fade.process_f32_bytes(map.as_mut_slice(), audio.channels() as usize, audio.rate(), stream_ns);
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+    }
+
     fn build_filter(&self, s: &EngineSettings) -> Result<gst::Element, EngineError> {
+        self.fade.set_ramp_ms(s.fade_ms);
         let bin = gst::Bin::with_name("melatonin-filter");
         let mut chain: Vec<gst::Element> = Vec::new();
         if !s.bit_perfect && s.replaygain != ReplayGainMode::Off {
@@ -475,7 +642,10 @@ impl Inner {
             .property_from_str("leaky", "downstream")
             .property("max-size-buffers", 0u32)
             .property("max-size-bytes", 0u32)
-            .property("max-size-time", 300_000_000u64)
+            // More than playsink's ~1 s queue: while paused the appsink blocks in preroll, and a shorter leaky queue
+            // dropped the audio queued for right after the resume (the spectrum went blank for ~0.8 s). Still leaky,
+            // so analysis can never stall playback.
+            .property("max-size-time", 2_000_000_000u64)
             .build()
             .map_err(|_| EngineError::MissingElement("queue"))?;
         let convert = make("audioconvert")?;
@@ -552,12 +722,23 @@ impl Inner {
                     self.fallback(&wanted, &reason);
                     return self.default_sink();
                 }
+                // Shared outputs go through pulsesink when possible (see `devices::pulse_server_available`).
+                if !s.exclusive
+                    && let Some(name) = devices::pulse_device_name(&wanted)
+                    && devices::pulse_server_available()
+                    && let Ok(e) = make("pulsesink")
+                {
+                    e.set_property("device", name);
+                    *self.reservation.lock() = None;
+                    tune_sink(&e, s.output_buffer_ms);
+                    return Ok(e);
+                }
                 match dev.create_element(None) {
                     Ok(e) => {
                         if !s.exclusive {
                             *self.reservation.lock() = None;
                         }
-                        tune_sink(&e);
+                        tune_sink(&e, s.output_buffer_ms);
                         return Ok(e);
                     }
                     Err(e) => self.fallback(&wanted, &e.to_string()),
@@ -600,10 +781,14 @@ impl Inner {
     /// The system's output. Leaving exclusive mode hands the card back to the sound server.
     fn default_sink(&self) -> Result<gst::Element, EngineError> {
         *self.reservation.lock() = None;
-        let sink = make("pipewiresink")
-            .or_else(|_| make("pulsesink"))
-            .or_else(|_| make("autoaudiosink"))?;
-        tune_sink(&sink);
+        // pulsesink first: pipewiresink stutters at every stream start (`devices::pulse_server_available`).
+        let sink = if devices::pulse_server_available() {
+            make("pulsesink").or_else(|_| make("pipewiresink"))
+        } else {
+            make("pipewiresink").or_else(|_| make("pulsesink"))
+        }
+        .or_else(|_| make("autoaudiosink"))?;
+        tune_sink(&sink, self.settings.lock().output_buffer_ms);
         Ok(sink)
     }
 
@@ -777,7 +962,15 @@ impl Inner {
 }
 
 /// Nice-to-have properties, set only if this sink has them.
-fn tune_sink(sink: &gst::Element) {
+fn tune_sink(sink: &gst::Element, buffer_ms: u32) {
+    // `pulsesink` buffers `buffer-time` µs; the wait before a pause is audible grows with it (docs A4).
+    if buffer_ms > 0 && sink.find_property("buffer-time").is_some() {
+        let buffer_us = i64::from(buffer_ms.clamp(20, 1000)) * 1000;
+        sink.set_property("buffer-time", buffer_us);
+        if sink.find_property("latency-time").is_some() {
+            sink.set_property("latency-time", (buffer_us / 4).min(10_000));
+        }
+    }
     if sink.find_property("client-name").is_some() {
         sink.set_property("client-name", "Melatonin");
     }

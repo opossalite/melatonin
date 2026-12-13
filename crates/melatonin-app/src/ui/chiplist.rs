@@ -87,6 +87,7 @@ pub fn row_with_setter(
     }
     let flow = gtk::FlowBox::new();
     flow.set_selection_mode(gtk::SelectionMode::None);
+    flow.add_css_class("mel-chips");
     flow.set_max_children_per_line(8);
     flow.set_homogeneous(false);
     outer.append(&flow);

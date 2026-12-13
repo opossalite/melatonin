@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use melatonin_audio::spectrum::SpectrumAnalyzer;
-use melatonin_core::config::{SpectrumAlign, SpectrumDraw, SpectrumStyle};
 use melatonin_service::ServiceHandle;
 
 use super::Shared;
@@ -21,7 +20,6 @@ use super::ctx::Ctx;
 pub struct Spectrum {
     area: gtk::DrawingArea,
     inner: std::rc::Weak<RefCell<Inner>>,
-    actions: gtk::gio::SimpleActionGroup,
 }
 
 struct Inner {
@@ -38,12 +36,12 @@ struct Inner {
 
 impl Spectrum {
     pub fn new(ctx: &Ctx, state: Shared, handle: ServiceHandle) -> Self {
-        let height = state.borrow().config.interface.spectrum_height as i32;
+        let height = state.borrow().config.spectrum.height as i32;
         let area = gtk::DrawingArea::builder().content_height(height).hexpand(true).build();
         area.add_css_class("mel-spectrum");
         area.set_visible(state.borrow().config.interface.show_spectrum);
         area.update_property(&[gtk::accessible::Property::Label("Musical spectrum")]);
-        let actions = install_menu(ctx, &area, &state);
+        install_menu(ctx, &area);
         let inner = Rc::new(RefCell::new(Inner {
             analyzer: None,
             last_update: Instant::now(),
@@ -122,8 +120,9 @@ impl Spectrum {
                     let st = state.borrow();
                     (st.theme.clone(), st.config.spectrum.clone())
                 };
-                // The theme's colors, or the original plugin's (right-click menu).
-                let colors = melatonin_core::theme::spectrum_colors(&theme.spectrum, cfg.colors);
+                let border = theme.colors.border;
+                // The theme's colors, the original plugin's, or the user's own (settings window).
+                let colors = melatonin_core::theme::spectrum_colors(&theme.spectrum, cfg.colors, &cfg.custom_colors);
                 let mut st = inner.borrow_mut();
                 let bands = st.analyzer.as_ref().map_or_else(
                     || (cfg.note_max.clamp(0, 143) - cfg.note_min.clamp(0, 143) + 1).max(1) as usize,
@@ -136,6 +135,11 @@ impl Spectrum {
                 draw_static_cached(&mut st.static_layer, area.scale_factor(), cr, &frame, &cfg, &colors);
                 let Some(an) = st.analyzer.as_ref() else { return };
                 draw_bars(cr, &frame, &cfg, &colors, an);
+                // A 1 px line along the top edge separates the spectrum from the content above it.
+                set_color(cr, border, 1.0);
+                cr.set_antialias(gtk::cairo::Antialias::None);
+                cr.rectangle(0.0, 0.0, f64::from(w), 1.0);
+                let _ = cr.fill();
                 if cfg.hover
                     && let Some((px, py)) = st.pointer
                 {
@@ -151,16 +155,17 @@ impl Spectrum {
         Self {
             area,
             inner: Rc::downgrade(&inner),
-            actions,
         }
     }
 
     /// Re-read the settings that were only applied once at construction.
     pub fn apply_config(&self, state: &Shared) {
-        let i = &state.borrow().config.interface;
-        self.area.set_visible(i.show_spectrum);
-        self.area.set_content_height(i.spectrum_height as i32);
-        sync_menu_state(&self.actions, &state.borrow().config);
+        let (show, height) = {
+            let st = state.borrow();
+            (st.config.interface.show_spectrum, st.config.spectrum.height)
+        };
+        self.area.set_visible(show);
+        self.area.set_content_height(height as i32);
         // Spectrum settings (gravity, ranges, FFT size...) are baked into the analyzer: rebuild it.
         if let Some(inner) = self.inner.upgrade() {
             inner.borrow_mut().analyzer = None;
@@ -259,13 +264,14 @@ fn draw_static(
                 continue;
             }
             set_color(cr, colors.labels, if black { 0.06 } else { 0.157 });
-            cr.rectangle(f.layout.slot_x(i), 0.0, (f.layout.pitch - 1.0).max(1.0), f.plot_h);
+            let (left, right) = f.layout.slot_edges(i);
+            cr.rectangle(left, 0.0, right - left, f.plot_h);
             let _ = cr.fill();
         }
         if cfg.octave_grid {
             set_color(cr, colors.grid, 1.0);
             for i in (0..f.layout.bands).filter(|i| sp::is_c(first + *i as i32)) {
-                let x = f.layout.slot_x(i).round() + 0.5;
+                let x = f.layout.slot_edges(i).0 + 0.5;
                 cr.move_to(x, 0.0);
                 cr.line_to(x, f.plot_h);
             }
@@ -280,6 +286,25 @@ fn draw_static(
             cr.line_to(f.w, y);
         }
         let _ = cr.stroke();
+    }
+    if cfg.labels_left || cfg.labels_right {
+        cr.set_antialias(gtk::cairo::Antialias::Default);
+        cr.set_font_size(9.0);
+        set_color(cr, colors.labels, 0.8);
+        for (y, db) in sp::grid_lines(cfg, f.plot_h, 10.0) {
+            let text = format!("{db:.0}");
+            let Ok(ext) = cr.text_extents(&text) else { continue };
+            // Hugging the line from below, except the top one, which would leave the widget.
+            let ty = (y + ext.height() + 2.0).min(f.plot_h - 1.0);
+            if cfg.labels_left {
+                cr.move_to(3.0, ty);
+                let _ = cr.show_text(&text);
+            }
+            if cfg.labels_right {
+                cr.move_to(f.w - ext.width() - 3.0, ty);
+                let _ = cr.show_text(&text);
+            }
+        }
     }
     if cfg.note_labels && musical {
         cr.set_antialias(gtk::cairo::Antialias::Default);
@@ -335,14 +360,15 @@ fn draw_bars(
             if bh < 1.0 {
                 continue;
             }
-            let x = l.slot_x(i).round() + l.bar_x;
+            let (x, right) = l.bar_edges(i);
+            let bar_w = right - x;
             match cfg.draw {
-                SpectrumDraw::Fill => cr.rectangle(x, f.plot_h - bh, l.bar_w, bh),
-                SpectrumDraw::Outline => cr.rectangle(x + 0.5, f.plot_h - bh + 0.5, (l.bar_w - 1.0).max(0.0), bh - 1.0),
+                SpectrumDraw::Fill => cr.rectangle(x, f.plot_h - bh, bar_w, bh),
+                SpectrumDraw::Outline => cr.rectangle(x + 0.5, f.plot_h - bh + 0.5, (bar_w - 1.0).max(0.0), bh - 1.0),
                 SpectrumDraw::Led => {
                     let mut y = f.plot_h;
                     while y > f.plot_h - bh {
-                        cr.rectangle(x, y - 1.0, l.bar_w, 1.0);
+                        cr.rectangle(x, y - 1.0, bar_w, 1.0);
                         y -= 2.0;
                     }
                 }
@@ -410,7 +436,8 @@ fn draw_bars(
         for (i, p) in an.peaks().enumerate().take(l.bands) {
             if p > 0.0 {
                 let y = top(p).min(f.plot_h - 1.0).floor();
-                cr.rectangle(l.slot_x(i).round() + l.bar_x, y, l.bar_w, 1.0);
+                let (x, right) = l.bar_edges(i);
+                cr.rectangle(x, y, right - x, 1.0);
             }
         }
         let _ = cr.fill();
@@ -431,204 +458,61 @@ fn draw_hover(
         return;
     };
     let l = &f.layout;
+    let (left, right) = l.slot_edges(hover.band);
     set_color(cr, colors.labels, 0.15);
-    cr.rectangle(l.slot_x(hover.band), 0.0, l.pitch.max(1.0), f.plot_h);
+    cr.rectangle(left, 0.0, right - left, f.plot_h);
     let _ = cr.fill();
     if cfg.hover_octaves && cfg.style == melatonin_core::config::SpectrumStyle::Musical {
         cr.set_antialias(gtk::cairo::Antialias::None);
         cr.set_line_width(1.0);
         set_color(cr, colors.peak, 1.0);
         for b in melatonin_audio::spectrum::octave_bands(hover.band, l.bands) {
-            let x = l.slot_x(b).round() + 0.5;
+            let x = l.slot_edges(b).0 + 0.5;
             cr.move_to(x, 0.0);
             cr.line_to(x, f.plot_h);
         }
         let _ = cr.stroke();
     }
-    let text = hover.readout();
+    // Only the note's name, just below the pointer (above it near the bottom), kept inside the widget.
+    let text = &hover.note;
     cr.set_antialias(gtk::cairo::Antialias::Default);
     cr.set_font_size(11.0);
-    if let Ok(ext) = cr.text_extents(&text) {
-        let x = if px > f.w / 2.0 { 6.0 } else { f.w - ext.width() - 6.0 };
+    if let Ok(ext) = cr.text_extents(text) {
+        let x = (px - ext.width() / 2.0).clamp(2.0, (f.w - ext.width() - 2.0).max(2.0));
+        let below = py + 24.0;
+        let y = if below + 2.0 <= f.plot_h {
+            below
+        } else {
+            (py - 10.0).max(ext.height() + 2.0)
+        };
         set_color(cr, colors.labels, 1.0);
-        cr.move_to(x, ext.height() + 4.0);
-        let _ = cr.show_text(&text);
+        cr.move_to(x, y);
+        let _ = cr.show_text(text);
     }
 }
 
-/// The on/off settings in the right-click menu: (key under `[spectrum]`, label).
-const BOOLS: [(&str, &str); 11] = [
-    ("peaks", "Peak markers"),
-    ("peak_color", "Peaks in the peak color"),
-    ("bar_gravity", "Bars fall slowly"),
-    ("gaps", "Gaps between bars"),
-    ("grid", "Lines every 10 dB"),
-    ("white_keys", "Shade white keys"),
-    ("black_keys", "Shade black keys"),
-    ("octave_grid", "Line at every C"),
-    ("hover_octaves", "Octave lines under the pointer"),
-    ("note_labels", "Note names"),
-    ("hover", "Show note and level under the pointer"),
-];
-
-/// How the on/off settings are grouped in the menu (section title, keys).
-const BOOL_SECTIONS: &[(&str, &[&str])] = &[
-    ("Bars", &["peaks", "peak_color", "bar_gravity", "gaps"]),
-    (
-        "Background",
-        &["grid", "white_keys", "black_keys", "octave_grid", "note_labels"],
-    ),
-    ("Pointer", &["hover", "hover_octaves"]),
-];
-
-type Options = &'static [(&'static str, &'static str)];
-
-/// The settings with a short list of values: (key, menu section title, (value, label)s, stored as a number).
-const CHOICES: [(&str, &str, Options, bool); 6] = [
-    (
-        "style",
-        "Style",
-        &[("musical", "One bar per note"), ("solid", "Continuous curve")],
-        false,
-    ),
-    (
-        "draw",
-        "Drawing",
-        &[("fill", "Filled"), ("outline", "Outline"), ("led", "LED lines")],
-        false,
-    ),
-    (
-        "align",
-        "Bar position",
-        &[("left", "Left"), ("center", "Center"), ("right", "Right")],
-        false,
-    ),
-    (
-        "bar_width_px",
-        "Bar width",
-        &[
-            ("0", "Fit the window"),
-            ("2", "2 px"),
-            ("3", "3 px"),
-            ("4", "4 px"),
-            ("6", "6 px"),
-            ("8", "8 px"),
-            ("12", "12 px"),
-        ],
-        true,
-    ),
-    (
-        "gap_px",
-        "Gap",
-        &[("1", "1 px"), ("2", "2 px"), ("3", "3 px"), ("4", "4 px")],
-        true,
-    ),
-    (
-        "spacing_px",
-        "Space around bars",
-        &[("0", "None"), ("1", "1 px"), ("2", "2 px"), ("3", "3 px")],
-        true,
-    ),
-];
-
-/// Heights offered in the right-click menu: (action value, label, pixels).
-const HEIGHTS: [(&str, &str, u32); 3] = [
-    ("small", "Small", 64),
-    ("medium", "Medium", 96),
-    ("large", "Large", 160),
-];
-
-/// The `spectrum.*` actions behind the right-click menu, and the menu itself (plan 10.6.2).
-/// Every choice is written to the overrides file through the window's config writer.
-fn install_menu(ctx: &Ctx, area: &gtk::DrawingArea, state: &Shared) -> gtk::gio::SimpleActionGroup {
-    use gtk::gio;
-    let group = gio::SimpleActionGroup::new();
-    // Toggles (spectrum.<key>).
-    for key in BOOLS.iter().map(|b| b.0) {
-        let action = gio::SimpleAction::new_stateful(key, None, &false.to_variant());
-        let ctx = ctx.clone();
-        action.connect_activate(move |a, _| {
-            let now = a.state().and_then(|s| s.get::<bool>()).unwrap_or(false);
-            ctx.set_config_bool(&["spectrum", key], !now);
-        });
-        group.add_action(&action);
-    }
-    // Choices stored as text or as a number (spectrum.<key>).
-    for (key, _, _, numeric) in CHOICES {
-        let action = gio::SimpleAction::new_stateful(key, Some(gtk::glib::VariantTy::STRING), &"".to_variant());
-        let ctx = ctx.clone();
-        action.connect_activate(move |_, p| {
-            let Some(v) = p.and_then(|p| p.str()) else { return };
-            let item = match (numeric, v.parse::<i64>()) {
-                (true, Ok(n)) => toml_edit::value(n),
-                (true, Err(_)) => return,
-                (false, _) => toml_edit::value(v),
-            };
-            ctx.set_config_item(&["spectrum", key], item);
-        });
-        group.add_action(&action);
-    }
-    // Color scheme: theme | classic.
-    let colors = gio::SimpleAction::new_stateful("colors", Some(gtk::glib::VariantTy::STRING), &"theme".to_variant());
-    {
-        let ctx = ctx.clone();
-        colors.connect_activate(move |_, p| {
-            if let Some(v) = p.and_then(|p| p.str()) {
-                ctx.set_config_item(&["spectrum", "colors"], toml_edit::value(v));
-            }
-        });
-    }
-    group.add_action(&colors);
-    // Height presets.
-    let height = gio::SimpleAction::new_stateful("height", Some(gtk::glib::VariantTy::STRING), &"medium".to_variant());
-    {
-        let ctx = ctx.clone();
-        height.connect_activate(move |_, p| {
-            if let Some((_, _, px)) = p.and_then(|p| p.str()).and_then(|v| HEIGHTS.iter().find(|h| h.0 == v)) {
-                ctx.set_config_item(&["interface", "spectrum_height"], toml_edit::value(i64::from(*px)));
-            }
-        });
-    }
-    group.add_action(&height);
-    area.insert_action_group("spectrum", Some(&group));
-    sync_menu_state(&group, &state.borrow().config);
-
-    let menu = gio::Menu::new();
-    let colors = gio::Menu::new();
-    colors.append(Some("Theme colors"), Some("spectrum.colors::theme"));
-    colors.append(Some("Classic (original plugin)"), Some("spectrum.colors::classic"));
-    menu.append_section(Some("Colors"), &colors);
-    for (section, keys) in BOOL_SECTIONS {
-        let m = gio::Menu::new();
-        for key in *keys {
-            if let Some((k, label)) = BOOLS.iter().find(|b| b.0 == *key).map(|b| (b.0, b.1)) {
-                m.append(Some(label), Some(&format!("spectrum.{k}")));
-            }
-        }
-        menu.append_section(Some(section), &m);
-    }
-    for (key, title, options, _) in CHOICES {
-        let m = gio::Menu::new();
-        for (value, label) in options.iter() {
-            m.append(Some(label), Some(&format!("spectrum.{key}::{value}")));
-        }
-        menu.append_section(Some(title), &m);
-    }
-    let heights = gio::Menu::new();
-    for (value, label, _) in HEIGHTS {
-        heights.append(Some(label), Some(&format!("spectrum.height::{value}")));
-    }
-    menu.append_section(Some("Height"), &heights);
-
+/// Right-clicking the spectrum offers its settings window (B3.6).
+fn install_menu(ctx: &Ctx, area: &gtk::DrawingArea) {
     let click = gtk::GestureClick::new();
     click.set_button(gtk::gdk::BUTTON_SECONDARY);
     let weak = area.downgrade();
+    let ctx = ctx.clone();
     click.connect_pressed(move |_, _, x, y| {
         let Some(area) = weak.upgrade() else { return };
-        let pop = gtk::PopoverMenu::from_model(Some(&menu));
+        let item = gtk::Button::with_label("Spectrum settings…");
+        item.add_css_class("flat");
+        let pop = gtk::Popover::new();
+        pop.set_child(Some(&item));
         pop.set_parent(&area);
         pop.set_has_arrow(false);
         pop.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        {
+            let (ctx, area, pop) = (ctx.clone(), area.clone(), pop.clone());
+            item.connect_clicked(move |_| {
+                pop.popdown();
+                super::spectrum_settings::open(&ctx, &area);
+            });
+        }
         pop.connect_closed(|p| {
             let p = p.clone();
             gtk::glib::idle_add_local_once(move || p.unparent());
@@ -636,85 +520,4 @@ fn install_menu(ctx: &Ctx, area: &gtk::DrawingArea, state: &Shared) -> gtk::gio:
         pop.popup();
     });
     area.add_controller(click);
-    group
-}
-
-/// Show the current settings as the menu's check marks and radio buttons.
-fn sync_menu_state(group: &gtk::gio::SimpleActionGroup, cfg: &melatonin_core::config::Config) {
-    use gtk::gio::prelude::*;
-    let set_bool = |name: &str, on: bool| {
-        if let Some(a) = group.lookup_action(name).and_downcast::<gtk::gio::SimpleAction>() {
-            a.set_state(&on.to_variant());
-        }
-    };
-    for (key, on) in [
-        ("peaks", cfg.spectrum.peaks),
-        ("peak_color", cfg.spectrum.peak_color),
-        ("bar_gravity", cfg.spectrum.bar_gravity),
-        ("gaps", cfg.spectrum.gaps),
-        ("grid", cfg.spectrum.grid),
-        ("white_keys", cfg.spectrum.white_keys),
-        ("black_keys", cfg.spectrum.black_keys),
-        ("octave_grid", cfg.spectrum.octave_grid),
-        ("hover_octaves", cfg.spectrum.hover_octaves),
-        ("note_labels", cfg.spectrum.note_labels),
-        ("hover", cfg.spectrum.hover),
-    ] {
-        set_bool(key, on);
-    }
-    let set_str = |name: &str, v: &str| {
-        if let Some(a) = group.lookup_action(name).and_downcast::<gtk::gio::SimpleAction>() {
-            a.set_state(&v.to_variant());
-        }
-    };
-    set_str(
-        "colors",
-        match cfg.spectrum.colors {
-            melatonin_core::config::SpectrumColorScheme::Theme => "theme",
-            melatonin_core::config::SpectrumColorScheme::Classic => "classic",
-        },
-    );
-    let c = &cfg.spectrum;
-    for (key, value) in [
-        (
-            "style",
-            if c.style == SpectrumStyle::Musical {
-                "musical"
-            } else {
-                "solid"
-            },
-        ),
-        (
-            "draw",
-            match c.draw {
-                SpectrumDraw::Fill => "fill",
-                SpectrumDraw::Outline => "outline",
-                SpectrumDraw::Led => "led",
-            },
-        ),
-        (
-            "align",
-            match c.align {
-                SpectrumAlign::Left => "left",
-                SpectrumAlign::Center => "center",
-                SpectrumAlign::Right => "right",
-            },
-        ),
-    ] {
-        set_str(key, value);
-    }
-    for (key, value) in [
-        ("bar_width_px", c.bar_width_px),
-        ("gap_px", c.gap_px),
-        ("spacing_px", c.spacing_px),
-    ] {
-        set_str(key, &value.to_string());
-    }
-    let h = cfg.interface.spectrum_height;
-    // The preset nearest to the configured height.
-    let nearest = HEIGHTS
-        .iter()
-        .min_by_key(|(_, _, px)| px.abs_diff(h))
-        .map_or("medium", |h| h.0);
-    set_str("height", nearest);
 }

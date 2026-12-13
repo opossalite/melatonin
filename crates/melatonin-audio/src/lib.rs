@@ -6,6 +6,7 @@
 
 pub mod devices;
 pub mod engine;
+pub mod fade;
 pub mod loudness;
 pub mod reserve;
 pub mod spectrum;

@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
+use melatonin_core::cache;
 use melatonin_core::config::{self, Config, LibraryDef, ReplayGainMode};
 use melatonin_core::fs_safety::AppFs;
+use melatonin_core::paths::AppPaths;
 use melatonin_core::theme;
 use melatonin_service::LibraryCommand;
 
@@ -370,6 +372,7 @@ fn libraries_page(w: &Writer, state: &Shared, dialog: &adw::PreferencesDialog) -
                     ))
                     .selected(profiles.iter().position(|p| *p == lib.profile).unwrap_or(0) as u32)
                     .build();
+                super::readable::combo_row(&combo);
                 {
                     let (w, state, profiles) = (w.clone(), state.clone(), profiles.clone());
                     combo.connect_selected_notify(move |c| {
@@ -643,10 +646,10 @@ pub fn show(ctx: &Ctx, state: Shared, reloader: Rc<Reloader>, toast: Rc<dyn Fn(&
         switch(
             &g,
             &w,
-            "Ignore hidden folders",
-            "Skip folders whose name starts with a dot.",
-            cfg.library.exclude_hidden,
-            &["library", "exclude_hidden"],
+            "Show hidden folders",
+            "Also scan folders and files whose name starts with a dot.",
+            cfg.library.show_hidden,
+            &["library", "show_hidden"],
         );
         for (title, key, current) in [
             (
@@ -695,7 +698,7 @@ pub fn show(ctx: &Ctx, state: Shared, reloader: Rc<Reloader>, toast: Rc<dyn Fn(&
         .build();
     let g = adw::PreferencesGroup::builder().title("Volume").build();
     let rg = adw::ComboRow::builder()
-        .title("Volume levelling (ReplayGain)")
+        .title("Volume leveling (ReplayGain)")
         .subtitle("Plays quiet and loud songs at a similar volume.")
         .model(&gtk::StringList::new(&["Off", "Per track", "Per album"]))
         .selected(match cfg.playback.replaygain {
@@ -704,6 +707,7 @@ pub fn show(ctx: &Ctx, state: Shared, reloader: Rc<Reloader>, toast: Rc<dyn Fn(&
             ReplayGainMode::Album => 2,
         })
         .build();
+    super::readable::combo_row(&rg);
     {
         let w = w.clone();
         rg.connect_selected_notify(move |r| {
@@ -725,7 +729,7 @@ pub fn show(ctx: &Ctx, state: Shared, reloader: Rc<Reloader>, toast: Rc<dyn Fn(&
         &g,
         &w,
         "Prevent clipping",
-        "Lower the volume when levelling would distort.",
+        "Lower the volume when leveling would distort.",
         cfg.playback.clipping_prevention,
         &["playback", "clipping_prevention"],
     );
@@ -735,7 +739,7 @@ pub fn show(ctx: &Ctx, state: Shared, reloader: Rc<Reloader>, toast: Rc<dyn Fn(&
         &g,
         &w,
         "Bit-perfect output",
-        "Sends the music unchanged. Turns off volume levelling and the volume slider.",
+        "Sends the music unchanged. Turns off volume leveling and the volume slider.",
         cfg.playback.bit_perfect,
         &["playback", "bit_perfect"],
     );
@@ -773,6 +777,7 @@ pub fn show(ctx: &Ctx, state: Shared, reloader: Rc<Reloader>, toast: Rc<dyn Fn(&
         .model(&gtk::StringList::new(&name_refs))
         .selected(themes.iter().position(|t| t.name == cfg.interface.theme).unwrap_or(0) as u32)
         .build();
+    super::readable::combo_row(&combo);
     {
         let (w, themes) = (w.clone(), themes.clone());
         combo.connect_selected_notify(move |r| {
@@ -856,17 +861,9 @@ pub fn show(ctx: &Ctx, state: Shared, reloader: Rc<Reloader>, toast: Rc<dyn Fn(&
         &w,
         "Spectrum height",
         (40.0, 400.0, 10.0),
-        f64::from(cfg.interface.spectrum_height),
-        &["interface", "spectrum_height"],
+        f64::from(cfg.spectrum.height),
+        &["spectrum", "height"],
         true,
-    );
-    switch(
-        &g,
-        &w,
-        "Keep playing when the window is closed",
-        "Closing hides the window. Quit with Ctrl+Q.",
-        cfg.interface.close_to_background,
-        &["interface", "close_to_background"],
     );
     switch(
         &g,
@@ -912,6 +909,13 @@ pub fn show(ctx: &Ctx, state: Shared, reloader: Rc<Reloader>, toast: Rc<dyn Fn(&
         .title("Advanced")
         .icon_name("applications-engineering-symbolic")
         .build();
+    {
+        let paths = state.borrow().paths.clone();
+        if let Some(g) = problems_group(&paths) {
+            page.add(&g);
+        }
+        page.add(&caches_group(&paths, &w.toast, anchor));
+    }
     let g = adw::PreferencesGroup::builder()
         .title("Settings files")
         .description(
@@ -958,6 +962,102 @@ pub fn show(ctx: &Ctx, state: Shared, reloader: Rc<Reloader>, toast: Rc<dyn Fn(&
     dialog.add(&page);
 
     dialog.present(Some(anchor));
+}
+
+/// "Problems in your settings files": unknown keys (typos, leftovers from older versions) and renamed ones.
+/// None when the files are fine. Read when the window opens (two small files).
+fn problems_group(paths: &AppPaths) -> Option<adw::PreferencesGroup> {
+    let (rows, error) = match config::load(paths) {
+        Ok(l) => (l.notices, None),
+        Err(e) => (vec![], Some(e.to_string())),
+    };
+    if rows.is_empty() && error.is_none() {
+        return None;
+    }
+    let g = adw::PreferencesGroup::builder()
+        .title("Problems in your settings files")
+        .description("Settings that Melatonin does not recognize, which helps after an update renamed or removed one.")
+        .build();
+    if let Some(e) = error {
+        g.add(
+            &adw::ActionRow::builder()
+                .title("A settings file could not be read")
+                .subtitle(gtk::glib::markup_escape_text(&e))
+                .build(),
+        );
+    }
+    for n in rows {
+        let title = match &n {
+            config::ConfigNotice::Unknown { .. } => "Unknown setting",
+            config::ConfigNotice::Renamed { new: Some(_), .. } => "Renamed setting",
+            config::ConfigNotice::Renamed { new: None, .. } => "Removed setting",
+        };
+        let file = n
+            .file()
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let row = adw::ActionRow::builder()
+            .title(title)
+            .subtitle(gtk::glib::markup_escape_text(&format!("{file}: {}", n.describe())))
+            .subtitle_selectable(true)
+            .build();
+        row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+        g.add(&row);
+    }
+    Some(g)
+}
+
+/// "Clear caches": says what is in the cache, asks first, deletes on a worker thread.
+fn caches_group(paths: &AppPaths, toast: &Toast, anchor: &impl IsA<gtk::Widget>) -> adw::PreferencesGroup {
+    let kinds = cache::kinds(paths);
+    let list: String = kinds
+        .iter()
+        .map(|k| format!("• {}: {}", k.label, k.description))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let g = adw::PreferencesGroup::builder()
+        .title("Caches")
+        .description(format!(
+            "Stored only to make Melatonin faster, and made again when needed:\n{list}\nYour music, playlists, library database, logs and settings are not touched."
+        ))
+        .build();
+    let button = adw::ButtonRow::builder()
+        .title("Clear caches…")
+        .start_icon_name("user-trash-symbolic")
+        .build();
+    let (paths, toast, anchor) = (paths.clone(), toast.clone(), anchor.clone().upcast::<gtk::Widget>());
+    button.connect_activated(move |_| {
+        let (paths, toast, anchor) = (paths.clone(), toast.clone(), anchor.clone());
+        gtk::glib::spawn_future_local(async move {
+            // Sizes are read on a worker so a big cover cache never stalls the window.
+            let sizes = {
+                let paths = paths.clone();
+                gtk::gio::spawn_blocking(move || cache::kinds(&paths).iter().map(|k| cache::size_of(&k.dir)).sum::<u64>())
+                    .await
+                    .unwrap_or(0)
+            };
+            let body = format!(
+                "This deletes about {} of saved covers, lyrics and waveforms. They are made again when needed, so some pages \
+                 load slower for a while. Your music is not touched.",
+                cache::format_size(sizes)
+            );
+            let (paths2, toast2) = (paths.clone(), toast.clone());
+            super::dialogs::confirm(&anchor, "Clear caches?", &body, "Clear", true, move || {
+                let (paths, toast) = (paths2.clone(), toast2.clone());
+                gtk::glib::spawn_future_local(async move {
+                    let result = gtk::gio::spawn_blocking(move || cache::clear(&AppFs::new(&paths), &paths)).await;
+                    match result {
+                        Ok(Ok(freed)) => toast(&format!("Caches cleared ({} freed).", cache::format_size(freed))),
+                        Ok(Err(e)) => toast(&format!("Could not clear the caches: {e}")),
+                        Err(_) => toast("Could not clear the caches."),
+                    }
+                });
+            });
+        });
+    });
+    g.add(&button);
+    g
 }
 
 /// A read-only text file shown in Settings, optionally with a Copy button.

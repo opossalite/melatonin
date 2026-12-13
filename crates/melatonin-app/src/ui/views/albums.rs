@@ -86,6 +86,7 @@ pub fn build(ctx: &Ctx) -> Page {
             let item = item.downcast_ref::<gtk::ListItem>().unwrap();
             let c = card();
             add_album_drag(&drag_ctx, &c);
+            add_album_menu(&drag_ctx, &c);
             item.set_child(Some(&c));
         });
         let sep = ctx.artist_separator();
@@ -98,10 +99,15 @@ pub fn build(ctx: &Ctx) -> Page {
             bind_card(&card, &album, &sep, &art);
         });
     }
-    let grid = gtk::GridView::new(Some(gtk::NoSelection::new(Some(store.clone()))), Some(factory));
+    // One click selects an album, a double click opens it; a click anywhere else in the page unselects.
+    let selection = gtk::SingleSelection::new(Some(store.clone()));
+    selection.set_autoselect(false);
+    selection.set_can_unselect(true);
+    let grid = gtk::GridView::new(Some(selection.clone()), Some(factory));
     grid.set_min_columns(2);
     grid.set_max_columns(12);
-    grid.set_single_click_activate(true);
+    // Double-click (or Enter) opens an album: with a single click, a double-click also hit the album page (user, 2026-12-13).
+    grid.set_single_click_activate(false);
     grid.add_css_class("mel-content");
     {
         let ctx = ctx.clone();
@@ -192,6 +198,30 @@ pub fn build(ctx: &Ctx) -> Page {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.append(&bar);
     root.append(&scroller);
+    {
+        let click = gtk::GestureClick::new();
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (selection, root_w) = (selection.clone(), root.clone());
+        click.connect_pressed(move |gesture, _, x, y| {
+            let mut in_cell = false;
+            // Over an album card (a grid item) the grid selects it itself.
+            let mut w = root_w.pick(x, y, gtk::PickFlags::DEFAULT);
+            while let Some(cur) = w {
+                in_cell |= cur.css_name() == "child" && cur.parent().is_some_and(|p| p.is::<gtk::GridView>());
+                if cur.has_css_class("mel-card") {
+                    return;
+                }
+                w = cur.parent();
+            }
+            // A click on the gap around a card is "outside": it must not select the card. Clicks on the bar
+            // above (sort menu...) are left alone.
+            if in_cell {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+            selection.unselect_all();
+        });
+        root.add_controller(click);
+    }
     Page {
         widget: root.upcast(),
         scroll: Some(scroller.vadjustment()),
@@ -267,6 +297,97 @@ pub fn add_album_drag(ctx: &Ctx, card: &gtk::Box) {
             .map(|t| (t.path, source.clone()))
             .collect()
     }));
+}
+
+/// Right-click (or a long press) on a card: Play, Add to queue, Edit tags…. Like the drag, it looks the album up
+/// when it is used, because the card is recycled for other albums.
+pub fn add_album_menu(ctx: &Ctx, card: &gtk::Box) {
+    let open_menu = {
+        let (ctx, weak) = (ctx.clone(), card.downgrade());
+        move |x: f64, y: f64| {
+            let Some(card) = weak.upgrade() else { return };
+            let id = melatonin_core::model::AlbumId(card.widget_name().to_string());
+            let Some(album) = ctx.db.album(&id).ok().flatten() else {
+                return;
+            };
+            let tracks: Vec<_> = ctx
+                .db
+                .album_tracks(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| t.available)
+                .collect();
+            let source = melatonin_core::model::PlaybackSource::Album {
+                id: album.id.clone(),
+                title: album.title.clone(),
+            };
+            let items: Vec<_> = tracks.iter().map(|t| (t.path.clone(), source.clone())).collect();
+            let paths: Vec<std::path::PathBuf> = tracks.iter().map(|t| t.path.clone()).collect();
+
+            let col = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let pop = gtk::Popover::new();
+            pop.set_child(Some(&col));
+            pop.set_parent(&card);
+            pop.set_has_arrow(false);
+            pop.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            let entry = |label: &str, run: Rc<dyn Fn(&gtk::Widget)>| {
+                let b = gtk::Button::with_label(label);
+                b.add_css_class("flat");
+                b.set_sensitive(!items.is_empty());
+                let pop = pop.clone();
+                b.connect_clicked(move |b| {
+                    pop.popdown();
+                    run(b.upcast_ref());
+                });
+                col.append(&b);
+            };
+            {
+                let (ctx, items) = (ctx.clone(), items.clone());
+                entry(
+                    "Play",
+                    Rc::new(move |_| {
+                        ctx.handle.player(melatonin_service::PlayerCommand::Play {
+                            items: items.clone(),
+                            start: 0,
+                        })
+                    }),
+                );
+            }
+            {
+                let (ctx, items) = (ctx.clone(), items.clone());
+                entry(
+                    "Add to queue",
+                    Rc::new(move |_| {
+                        ctx.handle
+                            .player(melatonin_service::PlayerCommand::AddToQueue(items.clone()))
+                    }),
+                );
+            }
+            {
+                let (ctx, title) = (ctx.clone(), album.title.clone());
+                entry(
+                    "Edit tags…",
+                    Rc::new(move |w| crate::ui::tagedit::open(&ctx, w, &title, paths.clone(), None)),
+                );
+            }
+            pop.connect_closed(|p| {
+                let p = p.clone();
+                gtk::glib::idle_add_local_once(move || p.unparent());
+            });
+            pop.popup();
+        }
+    };
+    let open_menu = Rc::new(open_menu);
+    let click = gtk::GestureClick::new();
+    click.set_button(gtk::gdk::BUTTON_SECONDARY);
+    {
+        let open_menu = open_menu.clone();
+        click.connect_pressed(move |_, _, x, y| open_menu(x, y));
+    }
+    card.add_controller(click);
+    let press = gtk::GestureLongPress::new();
+    press.connect_pressed(move |_, x, y| open_menu(x, y));
+    card.add_controller(press);
 }
 
 pub fn bind_card(card: &gtk::Box, album: &Album, sep: &str, ctx: &Ctx) {

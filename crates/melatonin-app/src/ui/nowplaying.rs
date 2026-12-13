@@ -28,6 +28,8 @@ use super::artwork;
 use super::ctx::{Ctx, fmt_clock};
 
 const ART: i32 = 280;
+/// Width of the lyrics source button's text, in characters; longer names end in "…".
+const SOURCE_LABEL_CHARS: i32 = 12;
 
 /// Which line is shown where, for the active-line tracking.
 #[derive(Default)]
@@ -150,6 +152,7 @@ enum RowAction {
     Choose(Candidate),
     Search,
     Refresh,
+    Save,
 }
 
 #[derive(Clone)]
@@ -167,7 +170,11 @@ struct Inner {
     artists: gtk::Label,
     tech_box: gtk::Box,
     has_tech: Cell<bool>,
-    view_checks: [gtk::CheckButton; 3],
+    view_checks: [gtk::CheckButton; 4],
+    /// The popover with those checks. The window's header button shows it.
+    view_pop: gtk::Popover,
+    /// The lyrics header and list, hidden while lyrics are turned off.
+    lyrics_parts: [gtk::Widget; 2],
     /// Set while the checks are being synced from the config (so that does not write it back).
     applying: Cell<bool>,
     stack: gtk::Stack,
@@ -179,6 +186,8 @@ struct Inner {
     synced_btn: gtk::ToggleButton,
     plain_btn: gtk::ToggleButton,
     source_button: gtk::MenuButton,
+    /// The source button's text. Fixed width and ellipsized: a longer source name must not widen the panel and the window.
+    source_label: gtk::Label,
     source_pop: gtk::Popover,
     source_list: gtk::ListBox,
     source_actions: RefCell<Vec<RowAction>>,
@@ -197,6 +206,12 @@ struct Inner {
     early: RefCell<Option<(PathBuf, LyricsState)>>,
     early_local: RefCell<Option<(PathBuf, Vec<FoundLyrics>)>>,
     prefer_synced: Cell<bool>,
+}
+
+/// The title and the artists always take two lines, so the lyrics below do not jump when the next song has a
+/// longer or shorter name (a trailing newline makes a one-line text two lines tall).
+fn two_lines(text: &str) -> String {
+    format!("{text}\n")
 }
 
 impl NowPlaying {
@@ -228,8 +243,12 @@ impl NowPlaying {
         title.add_css_class("mel-title");
         let artists = gtk::Label::new(None);
         artists.add_css_class("mel-subtitle");
+        // Long names wrap to two lines, then end in "…". An ellipsized label has no minimum width of its own, so a
+        // long title can never push the panel (and the window) wider.
         for l in [&title, &artists] {
             l.set_wrap(true);
+            l.set_lines(2);
+            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
             l.set_xalign(0.0);
         }
         let tech_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -239,7 +258,13 @@ impl NowPlaying {
         let view_col = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let view_pop = gtk::Popover::new();
         view_pop.set_child(Some(&view_col));
-        let view_checks = ["Cover", "Title and artists", "Technical details"].map(|label| {
+        let view_checks = [
+            "Show cover",
+            "Show title and artists",
+            "Show technical details",
+            "Show lyrics",
+        ]
+        .map(|label| {
             let c = gtk::CheckButton::with_label(label);
             c.set_margin_start(6);
             c.set_margin_end(6);
@@ -248,13 +273,6 @@ impl NowPlaying {
             view_col.append(&c);
             c
         });
-        let view_button = gtk::MenuButton::builder()
-            .icon_name("view-more-symbolic")
-            .tooltip_text("What this panel shows")
-            .popover(&view_pop)
-            .css_classes(["flat"])
-            .build();
-        view_button.update_property(&[gtk::accessible::Property::Label("What this panel shows")]);
 
         // Lyrics header: heading, sync indicator, source button, panel options.
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -280,8 +298,12 @@ impl NowPlaying {
         source_list.add_css_class("navigation-sidebar");
         let source_pop = gtk::Popover::new();
         source_pop.set_child(Some(&source_list));
+        let source_label = gtk::Label::new(Some("Source"));
+        source_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        source_label.set_width_chars(SOURCE_LABEL_CHARS);
+        source_label.set_max_width_chars(SOURCE_LABEL_CHARS);
         let source_button = gtk::MenuButton::builder()
-            .label("Source")
+            .child(&source_label)
             .tooltip_text("Where the lyrics come from")
             .popover(&source_pop)
             .css_classes(["flat"])
@@ -291,7 +313,6 @@ impl NowPlaying {
         header.append(&sync_label);
         header.append(&sync_buttons);
         header.append(&source_button);
-        header.append(&view_button);
 
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::None);
@@ -337,6 +358,8 @@ impl NowPlaying {
             tech_box,
             has_tech: Cell::new(false),
             view_checks,
+            view_pop,
+            lyrics_parts: [header.clone().upcast(), stack.clone().upcast()],
             applying: Cell::new(false),
             stack,
             status,
@@ -347,6 +370,7 @@ impl NowPlaying {
             synced_btn,
             plain_btn,
             source_button,
+            source_label,
             source_pop,
             source_list,
             source_actions: RefCell::default(),
@@ -377,12 +401,16 @@ impl NowPlaying {
     /// Re-read what the panel shows from the settings.
     pub fn apply_config(&self) {
         let i = &self.inner;
-        let cfg = i.ctx.state.borrow().config.interface.clone();
+        let (cfg, lyrics_on) = {
+            let st = i.ctx.state.borrow();
+            (st.config.interface.clone(), st.config.lyrics.enabled)
+        };
         i.applying.set(true);
         for (check, on) in i.view_checks.iter().zip([
             cfg.now_playing_show_cover,
             cfg.now_playing_show_title,
             cfg.now_playing_show_tech,
+            lyrics_on,
         ]) {
             check.set_active(on);
         }
@@ -391,20 +419,30 @@ impl NowPlaying {
         i.title.set_visible(cfg.now_playing_show_title);
         i.artists.set_visible(cfg.now_playing_show_title);
         i.tech_box.set_visible(cfg.now_playing_show_tech && i.has_tech.get());
+        for w in &i.lyrics_parts {
+            w.set_visible(lyrics_on);
+        }
+    }
+
+    /// The panel's options (cover, title, technical details, lyrics), for the window's header button.
+    pub fn options_popover(&self) -> gtk::Popover {
+        self.inner.view_pop.clone()
     }
 
     fn wire(&self) {
         let i = &self.inner;
         // Panel options write the settings (the reload then calls `apply_config`).
+        // "Show lyrics" is the same setting as the switch in the settings window (`lyrics.enabled`).
         for (check, key) in i.view_checks.iter().zip([
-            "now_playing_show_cover",
-            "now_playing_show_title",
-            "now_playing_show_tech",
+            ["interface", "now_playing_show_cover"],
+            ["interface", "now_playing_show_title"],
+            ["interface", "now_playing_show_tech"],
+            ["lyrics", "enabled"],
         ]) {
             let inner = i.clone();
             check.connect_toggled(move |c| {
                 if !inner.applying.get() {
-                    inner.ctx.set_config_bool(&["interface", key], c.is_active());
+                    inner.ctx.set_config_bool(&key, c.is_active());
                 }
             });
         }
@@ -465,6 +503,10 @@ impl NowPlaying {
                         inner.searched.set(false);
                         inner.candidates.borrow_mut().clear();
                         inner.ctx.handle.lyrics(LyricsCommand::Refresh);
+                    }
+                    Some(RowAction::Save) => {
+                        inner.source_pop.popdown();
+                        inner.save_lyrics();
                     }
                     Some(RowAction::None) | None => {}
                 }
@@ -542,8 +584,8 @@ impl Inner {
         let Some(e) = &s.current else {
             *self.track.borrow_mut() = None;
             *self.art_track.borrow_mut() = None;
-            self.title.set_text("");
-            self.artists.set_text("");
+            self.title.set_text(&two_lines(""));
+            self.artists.set_text(&two_lines(""));
             self.set_tech(None);
             self.art.set_visible_child_name("none");
             self.show_status("Nothing playing", "");
@@ -553,14 +595,15 @@ impl Inner {
         let track = self.ctx.db.track_by_path(&e.path).ok().flatten();
         match &track {
             Some(t) => {
-                self.title.set_text(&t.display_title());
+                self.title.set_text(&two_lines(&t.display_title()));
                 self.artists
-                    .set_text(&t.meta.artists.join(&self.ctx.artist_separator()));
+                    .set_text(&two_lines(&t.meta.artists.join(&self.ctx.artist_separator())));
                 self.set_tech(Some(&t.meta));
             }
             None => {
-                self.title.set_text(&melatonin_core::model::file_stem_lossy(&e.path));
-                self.artists.set_text("");
+                self.title
+                    .set_text(&two_lines(&melatonin_core::model::file_stem_lossy(&e.path)));
+                self.artists.set_text(&two_lines(""));
                 self.set_tech(None);
             }
         }
@@ -612,7 +655,13 @@ impl Inner {
         self.stack.set_visible_child_name("status");
         *self.found.borrow_mut() = None;
         self.update_sync_indicator();
-        self.source_button.set_label("Source");
+        self.set_source_text("Source");
+    }
+
+    fn set_source_text(&self, text: &str) {
+        self.source_label.set_text(text);
+        self.source_button
+            .set_tooltip_text(Some(&format!("Lyrics source: {text}")));
     }
 
     fn on_lyrics(&self, state: &LyricsState) {
@@ -680,12 +729,79 @@ impl Inner {
         }
         *self.lines.borrow_mut() = lines;
         self.update_sync_indicator();
-        self.source_button.set_label(&source_name(&found.source));
+        self.set_source_text(&source_name(&found.source));
         self.stack.set_visible_child_name("lyrics");
         self.scroller.vadjustment().set_value(0.0);
     }
 
     /// Rebuild the source popover: local sources, online alternatives, and the actions.
+    /// "Save lyrics…": ask where, then write the lyrics being shown as a `.lrc` (synced) or plain text file.
+    fn save_lyrics(self: &Rc<Self>) {
+        let (Some(found), Some(audio)) = (self.found.borrow().clone(), self.track.borrow().clone()) else {
+            return;
+        };
+        // What the panel shows: the synced version when it is chosen and exists, otherwise plain text.
+        let lyrics = if found.lyrics.synced && self.prefer_synced.get() {
+            found.lyrics.clone()
+        } else if found.lyrics.synced {
+            found
+                .plain
+                .clone()
+                .unwrap_or_else(|| melatonin_core::lyrics::Lyrics::from_plain(&found.lyrics.plain_text()))
+        } else {
+            found.lyrics.clone()
+        };
+        let header = match self.ctx.db.track_by_path(&audio).ok().flatten() {
+            Some(t) => melatonin_core::lyrics::LrcHeader {
+                title: t.display_title(),
+                artist: t.meta.artists.join(&self.ctx.artist_separator()),
+                album: t.meta.album.clone().unwrap_or_default(),
+            },
+            None => melatonin_core::lyrics::LrcHeader::default(),
+        };
+        let plain_ext = self.ctx.state.borrow().config.lyrics.plain_extension.clone();
+        let name = melatonin_core::lyrics::lyrics_file_name(&audio, lyrics.synced, &plain_ext);
+        let dialog = gtk::FileDialog::builder()
+            .title("Save lyrics")
+            .initial_name(name)
+            .build();
+        if let Some(dir) = audio.parent() {
+            dialog.set_initial_folder(Some(&gtk::gio::File::for_path(dir)));
+        }
+        let text = lyrics.to_file_text(&header);
+        let (inner, window) = (self.clone(), self.source_button.root().and_downcast::<gtk::Window>());
+        dialog.save(window.as_ref(), gtk::gio::Cancellable::NONE, move |result| {
+            // Cancelled: nothing to do.
+            let Some(path) = result.ok().and_then(|f| f.path()) else {
+                return;
+            };
+            let inner = inner.clone();
+            let paths = inner.ctx.state.borrow().paths.clone();
+            gtk::glib::spawn_future_local(async move {
+                let target = path.clone();
+                let written = gtk::gio::spawn_blocking(move || {
+                    melatonin_core::fs_safety::AppFs::new(&paths).write_user_chosen_lyrics(
+                        &target,
+                        text.as_bytes(),
+                        melatonin_core::fs_safety::UserAuthorization::user_requested("save lyrics"),
+                    )
+                })
+                .await;
+                match written {
+                    Ok(Ok(())) => {
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        inner.ctx.toast(&format!("Saved {name}"));
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "could not save lyrics");
+                        inner.ctx.toast("Could not save the lyrics. Pick a name ending in .lrc or .txt in a folder you can write to.");
+                    }
+                    Err(_) => inner.ctx.toast("Could not save the lyrics."),
+                }
+            });
+        });
+    }
+
     fn render_sources(&self) {
         self.source_list.remove_all();
         let mut actions = Vec::new();
@@ -733,6 +849,9 @@ impl Inner {
             actions.push(RowAction::Search);
             self.source_list.append(&row("Refresh lyrics", false, true));
             actions.push(RowAction::Refresh);
+            self.source_list
+                .append(&row("Save lyrics…", false, self.found.borrow().is_some()));
+            actions.push(RowAction::Save);
         }
         *self.source_actions.borrow_mut() = actions;
     }

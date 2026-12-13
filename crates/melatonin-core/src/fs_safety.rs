@@ -486,6 +486,27 @@ impl AppFs {
         self.write_atomic(dst, &bytes)
     }
 
+    /// Save a lyrics text file at a place the user picked in a save dialog (which asked about overwriting).
+    /// Only `.lrc` and `.txt` files, never anything else, so a mistaken pick cannot replace music or an image. A
+    /// symlink is not followed or replaced.
+    pub fn write_user_chosen_lyrics(&self, path: &Path, contents: &[u8], auth: UserAuthorization) -> Result<()> {
+        tracing::info!(action = auth.action, "user-authorized lyrics file write");
+        if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(SafetyError::refused(path, "invalid path"));
+        }
+        if !is_lyrics_file(path) {
+            return Err(SafetyError::refused(
+                path,
+                "lyrics are saved only as .lrc or .txt files",
+            ));
+        }
+        match fs::symlink_metadata(path) {
+            Ok(m) if !m.is_file() => return Err(SafetyError::refused(path, "not a regular file")),
+            Ok(_) | Err(_) => {}
+        }
+        write_atomic_unchecked(path, contents)
+    }
+
     /// Overwrite an EXISTING external playlist file. Only for explicit user actions
     /// such as copying an override back to its original (spec §7).
     pub fn overwrite_external_playlist(&self, path: &Path, contents: &[u8], auth: UserAuthorization) -> Result<()> {
@@ -502,6 +523,15 @@ impl AppFs {
         }
         write_atomic_unchecked(path, contents)
     }
+}
+
+/// Extensions of the lyrics files Melatonin saves.
+pub const LYRICS_EXTENSIONS: &[&str] = &["lrc", "txt"];
+
+pub fn is_lyrics_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|e| LYRICS_EXTENSIONS.iter().any(|p| p.eq_ignore_ascii_case(e)))
 }
 
 pub fn is_image_file(path: &Path) -> bool {
@@ -635,6 +665,39 @@ mod tests {
         let paths = AppPaths::rooted_at(t.path());
         let fs = AppFs::new(&paths);
         (t, paths, fs)
+    }
+
+    #[test]
+    fn saved_lyrics_go_only_to_lrc_and_txt_files() {
+        let (t, _paths, fs) = setup();
+        let auth = || UserAuthorization::user_requested("save lyrics");
+        let dir = t.path().join("music");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = dir.join("song.lrc");
+        fs.write_user_chosen_lyrics(&ok, b"[00:01.00]hi\n", auth()).unwrap();
+        assert_eq!(std::fs::read(&ok).unwrap(), b"[00:01.00]hi\n");
+        fs.write_user_chosen_lyrics(&dir.join("song.TXT"), b"hi\n", auth())
+            .unwrap();
+        // Never music, images, or a file without a lyrics extension, even when it exists.
+        for name in ["song.flac", "song.mp3", "cover.jpg", "song", "song.lrc.exe"] {
+            let p = dir.join(name);
+            std::fs::write(&p, b"original").unwrap();
+            assert!(fs.write_user_chosen_lyrics(&p, b"x", auth()).is_err(), "{name}");
+            assert_eq!(std::fs::read(&p).unwrap(), b"original", "{name} untouched");
+        }
+        // Relative paths and `..` are refused; a symlink is not replaced.
+        assert!(
+            fs.write_user_chosen_lyrics(Path::new("song.lrc"), b"x", auth())
+                .is_err()
+        );
+        assert!(
+            fs.write_user_chosen_lyrics(&dir.join("../x.lrc"), b"x", auth())
+                .is_err()
+        );
+        let link = dir.join("link.lrc");
+        std::os::unix::fs::symlink(dir.join("song.flac"), &link).unwrap();
+        assert!(fs.write_user_chosen_lyrics(&link, b"x", auth()).is_err());
+        assert_eq!(std::fs::read(dir.join("song.flac")).unwrap(), b"original");
     }
 
     #[test]

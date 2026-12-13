@@ -61,6 +61,29 @@ impl Lyrics {
             .join("\n")
     }
 
+    /// The text of a lyrics file to save: a valid LRC (`[ti:]`/`[ar:]`/`[al:]` headers, then `[mm:ss.xx]` lines) for
+    /// synced lyrics, the bare text for plain ones. Always ends in a newline.
+    pub fn to_file_text(&self, header: &LrcHeader) -> String {
+        let mut out = String::new();
+        if self.synced {
+            for (tag, value) in [("ti", &header.title), ("ar", &header.artist), ("al", &header.album)] {
+                // A newline or bracket in a tag would break the header line.
+                let value: String = value
+                    .chars()
+                    .filter(|c| !matches!(c, '\n' | '\r' | '[' | ']'))
+                    .collect();
+                if !value.trim().is_empty() {
+                    out.push_str(&format!("[{tag}:{}]\n", value.trim()));
+                }
+            }
+            out.push_str(&self.to_lrc());
+        } else {
+            out.push_str(&self.plain_text());
+        }
+        out.push('\n');
+        out
+    }
+
     pub fn from_plain(text: &str) -> Self {
         Lyrics {
             synced: false,
@@ -73,6 +96,29 @@ impl Lyrics {
                 .collect(),
         }
     }
+}
+
+/// The song information written at the top of a saved `.lrc` file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LrcHeader {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+}
+
+/// The suggested file name for saved lyrics next to `audio`: its name with `.lrc` for synced lyrics, with
+/// `plain_extension` ("txt" or "lrc") for plain ones. Anything else is read as "txt".
+pub fn lyrics_file_name(audio: &std::path::Path, synced: bool, plain_extension: &str) -> String {
+    let stem = audio
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "lyrics".into());
+    let ext = if synced || plain_extension.trim().eq_ignore_ascii_case("lrc") {
+        "lrc"
+    } else {
+        "txt"
+    };
+    format!("{stem}.{ext}")
 }
 
 /// Parse LRC text. Falls back to plain lyrics when there are no time stamps.
@@ -170,6 +216,41 @@ fn strip_word_stamps(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_saved_synced_file_is_a_valid_lrc_with_a_header() {
+        let l = parse_lrc("[00:01.50]one\n[01:02.03]two");
+        let header = LrcHeader {
+            title: "Song [live]".into(),
+            artist: "Band\nName".into(),
+            album: String::new(),
+        };
+        let text = l.to_file_text(&header);
+        assert_eq!(text, "[ti:Song live]\n[ar:BandName]\n[00:01.50]one\n[01:02.03]two\n");
+        let back = parse_lrc(&text);
+        assert!(back.synced);
+        assert_eq!(back.lines, l.lines, "header lines are skipped, the lyrics survive");
+    }
+
+    #[test]
+    fn a_saved_plain_file_is_only_the_text() {
+        let l = Lyrics::from_plain("first\nsecond");
+        let header = LrcHeader {
+            title: "T".into(),
+            ..Default::default()
+        };
+        assert_eq!(l.to_file_text(&header), "first\nsecond\n");
+    }
+
+    #[test]
+    fn lyrics_files_are_named_after_the_song() {
+        let p = std::path::Path::new("/m/Artist/01 Song.flac");
+        assert_eq!(lyrics_file_name(p, true, "txt"), "01 Song.lrc");
+        assert_eq!(lyrics_file_name(p, false, "txt"), "01 Song.txt");
+        assert_eq!(lyrics_file_name(p, false, "LRC"), "01 Song.lrc");
+        assert_eq!(lyrics_file_name(p, false, "weird"), "01 Song.txt");
+        assert_eq!(lyrics_file_name(std::path::Path::new("/"), true, "txt"), "lyrics.lrc");
+    }
+
     use super::*;
 
     #[test]

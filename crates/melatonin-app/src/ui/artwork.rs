@@ -190,10 +190,8 @@ pub fn present_viewer(
 ) {
     let big = new_art(VIEWER_ART);
     show_with(cache, &big, target, 768, playlist_tracks);
-    let content = adw::ToolbarView::new();
-    content.add_top_bar(&adw::HeaderBar::new());
-    content.set_content(Some(&big));
-    let dialog = adw::Dialog::builder().title("Cover").child(&content).build();
+    // No close button: a click on the backdrop (window.rs) or Escape closes it.
+    let dialog = adw::Dialog::builder().title("Cover").child(&big).build();
     adw::prelude::AdwDialogExt::present(&dialog, Some(anchor));
 }
 

@@ -88,11 +88,13 @@ pub fn build(ctx: &Ctx, folder: Option<&Path>) -> Page {
     }
 
     let flow = gtk::FlowBox::new();
-    flow.set_selection_mode(gtk::SelectionMode::None);
+    flow.add_css_class("mel-content");
+    flow.set_selection_mode(gtk::SelectionMode::Single);
     flow.set_homogeneous(true);
     flow.set_max_children_per_line(12);
     flow.set_min_children_per_line(2);
-    flow.set_activate_on_single_click(true);
+    // One click selects, a double click (or Enter) opens.
+    flow.set_activate_on_single_click(false);
     flow.set_valign(gtk::Align::Start);
     flow.set_margin_start(8);
     flow.set_margin_end(8);
@@ -195,6 +197,10 @@ pub fn build(ctx: &Ctx, folder: Option<&Path>) -> Page {
                 flow.append(&card);
             }
             stack.set_visible_child_name(if list.is_empty() { "empty" } else { "cards" });
+            // The cards are new, so their mosaics must be asked for again (the tree changing rebuilds them).
+            for n in list.iter().filter(|n| n.kind == NodeKind::Playlist) {
+                ctx.handle.playlists(PlaylistCommand::Load(n.path.clone()));
+            }
             *nodes.borrow_mut() = list;
         })
     };
@@ -225,16 +231,34 @@ pub fn build(ctx: &Ctx, folder: Option<&Path>) -> Page {
             true
         });
     }
-    // Ask for every playlist on show: the mosaic needs its tracks.
-    for n in children_of(&ctx.tree.borrow(), folder.as_deref()) {
-        if n.kind == NodeKind::Playlist {
-            ctx.handle.playlists(PlaylistCommand::Load(n.path));
-        }
-    }
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.append(&bar);
     root.append(&stack);
+    {
+        // A click anywhere that is not a card unselects.
+        let click = gtk::GestureClick::new();
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (flow, root_w) = (flow.clone(), root.clone());
+        click.connect_pressed(move |gesture, _, x, y| {
+            let mut in_cell = false;
+            let mut w = root_w.pick(x, y, gtk::PickFlags::DEFAULT);
+            while let Some(cur) = w {
+                in_cell |= cur.is::<gtk::FlowBoxChild>();
+                if cur.has_css_class("mel-card") {
+                    return;
+                }
+                w = cur.parent();
+            }
+            // A click on the gap around a card is "outside": it must not select the card. Clicks on the bar
+            // above (sort menu...) are left alone.
+            if in_cell {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+            flow.unselect_all();
+        });
+        root.add_controller(click);
+    }
     Page {
         widget: root.upcast(),
         scroll: Some(scroller.vadjustment()),

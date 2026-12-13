@@ -19,6 +19,7 @@ use super::search::SearchModel;
 type Subscriber = Box<dyn FnMut(&Event) -> bool>;
 type Navigator = Rc<dyn Fn(Route)>;
 type ConfigWriter = Rc<dyn Fn(&[&str], toml_edit::Item)>;
+type Toaster = Rc<dyn Fn(&str)>;
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -40,6 +41,7 @@ pub struct Ctx {
     subscribers: Rc<RefCell<Vec<Subscriber>>>,
     /// Writes one setting to the overrides file and reloads (set by the window).
     config_writer: Rc<RefCell<Option<ConfigWriter>>>,
+    toaster: Rc<RefCell<Option<Toaster>>>,
     navigate: Rc<RefCell<Option<Navigator>>>,
 }
 
@@ -65,6 +67,7 @@ impl Ctx {
             search: SearchModel::default(),
             subscribers: Rc::default(),
             config_writer: Rc::default(),
+            toaster: Rc::default(),
             navigate: Rc::default(),
         }
     }
@@ -101,6 +104,19 @@ impl Ctx {
     /// Let views change a setting (installed by the window once the reloader exists).
     pub fn set_config_writer(&self, f: impl Fn(&[&str], toml_edit::Item) + 'static) {
         *self.config_writer.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Where messages for the user appear (set by the window).
+    pub fn set_toaster(&self, f: impl Fn(&str) + 'static) {
+        *self.toaster.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Show a short message in the window.
+    pub fn toast(&self, text: &str) {
+        let f = self.toaster.borrow().clone();
+        if let Some(f) = f {
+            f(text);
+        }
     }
 
     pub fn set_config_item(&self, key: &[&str], value: toml_edit::Item) {

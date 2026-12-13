@@ -21,6 +21,8 @@ struct Inner {
     samples: VecDeque<f32>,
     /// Running time (ns) just after the newest sample.
     end_ns: Option<u64>,
+    /// Set by [`SpectrumTap::continue_after`]: the cut point while waiting for the stream to restart after a pause.
+    continue_after_ns: Option<u64>,
 }
 
 #[derive(Default)]
@@ -48,7 +50,16 @@ impl SpectrumTap {
         let frames = interleaved.len() / channels;
         let expected_start = g.end_ns;
         // Format change or discontinuity (seek, new segment): start over.
-        let discont = expected_start.is_some_and(|e| e.abs_diff(start_running_ns) > 50_000_000);
+        let mut discont = expected_start.is_some_and(|e| e.abs_diff(start_running_ns) > 50_000_000);
+        if let Some(cut) = g.continue_after_ns {
+            if start_running_ns >= cut {
+                // Still the old timeline (data decoded before the pause's flush): it is replayed after resuming.
+                return;
+            }
+            // The restarted timeline: it continues right after the kept history.
+            g.continue_after_ns = None;
+            discont = false;
+        }
         if g.channels != channels || g.rate != rate || discont {
             g.samples.clear();
             g.channels = channels;
@@ -64,6 +75,31 @@ impl SpectrumTap {
         let mut g = self.inner.lock();
         g.samples.clear();
         g.end_ns = None;
+        g.continue_after_ns = None;
+    }
+
+    /// Pausing fades out, then seeks back to running time `cut_ns` (where the silence started). That seek restarts
+    /// running time near 0, which would look like a discontinuity and drop the history, so the spectrum would start
+    /// over on resume. Instead: drop the samples from `cut_ns` on (they are decoded again) and treat the restarted
+    /// timeline as their continuation. While paused, the spectrum then shows the moment of the pause, as before the fades.
+    pub fn continue_after(&self, cut_ns: u64) {
+        let mut g = self.inner.lock();
+        let (Some(end), ch) = (g.end_ns, g.channels) else {
+            return;
+        };
+        if ch == 0 || g.rate == 0 {
+            return;
+        }
+        let drop = (end.saturating_sub(cut_ns) as u128 * g.rate as u128 / 1_000_000_000) as usize * ch;
+        let keep = g.samples.len().saturating_sub(drop);
+        g.samples.truncate(keep);
+        g.end_ns = Some(cut_ns.min(end));
+        g.continue_after_ns = Some(cut_ns.min(end));
+    }
+
+    /// The seek after [`SpectrumTap::continue_after`] did not happen: back to normal discontinuity handling.
+    pub fn cancel_continue(&self) {
+        self.inner.lock().continue_after_ns = None;
     }
 
     /// The `frames`-long window that ends at running time `at_ns`.
@@ -77,7 +113,10 @@ impl SpectrumTap {
         }
         let total = g.samples.len() / ch;
         // Frames between the requested time and the newest sample.
-        let behind = if at_ns >= end_ns {
+        let behind = if g.continue_after_ns.is_some() {
+            // Paused, the restarted timeline has not delivered yet: hold the frame at the pause point.
+            0
+        } else if at_ns >= end_ns {
             // The UI is ahead of the data (a short stall): use the newest data, unless stale.
             if at_ns - end_ns > 300_000_000 {
                 return None;
@@ -120,5 +159,28 @@ mod tests {
         // A big jump (seek) resets the buffer.
         tap.push(&data[..10], 1, 1000, 60_000_000_000);
         assert_eq!(tap.window(60_010_000_000, 100).unwrap().channels[0].len(), 10);
+    }
+
+    /// Regression (user, 2026-12-13): after the fades, pause/resume made the spectrum start over. The history before
+    /// the pause point must survive the pause's seek-back, and the restarted timeline continues it.
+    #[test]
+    fn history_survives_the_pause_seek_back() {
+        let tap = SpectrumTap::new();
+        // 2 s of mono at 1000 Hz from running time 10 s; values = frame index.
+        let data: Vec<f32> = (0..2000).map(|i| i as f32).collect();
+        tap.push(&data, 1, 1000, 10_000_000_000);
+        // Paused where the silence starts: 11 s (frame 1000).
+        tap.continue_after(11_000_000_000);
+        // Old-timeline data still arriving before the flush is ignored.
+        tap.push(&[-1.0; 10], 1, 1000, 12_000_000_000);
+        // While paused at running time 0 (after the flush): the window ends at the pause point.
+        let paused = tap.window(0, 5);
+        // No new data yet: the newest is frame 999.
+        assert_eq!(paused.unwrap().channels[0], vec![995.0, 996.0, 997.0, 998.0, 999.0]);
+        // The stream restarts at running time 0 and continues the history.
+        let new: Vec<f32> = (0..100).map(|i| 5000.0 + i as f32).collect();
+        tap.push(&new, 1, 1000, 0);
+        let w = tap.window(3_000_000, 6).unwrap();
+        assert_eq!(w.channels[0], vec![997.0, 998.0, 999.0, 5000.0, 5001.0, 5002.0]);
     }
 }

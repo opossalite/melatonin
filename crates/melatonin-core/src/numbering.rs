@@ -104,6 +104,19 @@ impl DiscLayout {
         self.move_to(path, td, pos)
     }
 
+    /// Put `path` just after `after` (a drop on the lower half of a row). Returns false if either is unknown or
+    /// they are the same.
+    pub fn move_after(&mut self, path: &std::path::Path, after: &std::path::Path) -> bool {
+        if path == after {
+            return false;
+        }
+        let (Some((d, i)), Some((td, ti))) = (self.locate(path), self.locate(after)) else {
+            return false;
+        };
+        let pos = if d == td && i < ti { ti } else { ti + 1 };
+        self.move_to(path, td, pos)
+    }
+
     pub fn add_disc(&mut self) {
         self.discs.push(Vec::new());
     }
@@ -243,6 +256,26 @@ pub fn for_kind(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dropping_below_a_row_puts_the_track_after_it() {
+        let p = |n: &str| PathBuf::from(n);
+        let mut l = DiscLayout {
+            discs: vec![vec![p("a"), p("b"), p("c")], vec![p("d")]],
+        };
+        // From above to below: "a" after "b".
+        assert!(l.move_after(&p("a"), &p("b")));
+        assert_eq!(l.discs[0], vec![p("b"), p("a"), p("c")]);
+        // From below to above: "c" after "b".
+        assert!(l.move_after(&p("c"), &p("b")));
+        assert_eq!(l.discs[0], vec![p("b"), p("c"), p("a")]);
+        // To the end of the last disc, and across discs.
+        assert!(l.move_after(&p("b"), &p("d")));
+        assert_eq!(l.discs[1], vec![p("d"), p("b")]);
+        // Onto itself, or an unknown file: nothing.
+        assert!(!l.move_after(&p("a"), &p("a")));
+        assert!(!l.move_after(&p("zzz"), &p("a")));
+    }
+
     use super::*;
     use std::path::Path;
 
