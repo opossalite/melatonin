@@ -14,7 +14,7 @@
 | Sample tap for the spectrum | tee + appsink in `audio-filter` | trivial | awkward | custom |
 | Maintenance | very active (1.28) | active | active | single project |
 
-GStreamer is not chosen for popularity. It is the only option meeting every hard requirement (WavPack + gapless + RG + PipeWire device listing) without writing an audio stack from scratch. The cost is a C dependency that the user installs from distro packages: gstreamer, gst-plugins-base, gst-plugins-good (rgvolume, flac, wavpack, pulse), gst-libav (AAC/ALAC/…), and gst-plugin-pipewire. A sink override exists for debugging and tests: `MELATONIN_AUDIO_SINK=fakesink`.
+GStreamer is not chosen for popularity. It is the only option meeting every hard requirement (WavPack + gapless + RG + PipeWire device listing) without writing an audio stack from scratch. The cost is a C dependency that the user installs from distro packages: gstreamer, gst-plugins-base, gst-plugins-good (rgvolume, flac, wavpack, pulse), gst-libav (AAC/ALAC/…), and gst-plugin-pipewire. The native PipeWire output (`pwout.rs`) links libpipewire directly: building needs the pipewire headers and **clang** (bindgen uses libclang). A sink override exists for debugging and tests: `MELATONIN_AUDIO_SINK=fakesink`.
 
 `playbin3` was considered. `playbin` (v2) is used because its gapless behaviour is the long-proven path (Rhythmbox, Quod Libet). The element name is isolated in `engine.rs` if this ever needs changing.
 

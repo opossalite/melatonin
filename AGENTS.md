@@ -3,7 +3,7 @@
 Read in this order: this file → `docs/ARCHITECTURE.md` → `docs/IMPLEMENTATION_PLAN.md` (pick the first unchecked task) → `Specification.md` for anything unclear. For tag editing, artwork, verification and ReplayGain work: `docs/TAGGING_PLAN.md` (its §0 decisions override `docs/TAGGING_SPEC.md`).
 
 ## Build environment
-The host is Fedora Silverblue. The toolchain and libraries live in the **`diamond` distrobox (Arch)**. `cargo` on the host is a wrapper that runs inside it automatically. GTK 4.24, libadwaita 1.10 and GStreamer 1.28 are installed there.
+The host is Fedora Silverblue. The toolchain and libraries live in the **`diamond` distrobox (Arch)**. `cargo` on the host is a wrapper that runs inside it automatically. GTK 4.24, libadwaita 1.10 and GStreamer 1.28 are installed there. Building also needs `clang` (bindgen for the `pipewire` crate); CI installs it in `.github/workflows/ci.yml`.
 - Build: `cargo build` · Test: `cargo test --workspace` · Lint: `cargo clippy --workspace --all-targets`
 - Run other binaries inside the box: `distrobox-enter -n diamond -- <cmd>`. Do **not** export `XDG_*` on the host (it breaks distrobox). Use a wrapper script that exports them inside.
 - Try the UI with a fixture library: `cargo run -p melatonin-testkit --example make_library -- <scratch>/music`, then put `[library]\nroots = ["<scratch>/music"]` in `<XDG_DATA_HOME>/melatonin/overrides/config.toml` (the override file lives in the DATA dir, not the config dir).
