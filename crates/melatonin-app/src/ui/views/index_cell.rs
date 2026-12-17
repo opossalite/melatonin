@@ -50,7 +50,7 @@ pub fn action(is_current: bool, state: PlayState) -> Action {
     }
 }
 
-const WIDTH: i32 = 28;
+pub const WIDTH: i32 = 28;
 
 #[derive(Clone)]
 pub struct IndexCell {

@@ -28,6 +28,9 @@ use super::ctx::Ctx;
 use super::nav::{Nav, Route};
 use super::playbar::Playbar;
 use super::router::Router;
+
+/// Icon size in the sidebar rail.
+const RAIL_ICON: i32 = 28;
 use super::spectrum::Spectrum;
 use super::views;
 
@@ -92,14 +95,22 @@ pub fn build(
     let sidebar = gtk::ListBox::new();
     sidebar.add_css_class("mel-sidebar");
     sidebar.add_css_class("navigation-sidebar");
+    // A rail of large icons; the name shows on hover (user, 2026-12-17).
+    sidebar.add_css_class("mel-rail");
+    sidebar.set_width_request(super::layout::RAIL_WIDTH);
     for (label, icon) in [
         ("Albums", "media-optical-symbolic"),
         ("Playlists", "view-list-symbolic"),
         ("Queue", "media-playlist-consecutive-symbolic"),
     ] {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        row.append(&gtk::Image::from_icon_name(icon));
-        row.append(&gtk::Label::new(Some(label)));
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let image = gtk::Image::from_icon_name(icon);
+        image.set_pixel_size(RAIL_ICON);
+        image.set_hexpand(true);
+        image.set_halign(gtk::Align::Center);
+        row.append(&image);
+        row.set_tooltip_text(Some(label));
+        image.update_property(&[gtk::accessible::Property::Label(label)]);
         if label == "Queue" {
             // Tracks dragged here are appended to the queue.
             let h = handle.clone();
@@ -115,6 +126,10 @@ pub fn build(
     content.add_css_class("mel-content");
     content.set_transition_type(gtk::StackTransitionType::Crossfade);
     content.set_transition_duration(120);
+    // Each page sizes itself: a homogeneous stack gave every page the minimum width of the widest one (the playlists
+    // header), and the pane then clipped the left edge of all pages when the panel was narrower than that.
+    content.set_hhomogeneous(false);
+    content.set_vhomogeneous(false);
 
     // ---- navigation (plan 7.1) ----
     let ctx = Ctx::new(
@@ -288,9 +303,17 @@ pub fn build(
         right_menu.set_popover(Some(&pop));
     }
 
+    // A page wider than its pane is cut on the RIGHT: a paned shrinks an oversized child by cutting its start, which
+    // hid page titles and track numbers ("ueue"). In this holder the page keeps its left edge; it asks for no width
+    // ("External": no scrollbar, no minimum), and vertical scrolling stays the pages' own.
+    let content_holder = gtk::ScrolledWindow::builder()
+        .child(&content)
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .build();
     let right_paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .start_child(&content)
+        .start_child(&content_holder)
         .end_child(&nowplaying)
         .resize_start_child(true)
         .resize_end_child(false)
@@ -299,18 +322,15 @@ pub fn build(
         // still clamped to MIN_CONTENT below.
         .shrink_start_child(true)
         .shrink_end_child(false)
-        .position((saved_layout.window_width - saved_layout.sidebar_width - saved_layout.now_playing_width).max(300))
+        .position((saved_layout.window_width - super::layout::RAIL_WIDTH - saved_layout.now_playing_width).max(300))
         .build();
-    let main_paned = gtk::Paned::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .start_child(&sidebar)
-        .end_child(&right_paned)
-        .resize_start_child(false)
-        .shrink_start_child(false)
-        .shrink_end_child(false)
-        .position(saved_layout.sidebar_width)
-        .build();
-    main_paned.set_vexpand(true);
+    // The rail has a fixed width, so no divider between it and the content.
+    // The gap the divider used to make between the panels.
+    let main_panels = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    main_panels.append(&sidebar);
+    right_paned.set_hexpand(true);
+    main_panels.append(&right_paned);
+    main_panels.set_vexpand(true);
     // Layout: the toggles hold what the user wants, the window width decides what is shown.
     let layout = Rc::new(RefCell::new(saved_layout.clone()));
     let apply_layout: Rc<dyn Fn()> = {
@@ -325,21 +345,15 @@ pub fn build(
     // Saving is debounced: dragging a divider fires many notifications.
     let save_layout: Rc<dyn Fn()> = {
         let pending = Rc::new(std::cell::Cell::new(false));
-        let (layout, window, main_paned, right_paned, handle) = (
-            layout.clone(),
-            window.clone(),
-            main_paned.clone(),
-            right_paned.clone(),
-            handle.clone(),
-        );
+        let (layout, window, right_paned, handle) =
+            (layout.clone(), window.clone(), right_paned.clone(), handle.clone());
         Rc::new(move || {
             if pending.replace(true) {
                 return;
             }
-            let (layout, window, main_paned, right_paned, handle, pending) = (
+            let (layout, window, right_paned, handle, pending) = (
                 layout.clone(),
                 window.clone(),
-                main_paned.clone(),
                 right_paned.clone(),
                 handle.clone(),
                 pending.clone(),
@@ -349,13 +363,16 @@ pub fn build(
                 let mut l = layout.borrow_mut();
                 l.maximized = window.is_maximized();
                 if !l.maximized {
-                    l.window_width = window.width();
-                    l.window_height = window.height();
+                    // The default size, not the allocation: it is what restores the window, and it follows the
+                    // user's resizes. Saving `width()` lost the decorations' few pixels on every launch (the window
+                    // shrank ~10 px each time).
+                    let (w, h) = window.default_size();
+                    if w > 0 && h > 0 {
+                        l.window_width = w;
+                        l.window_height = h;
+                    }
                 }
-                // Only record widths of panels that are on screen, or a hidden one would save 0.
-                if main_paned.start_child().is_some_and(|w| w.is_visible()) {
-                    l.sidebar_width = main_paned.position();
-                }
+                // Only record the width of the panel if it is on screen, or a hidden one would save 0.
                 if right_paned.end_child().is_some_and(|w| w.is_visible()) {
                     l.now_playing_width = right_paned.width() - right_paned.position();
                 }
@@ -397,33 +414,10 @@ pub fn build(
                 guard.set(false);
             }
         });
-        let (mp, sb, np, rp, guard) = (
-            main_paned.clone(),
-            sidebar.clone(),
-            nowplaying.clone(),
-            right_paned.clone(),
-            Rc::new(Cell::new(false)),
-        );
-        main_paned.connect_notify_local(Some("position"), move |p, _| {
-            if guard.get() || !sb.is_visible() || p.width() <= 0 {
-                return;
-            }
-            let np_w = if np.is_visible() {
-                (rp.width() - rp.position()).max(0)
-            } else {
-                0
-            };
-            let ok = super::layout::clamp_sidebar(p.position(), p.width(), np_w);
-            if ok != p.position() {
-                guard.set(true);
-                mp.set_position(ok);
-                guard.set(false);
-            }
-        });
     }
-    for paned in [&main_paned, &right_paned] {
+    {
         let save = save_layout.clone();
-        paned.connect_notify_local(Some("position"), move |_, _| save());
+        right_paned.connect_notify_local(Some("position"), move |_, _| save());
     }
     {
         let (apply, save) = (apply_layout.clone(), save_layout.clone());
@@ -465,10 +459,14 @@ pub fn build(
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.append(&header);
-    root.append(&main_paned);
+    root.append(&main_panels);
     root.append(spectrum.widget());
     root.append(playbar.widget());
-    toasts.set_child(Some(&root));
+    // The enlarged cover is shown over everything in this layer (artwork.rs `present_viewer`).
+    let viewer_layer = gtk::Overlay::new();
+    viewer_layer.set_widget_name(super::artwork::VIEWER_LAYER);
+    viewer_layer.set_child(Some(&root));
+    toasts.set_child(Some(&viewer_layer));
     window.set_content(Some(&toasts));
 
     // ---- live settings: reload on file changes, settings window, Ctrl+O / Ctrl+, / Ctrl+Q ----

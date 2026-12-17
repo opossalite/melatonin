@@ -516,8 +516,7 @@ fn install_menu(ctx: &Ctx, area: &gtk::DrawingArea) {
     let ctx = ctx.clone();
     click.connect_pressed(move |_, _, x, y| {
         let Some(area) = weak.upgrade() else { return };
-        let item = gtk::Button::with_label("Spectrum settings…");
-        item.add_css_class("flat");
+        let item = super::views::menu_item("Spectrum settings…");
         let pop = gtk::Popover::new();
         pop.set_child(Some(&item));
         pop.set_parent(&area);

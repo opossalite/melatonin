@@ -868,6 +868,14 @@ pub fn show(ctx: &Ctx, state: Shared, reloader: Rc<Reloader>, toast: Rc<dyn Fn(&
     switch(
         &g,
         &w,
+        "Open albums and playlists with one click",
+        "Otherwise one click selects and a second click opens.",
+        cfg.interface.single_click_opens,
+        &["interface", "single_click_opens"],
+    );
+    switch(
+        &g,
+        &w,
         "Notify on track change",
         "",
         cfg.interface.notifications,

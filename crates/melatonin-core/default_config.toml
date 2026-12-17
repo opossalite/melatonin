@@ -119,6 +119,9 @@ now_playing_show_cover = true
 now_playing_show_title = true
 # ... technical information (format, sample rate, bit depth, bitrate, length, ReplayGain).
 now_playing_show_tech = false
+# Album and playlist cards open with one click. When false, one click selects a card and a second click (or a
+# double-click) opens it.
+single_click_opens = false
 
 [lyrics]
 enabled = true

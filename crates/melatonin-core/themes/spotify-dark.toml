@@ -39,7 +39,9 @@ waveform_unplayed = "#4d4d4d"
 waveform_cursor = "#ffffff"
 
 [typography]
-font_family = "\"Inter\", \"Cantarell\", sans-serif"
+# Adwaita Sans is GNOME's Inter and is usually installed when Inter is not. Cantarell, the old fallback, has
+# one-pixel dots on "i" at the small sizes ("Amanati" read as "Amanatı").
+font_family = "\"Inter\", \"Adwaita Sans\", \"Cantarell\", sans-serif"
 base_size_pt = 10.5
 small_scale = 0.9
 title_scale = 1.15

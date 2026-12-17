@@ -351,15 +351,32 @@ pub fn build(ctx: &Ctx, folder: Option<&Path>) -> Page {
     title.add_css_class("mel-title-xl");
     title.set_hexpand(true);
     title.set_xalign(0.0);
+    // Ellipsized, so a long folder name or a narrow panel never makes the page wider than its pane.
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title.set_max_width_chars(1);
     bar.append(&title);
-    let new_playlist = gtk::Button::with_label("New playlist");
-    let new_folder = gtk::Button::with_label("New folder");
-    let import = gtk::Button::with_label("Import…");
+    // One "+" menu instead of three text buttons: they took so much room that the title was cut to "Playli…".
+    let new_playlist = super::menu_item("New playlist…");
+    let new_folder = super::menu_item("New folder…");
+    let import = super::menu_item("Import…");
+    let new_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     for b in [&new_playlist, &new_folder, &import] {
         b.add_css_class("flat");
-        b.set_valign(gtk::Align::Center);
-        bar.append(b);
+        if let Some(l) = b.child().and_downcast::<gtk::Label>() {
+            l.set_xalign(0.0);
+        }
+        new_box.append(b);
     }
+    let new_popover = gtk::Popover::new();
+    new_popover.set_child(Some(&new_box));
+    let new_menu = gtk::MenuButton::builder()
+        .icon_name("list-add-symbolic")
+        .tooltip_text("New playlist, new folder or import")
+        .popover(&new_popover)
+        .valign(gtk::Align::Center)
+        .build();
+    new_menu.add_css_class("flat");
+    bar.append(&new_menu);
     let (sort, dir) = st.sort.get();
     let labels: Vec<&str> = SORTS.iter().map(|s| s.0).collect();
     let sort_dd = gtk::DropDown::from_strings(&labels);
@@ -443,8 +460,11 @@ pub fn build(ctx: &Ctx, folder: Option<&Path>) -> Page {
         (&new_folder, &do_new_folder),
         (&import, &do_import),
     ] {
-        let f = f.clone();
-        b.connect_clicked(move |b| f(b.upcast_ref()));
+        let (f, menu) = (f.clone(), new_menu.clone());
+        b.connect_clicked(move |_| {
+            menu.popdown();
+            f(menu.upcast_ref());
+        });
     }
 
     // ---- grid ----
@@ -455,6 +475,11 @@ pub fn build(ctx: &Ctx, folder: Option<&Path>) -> Page {
         factory.connect_setup(move |_, item| {
             let item = item.downcast_ref::<gtk::ListItem>().unwrap();
             let c = super::albums::card();
+            // The album card's middle line (artists) is unused here; hidden, so the count sits right under the name.
+            if let Some(artists) = c.last_child().and_then(|l| l.prev_sibling()) {
+                artists.set_visible(false);
+            }
+            super::albums::open_on_click(&st.ctx, item, &c);
             attach_actions(&st, &c);
             attach_drag_and_drop(&st, &c, &sort_dd);
             item.set_child(Some(&c));
@@ -618,11 +643,7 @@ pub fn build(ctx: &Ctx, folder: Option<&Path>) -> Page {
             pop.set_halign(gtk::Align::Start);
             pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
             for (label, f) in &actions {
-                let b = gtk::Button::with_label(label);
-                b.add_css_class("flat");
-                if let Some(l) = b.child().and_downcast::<gtk::Label>() {
-                    l.set_xalign(0.0);
-                }
+                let b = super::menu_item(label);
                 let (f, pop, anchor) = (f.clone(), pop.clone(), root_w.clone());
                 b.connect_clicked(move |_| {
                     pop.popdown();
@@ -695,8 +716,8 @@ fn attach_actions(st: &Rc<PageState>, card: &gtk::Box) {
             pop.set_has_arrow(false);
             pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
             let col = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            let rename = gtk::Button::with_label("Rename…");
-            let delete = gtk::Button::with_label("Delete");
+            let rename = super::menu_item("Rename…");
+            let delete = super::menu_item("Delete");
             for b in [&rename, &delete] {
                 b.add_css_class("flat");
                 col.append(b);

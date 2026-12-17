@@ -396,6 +396,8 @@ pub struct InterfaceConfig {
     pub now_playing_show_cover: bool,
     pub now_playing_show_title: bool,
     pub now_playing_show_tech: bool,
+    /// Album and playlist cards open on one click (true) or on a double-click / a click on the selected card.
+    pub single_click_opens: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -598,6 +600,7 @@ impl Default for InterfaceConfig {
             now_playing_show_cover: true,
             now_playing_show_title: true,
             now_playing_show_tech: false,
+            single_click_opens: false,
         }
     }
 }

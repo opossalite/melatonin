@@ -57,6 +57,49 @@ pub struct Playbar {
     expected_play: Rc<Cell<Option<(bool, std::time::Instant)>>>,
 }
 
+/// The speaker icon for a volume level (0..=1).
+fn volume_icon(v: f64) -> &'static str {
+    if v <= 0.0 {
+        "audio-volume-muted-symbolic"
+    } else if v < 0.34 {
+        "audio-volume-low-symbolic"
+    } else if v < 0.67 {
+        "audio-volume-medium-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    }
+}
+
+/// The volume slider's tooltip: the slider position in percent and the gain it applies in dB. The slider is cubic
+/// (the engine plays at position³), so the gain is 20·log10(position³) = 60·log10(position).
+fn volume_label(v: f64) -> String {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.0 {
+        return "0% (−∞ dB)".into();
+    }
+    let db = 60.0 * v.log10();
+    let db = if db > -0.05 {
+        "0 dB".to_string()
+    } else {
+        format!("−{:.1} dB", -db)
+    };
+    format!("{:.0}% ({db})", v * 100.0)
+}
+
+/// Show the level on the volume slider (tooltip and screen readers).
+fn label_volume(slider: &gtk::Scale, v: f64) {
+    let text = volume_label(v);
+    slider.set_tooltip_text(Some(&text));
+    slider.update_property(&[gtk::accessible::Property::ValueText(&text)]);
+}
+
+fn show_volume(mute: &gtk::Button, v: f64) {
+    mute.set_icon_name(volume_icon(v));
+    let tip = if v <= 0.0 { "Unmute" } else { "Mute" };
+    mute.set_tooltip_text(Some(tip));
+    mute.update_property(&[gtk::accessible::Property::Label(tip)]);
+}
+
 /// What the play/pause button shows: the player's state, except right after a click, when an update sent before
 /// the click must not flip the icon back. After 1 s the player's word wins (the click may have done nothing).
 fn shown_playing(reported: bool, expected: Option<(bool, std::time::Instant)>, now: std::time::Instant) -> bool {
@@ -126,6 +169,7 @@ impl Playbar {
             .hexpand(false)
             .focus_on_click(false)
             .build();
+        title.set_cursor_from_name(Some("pointer"));
         let title_label = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -206,21 +250,27 @@ impl Playbar {
         let device_pop = gtk::Popover::new();
         device_pop.set_child(Some(&device_list));
         let output = gtk::MenuButton::builder()
-            .icon_name("audio-speakers-symbolic")
+            // Headphones: "where the sound goes". Not a speaker (it looks like the volume icon beside it) and not
+            // the sound-card chip (it read as nothing, user 2026-12-17).
+            .icon_name("audio-headphones-symbolic")
             .tooltip_text("Output device")
             .popover(&device_pop)
             .css_classes(["flat"])
             .build();
         output.update_property(&[gtk::accessible::Property::Label("Output device")]);
+        // The speaker shows the level and mutes / restores on click.
+        let mute = icon_button(volume_icon(1.0), "Mute");
         let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
         volume.set_width_request(120);
         volume.add_css_class("mel-volume");
         volume.update_property(&[gtk::accessible::Property::Label("Volume")]);
+        label_volume(&volume, volume.value());
         for w in [
             stop.upcast_ref::<gtk::Widget>(),
             shuffle.upcast_ref(),
             repeat.upcast_ref(),
             output.upcast_ref(),
+            mute.upcast_ref(),
             volume.upcast_ref(),
         ] {
             right.append(w);
@@ -301,9 +351,24 @@ impl Playbar {
             h.player(PlayerCommand::SetRepeat(next));
         });
         let (h, upd) = (handle.clone(), this.updating.clone());
+        let mute_btn = mute.clone();
         volume.connect_value_changed(move |s| {
+            show_volume(&mute_btn, s.value());
+            label_volume(s, s.value());
             if !upd.get() {
                 h.player(PlayerCommand::SetVolume(s.value()));
+            }
+        });
+        // Mute remembers the level it left, and the next click goes back to it.
+        let before_mute = Rc::new(Cell::new(1.0f64));
+        let slider = volume.clone();
+        mute.connect_clicked(move |_| {
+            let v = slider.value();
+            if v > 0.0 {
+                before_mute.set(v);
+                slider.set_value(0.0);
+            } else {
+                slider.set_value(before_mute.get().max(0.05));
             }
         });
         let remaining = Rc::new(Cell::new(
@@ -468,7 +533,14 @@ impl Playbar {
             }
         }
         self.volume.set_value(s.volume);
+        label_volume(&self.volume, s.volume);
         self.volume.set_sensitive(!s.volume_locked);
+        // The mute button sits right before the slider and is locked with it (bit-perfect output).
+        if let Some(mute) = self.volume.prev_sibling().and_downcast::<gtk::Button>() {
+            mute.set_sensitive(!s.volume_locked);
+            // Also here: setting the slider to the value it already has emits no change.
+            show_volume(&mute, s.volume);
+        }
         self.shuffle.set_active(s.shuffle);
         self.repeat_mode.set(s.repeat);
         let (icon, tip) = match s.repeat {
@@ -494,6 +566,24 @@ impl Playbar {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn volume_label_shows_percent_and_gain() {
+        assert_eq!(volume_label(1.0), "100% (0 dB)");
+        assert_eq!(volume_label(0.5), "50% (−18.1 dB)");
+        assert_eq!(volume_label(0.1), "10% (−60.0 dB)");
+        assert_eq!(volume_label(0.0), "0% (−∞ dB)");
+        assert_eq!(volume_label(1.2), "100% (0 dB)", "clamped");
+    }
+
+    #[test]
+    fn volume_icon_follows_the_level() {
+        assert_eq!(volume_icon(0.0), "audio-volume-muted-symbolic");
+        assert_eq!(volume_icon(0.2), "audio-volume-low-symbolic");
+        assert_eq!(volume_icon(0.5), "audio-volume-medium-symbolic");
+        assert_eq!(volume_icon(1.0), "audio-volume-high-symbolic");
+    }
+
     use super::*;
 
     #[test]

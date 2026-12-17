@@ -57,10 +57,16 @@ pub fn build(ctx: &Ctx) -> Page {
     bar.set_margin_end(16);
     bar.set_margin_top(8);
     bar.set_margin_bottom(4);
+    // A page title like Playlists and Queue have, with the count beside it.
+    let title = gtk::Label::new(Some("Albums"));
+    title.add_css_class("mel-title-xl");
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let count = gtk::Label::new(None);
     count.add_css_class("mel-dim");
     count.set_hexpand(true);
     count.set_xalign(0.0);
+    count.set_valign(gtk::Align::End);
+    count.set_margin_bottom(8);
     let labels: Vec<&str> = SORTS.iter().map(|s| s.0).collect();
     let dropdown = gtk::DropDown::from_strings(&labels);
     dropdown.set_tooltip_text(Some("Sort albums by"));
@@ -73,6 +79,14 @@ pub fn build(ctx: &Ctx) -> Page {
     reverse.add_css_class("flat");
     let filter_dd = gtk::DropDown::from_strings(&FILTERS);
     filter_dd.set_tooltip_text(Some("Show only some albums"));
+    for w in [
+        filter_dd.upcast_ref::<gtk::Widget>(),
+        dropdown.upcast_ref(),
+        reverse.upcast_ref(),
+    ] {
+        w.set_valign(gtk::Align::Center);
+    }
+    bar.append(&title);
     bar.append(&count);
     bar.append(&filter_dd);
     bar.append(&dropdown);
@@ -85,6 +99,7 @@ pub fn build(ctx: &Ctx) -> Page {
         factory.connect_setup(move |_, item| {
             let item = item.downcast_ref::<gtk::ListItem>().unwrap();
             let c = card();
+            open_on_click(&drag_ctx, item, &c);
             add_album_drag(&drag_ctx, &c);
             add_album_menu(&drag_ctx, &c);
             item.set_child(Some(&c));
@@ -99,7 +114,8 @@ pub fn build(ctx: &Ctx) -> Page {
             bind_card(&card, &album, &sep, &art);
         });
     }
-    // One click selects an album, a double click opens it; a click anywhere else in the page unselects.
+    // One click selects an album; a double click, or a click on the selected album, opens it; a click anywhere
+    // else in the page unselects.
     let selection = gtk::SingleSelection::new(Some(store.clone()));
     selection.set_autoselect(false);
     selection.set_can_unselect(true);
@@ -275,6 +291,36 @@ pub fn card() -> gtk::Box {
     b
 }
 
+/// Open a card on click. With `interface.single_click_opens` any single click opens it. Otherwise a click on a card
+/// that was already selected opens it (as a double-click does): the first click selects, the next one opens. Only
+/// a click that started on a selected card counts, so a double-click on an unselected card still opens it just once
+/// (through the grid's own activation). The setting is read at each click, so changing it applies at once.
+pub fn open_on_click(ctx: &Ctx, item: &gtk::ListItem, card: &gtk::Box) {
+    let click = gtk::GestureClick::new();
+    click.set_button(gtk::gdk::BUTTON_PRIMARY);
+    let was_selected = Rc::new(Cell::new(false));
+    {
+        let (ctx, item, was_selected) = (ctx.clone(), item.downgrade(), was_selected.clone());
+        click.connect_pressed(move |_, n_press, _, _| {
+            // Read before the grid handles the press: the selection is the one from before this click.
+            let opens = ctx.single_click_opens() || item.upgrade().is_some_and(|i| i.is_selected());
+            was_selected.set(n_press == 1 && opens);
+        });
+    }
+    let item = item.downgrade();
+    click.connect_released(move |g, n_press, _, _| {
+        if n_press == 1
+            && was_selected.take()
+            && let Some(item) = item.upgrade()
+            && let Some(grid) = g.widget().and_then(|w| w.ancestor(gtk::GridView::static_type()))
+        {
+            // The grid's own activation, so it opens exactly as a double-click does.
+            grid.emit_by_name::<()>("activate", &[&item.position()]);
+        }
+    });
+    card.add_controller(click);
+}
+
 /// Let a card be dragged onto the queue or a playlist. The card is recycled for other albums,
 /// so the album is looked up from the card when the drag starts (`bind_card` names it).
 pub fn add_album_drag(ctx: &Ctx, card: &gtk::Box) {
@@ -331,8 +377,7 @@ pub fn add_album_menu(ctx: &Ctx, card: &gtk::Box) {
             pop.set_has_arrow(false);
             pop.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
             let entry = |label: &str, run: Rc<dyn Fn(&gtk::Widget)>| {
-                let b = gtk::Button::with_label(label);
-                b.add_css_class("flat");
+                let b = super::menu_item(label);
                 b.set_sensitive(!items.is_empty());
                 let pop = pop.clone();
                 b.connect_clicked(move |b| {

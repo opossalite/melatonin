@@ -181,6 +181,28 @@ impl Player {
         }
     }
 
+    /// Tell the UI the starting state (volume, queue) once at launch. Without it the playbar showed the volume
+    /// slider at 0 until the first track played (user, 2026-12-17). A restored track that is not playing yet still
+    /// gets its length and seek-bar waveform, so the bar is ready before Play (user, 2026-12-17).
+    pub fn announce(&mut self) {
+        if !self.loaded && self.queue.current().is_some() {
+            self.duration_ms = self.library_duration();
+            if let Some(w) = &self.waveforms {
+                let next = self
+                    .queue
+                    .peek_next(Advance::Automatic)
+                    .and_then(|i| self.queue.entries().get(i))
+                    .map(|e| e.path.clone());
+                w.prepare(self.queue.current().map(|e| e.path.clone()), next);
+            }
+        }
+        self.emit_player();
+        self.events.send(Event::Queue {
+            entries: self.queue.entries().to_vec(),
+            current: self.queue.current_index(),
+        });
+    }
+
     fn emit_player(&self) {
         self.events.send(Event::Player(Box::new(self.snapshot())));
     }
@@ -494,8 +516,9 @@ impl Player {
 
     fn on_error(&mut self, path: Option<PathBuf>, message: String) {
         self.error_streak += 1;
-        let name = path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
-        self.events.send(Event::Toast(format!("Cannot play {name}: {message}")));
+        tracing::warn!(path = ?path, "cannot play: {message}");
+        self.events
+            .send(Event::Toast(cannot_play_message(path.as_deref(), &message)));
         if self.error_streak >= MAX_ERROR_STREAK {
             self.engine.stop();
             self.loaded = false;
@@ -532,6 +555,29 @@ impl Player {
         let _ = self.db.set_state(state_keys::QUEUE, &self.queue);
         self.engine.stop();
     }
+}
+
+/// What the user reads when a file cannot be played: its name (not the whole path) and the reason in plain words.
+/// GStreamer's own message (long, technical, with source file paths) goes to the log only.
+fn cannot_play_message(path: Option<&std::path::Path>, gst_message: &str) -> String {
+    let name = path
+        .and_then(|p| p.file_name())
+        .map(|n| format!("\u{201c}{}\u{201d}", n.to_string_lossy()))
+        .unwrap_or_else(|| "this file".into());
+    let m = gst_message.to_lowercase();
+    let reason = if (m.contains("missing") && (m.contains("plugin") || m.contains("decoder")))
+        || m.contains("no suitable plugin")
+        || m.contains("no decoder")
+    {
+        "no decoder for its format is installed (gst-libav or gst-plugins-good may be missing)"
+    } else if m.contains("not found") || m.contains("could not open") || m.contains("no such file") {
+        "the file could not be opened (it may have been moved or deleted)"
+    } else if m.contains("permission") {
+        "Melatonin is not allowed to read it"
+    } else {
+        "it looks damaged, or it is not an audio format Melatonin can read"
+    };
+    format!("Cannot play {name}: {reason}.")
 }
 
 #[cfg(test)]
@@ -644,6 +690,22 @@ mod tests {
     }
 
     #[test]
+    fn announce_tells_the_ui_the_volume_before_anything_plays() {
+        let mut h = Harness::new();
+        h.player.handle(PlayerCommand::SetVolume(0.6));
+        while h.ui_rx.try_recv().is_ok() {}
+        h.player.announce();
+        let mut volume = None;
+        while let Ok(ev) = h.ui_rx.try_recv() {
+            if let Event::Player(s) = ev {
+                volume = Some(s.volume);
+            }
+        }
+        let v = volume.expect("a player snapshot is sent at launch");
+        assert!((v - 0.6).abs() < 0.01, "{v}");
+    }
+
+    #[test]
     fn gapless_advance_follows_queue_order() {
         let mut h = Harness::new();
         let items = vec![h.track("a", 0.4), h.track("b", 0.4), h.track("c", 0.4)];
@@ -749,6 +811,29 @@ mod tests {
             assert!(Instant::now() < deadline, "next track's waveform was not prepared");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn restored_track_gets_its_waveform_before_play() {
+        use melatonin_core::fs_safety::AppFs;
+        use melatonin_core::paths::AppPaths;
+
+        let mut h = Harness::new();
+        let items = vec![h.track("a", 0.5), h.track("b", 0.5)];
+        h.player.handle(PlayerCommand::Play { items, start: 0 });
+        h.player.handle(PlayerCommand::Pause);
+        // Next launch: a new player restores the saved queue and plays nothing.
+        let (mut player, _engine_rx, _ui_rx) = Harness::make_player(&h.dir);
+        let paths = AppPaths::rooted_at(h.dir.path());
+        let fs = AppFs::new(&paths);
+        fs.create_dir_all(&paths.data_dir).unwrap();
+        let (wtx, wrx) = async_channel::unbounded();
+        let (_keep_alive, shutdown) = crossbeam_channel::bounded::<()>(1);
+        player.set_waveforms(crate::waveform::spawn(paths, fs, EventSink(wtx), shutdown).unwrap());
+        player.announce();
+        let first = wrx.recv_blocking().unwrap();
+        assert!(matches!(first, Event::Waveform { path, .. } if path.ends_with("a.wav")));
+        assert_ne!(player.snapshot().state, PlayState::Playing);
     }
 
     #[test]
@@ -892,5 +977,26 @@ mod tests {
         assert_eq!(snap.current.as_ref().and_then(|e| e.path.file_stem()).unwrap(), "b");
         assert_eq!(snap.current_index, Some(1));
         assert_eq!(snap.state, PlayState::Stopped, "no device is opened until Play");
+    }
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::cannot_play_message;
+    use std::path::Path;
+
+    /// Regression (2026-12-17): the toast showed GStreamer's raw error, with the full path and a source file path.
+    #[test]
+    fn cannot_play_is_plain_language() {
+        let m = cannot_play_message(
+            Some(Path::new("/music/Artist/Album/01.flac")),
+            "No valid frames decoded before end of stream (../gstreamer/subprojects/gst-plugins-base/x.c(123))",
+        );
+        assert_eq!(
+            m,
+            "Cannot play \u{201c}01.flac\u{201d}: it looks damaged, or it is not an audio format Melatonin can read."
+        );
+        assert!(cannot_play_message(None, "Missing decoder: Opus").contains("no decoder"));
+        assert!(cannot_play_message(None, "Resource not found.").contains("moved or deleted"));
     }
 }

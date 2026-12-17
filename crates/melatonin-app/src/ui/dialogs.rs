@@ -26,6 +26,16 @@ pub fn ask_text(
     dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("ok"));
     dialog.set_close_response("cancel");
+    // The action is off while the name is blank (it used to close and silently do nothing).
+    dialog.set_response_enabled("ok", !initial.trim().is_empty());
+    {
+        let dialog = dialog.downgrade();
+        entry.connect_changed(move |e| {
+            if let Some(d) = dialog.upgrade() {
+                d.set_response_enabled("ok", !e.text().trim().is_empty());
+            }
+        });
+    }
     let field = entry.clone();
     dialog.connect_response(None, move |_, id| {
         let text = field.text().trim().to_string();

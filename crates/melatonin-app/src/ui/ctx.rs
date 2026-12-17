@@ -147,6 +147,11 @@ impl Ctx {
         st.config.managed_playlists_dir(&st.paths)
     }
 
+    /// Album and playlist cards open on one click (`interface.single_click_opens`).
+    pub fn single_click_opens(&self) -> bool {
+        self.state.borrow().config.interface.single_click_opens
+    }
+
     pub fn artist_separator(&self) -> String {
         self.state.borrow().config.interface.artist_separator.clone()
     }

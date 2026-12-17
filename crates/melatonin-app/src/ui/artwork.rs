@@ -197,13 +197,158 @@ pub fn present_viewer(
         .unwrap_or(VIEWER_ART);
     let big = new_art(size);
     show_with(cache, &big, target, 768, playlist_tracks);
-    // No close button: a click on the backdrop (window.rs) or Escape closes it.
+    // From the window's content, not from the window itself: libadwaita puts several widgets of its own between
+    // the two, and a search from the window gave up before reaching the layer (the viewer silently fell back to the
+    // dialog that cannot be closed by clicking outside).
+    let window = anchor.as_ref().root().and_downcast::<adw::ApplicationWindow>();
+    let layer = window
+        .as_ref()
+        .and_then(adw::prelude::AdwApplicationWindowExt::content)
+        .and_then(|c| find_named(&c, VIEWER_LAYER, 6))
+        .and_then(|l| l.downcast::<gtk::Overlay>().ok());
+    if let Some(overlay) = layer {
+        show_in_layer(&overlay, &big, anchor.as_ref());
+        return;
+    }
+    if window.is_some() {
+        tracing::warn!("cover viewer: the window has no {VIEWER_LAYER}, using a dialog");
+    }
+    // A window without the viewer layer (not the main window): a dialog, closed with Escape.
     let dialog = adw::Dialog::builder()
         .title("Cover")
         .child(&big)
         .presentation_mode(adw::DialogPresentationMode::Floating)
         .build();
     adw::prelude::AdwDialogExt::present(&dialog, Some(anchor));
+}
+
+/// Name of the main window's overlay that shows the enlarged cover (window.rs).
+pub const VIEWER_LAYER: &str = "mel-viewer-layer";
+
+/// The enlarged cover over the whole window: a dimmed backdrop that closes on any click outside the cover, and on
+/// Escape. Our own widget, not an `adw::Dialog`: the dialog's backdrop has gestures of its own that swallowed the
+/// click, so closing it from outside never worked reliably (user, 2026-12-17: "genuinely fix this").
+fn show_in_layer(overlay: &gtk::Overlay, cover: &gtk::Stack, anchor: &gtk::Widget) {
+    // One at a time: a second click while it opens must not stack another viewer on top.
+    let mut child = overlay.first_child();
+    while let Some(c) = child {
+        if c.has_css_class("mel-viewer-backdrop") && c.can_target() {
+            return;
+        }
+        child = c.next_sibling();
+    }
+    let backdrop = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    backdrop.add_css_class("mel-viewer-backdrop");
+    backdrop.set_hexpand(true);
+    backdrop.set_vexpand(true);
+    backdrop.set_focusable(true);
+    cover.set_halign(gtk::Align::Center);
+    cover.set_valign(gtk::Align::Center);
+    cover.set_vexpand(true);
+    backdrop.append(cover);
+    backdrop.update_property(&[gtk::accessible::Property::Label(
+        "Enlarged cover. Click outside or press Escape to close.",
+    )]);
+
+    let close: Rc<dyn Fn()> = {
+        let (overlay, backdrop, anchor) = (overlay.downgrade(), backdrop.downgrade(), anchor.downgrade());
+        Rc::new(move || {
+            let Some(b) = backdrop.upgrade() else { return };
+            if !b.can_target() {
+                return; // already closing
+            }
+            // Play the opening backwards (theme.rs), then remove it. Clicks go through to the window meanwhile.
+            b.remove_css_class("mel-viewer-open");
+            b.set_can_target(false);
+            if let Some(a) = anchor.upgrade() {
+                a.grab_focus();
+            }
+            let (overlay, b) = (overlay.clone(), b.downgrade());
+            glib::timeout_add_local_once(std::time::Duration::from_millis(VIEWER_CLOSE_MS), move || {
+                if let (Some(o), Some(b)) = (overlay.upgrade(), b.upgrade())
+                    && b.parent().is_some()
+                {
+                    o.remove_overlay(&b);
+                }
+            });
+        })
+    };
+    // Press and release must both be outside the cover (a press on the cover that slips off does not close).
+    let click = gtk::GestureClick::new();
+    click.set_button(0);
+    let pressed_outside = Rc::new(std::cell::Cell::new(false));
+    let outside = {
+        let (backdrop, cover) = (backdrop.downgrade(), cover.downgrade());
+        move |x: f64, y: f64| -> bool {
+            let (Some(b), Some(c)) = (backdrop.upgrade(), cover.upgrade()) else {
+                return true;
+            };
+            c.compute_bounds(&b)
+                .is_none_or(|r| !r.contains_point(&gtk::graphene::Point::new(x as f32, y as f32)))
+        }
+    };
+    {
+        let (pressed_outside, outside) = (pressed_outside.clone(), outside.clone());
+        click.connect_pressed(move |g, _, x, y| {
+            g.set_state(gtk::EventSequenceState::Claimed);
+            pressed_outside.set(outside(x, y));
+        });
+    }
+    {
+        let close = close.clone();
+        click.connect_released(move |_, _, x, y| {
+            if pressed_outside.replace(false) && outside(x, y) {
+                close();
+            }
+        });
+    }
+    backdrop.add_controller(click);
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape {
+            close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    backdrop.add_controller(keys);
+    overlay.add_overlay(&backdrop);
+    backdrop.grab_focus();
+    // Opened once one frame has been drawn in the closed look, so the transition has a start: the first tick comes
+    // before the first frame (measured: switching there showed the cover fully open at once).
+    let ticks = std::cell::Cell::new(0u8);
+    backdrop.add_tick_callback(move |w, _| {
+        ticks.set(ticks.get() + 1);
+        if ticks.get() < 2 {
+            return glib::ControlFlow::Continue;
+        }
+        if w.can_target() {
+            w.add_css_class("mel-viewer-open");
+        }
+        glib::ControlFlow::Break
+    });
+}
+
+/// How long the closing animation runs before the viewer is removed (the CSS transitions take up to 150 ms).
+const VIEWER_CLOSE_MS: u64 = 160;
+
+/// Depth-first search for a widget by name, at most `depth` levels below `w`.
+fn find_named(w: &gtk::Widget, name: &str, depth: u32) -> Option<gtk::Widget> {
+    if w.widget_name() == name {
+        return Some(w.clone());
+    }
+    if depth == 0 {
+        return None;
+    }
+    let mut child = w.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_named(&c, name, depth - 1) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
 }
 
 /// Side of the enlarged cover for a window of `w`×`h`: at most [`VIEWER_ART`], leaving a margin of

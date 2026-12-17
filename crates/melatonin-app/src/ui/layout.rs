@@ -15,19 +15,12 @@ pub const HIDE_NOW_PLAYING_BELOW: i32 = 1000;
 /// Below this width the sidebar is hidden too.
 pub const HIDE_SIDEBAR_BELOW: i32 = 700;
 
-const MIN_SIDEBAR: i32 = 160;
-const MAX_SIDEBAR: i32 = 360;
+/// The sidebar is a rail of icons (names in tooltips) this wide; it is not resizable.
+pub const RAIL_WIDTH: i32 = 76;
 const MIN_NOW_PLAYING: i32 = 260;
 const MAX_NOW_PLAYING: i32 = 480;
 /// The main content never gets narrower than this because of a panel.
 pub const MIN_CONTENT: i32 = 360;
-
-/// Clamp the sidebar's width while the user drags it: it may not cover the content.
-/// `window_w` is the width of the whole paned area, `np_w` the now-playing panel's width (0 if hidden).
-pub fn clamp_sidebar(w: i32, window_w: i32, np_w: i32) -> i32 {
-    let max = MAX_SIDEBAR.min(window_w - MIN_CONTENT - np_w).max(MIN_SIDEBAR);
-    w.clamp(MIN_SIDEBAR, max)
-}
 
 /// Clamp the now-playing panel's width. `total_w` is the width of the area it shares with the content.
 pub fn clamp_now_playing(w: i32, total_w: i32) -> i32 {
@@ -43,7 +36,6 @@ pub struct Layout {
     pub maximized: bool,
     pub sidebar_visible: bool,
     pub now_playing_visible: bool,
-    pub sidebar_width: i32,
     pub now_playing_width: i32,
 }
 
@@ -55,7 +47,6 @@ impl Default for Layout {
             maximized: false,
             sidebar_visible: true,
             now_playing_visible: true,
-            sidebar_width: 240,
             now_playing_width: 340,
         }
     }
@@ -66,7 +57,6 @@ impl Layout {
     pub fn sanitized(mut self) -> Self {
         self.window_width = self.window_width.clamp(MIN_WINDOW_WIDTH, 10_000);
         self.window_height = self.window_height.clamp(MIN_WINDOW_HEIGHT, 10_000);
-        self.sidebar_width = self.sidebar_width.clamp(MIN_SIDEBAR, MAX_SIDEBAR);
         self.now_playing_width = self.now_playing_width.clamp(MIN_NOW_PLAYING, MAX_NOW_PLAYING);
         self
     }
@@ -87,16 +77,12 @@ mod tests {
     #[test]
     fn panels_cannot_grow_over_the_content() {
         // Roomy window: plain min/max.
-        assert_eq!(clamp_sidebar(900, 1600, 340), MAX_SIDEBAR);
-        assert_eq!(clamp_sidebar(10, 1600, 340), MIN_SIDEBAR);
         assert_eq!(clamp_now_playing(900, 1400), MAX_NOW_PLAYING);
         assert_eq!(clamp_now_playing(10, 1400), MIN_NOW_PLAYING);
         // Tight window: the content keeps its minimum width.
         assert_eq!(clamp_now_playing(480, 700), 700 - MIN_CONTENT);
-        assert_eq!(clamp_sidebar(360, 1000, 400), 1000 - MIN_CONTENT - 400);
         // Never below the panel's own minimum, even when there is no room at all.
         assert_eq!(clamp_now_playing(400, 300), MIN_NOW_PLAYING);
-        assert_eq!(clamp_sidebar(300, 300, 340), MIN_SIDEBAR);
     }
 
     #[test]
@@ -114,21 +100,18 @@ mod tests {
 
     #[test]
     fn stored_layouts_survive_missing_and_silly_values() {
-        let partial: Layout = serde_json::from_str(r#"{"sidebar_width": 300}"#).unwrap();
-        assert_eq!(partial.sidebar_width, 300);
+        // `sidebar_width` was saved before the sidebar became a fixed rail: it is ignored.
+        let partial: Layout = serde_json::from_str(r#"{"sidebar_width": 300, "now_playing_width": 300}"#).unwrap();
+        assert_eq!(partial.now_playing_width, 300);
         assert!(partial.now_playing_visible);
         let silly = Layout {
             window_width: 5,
             window_height: 99_999,
-            sidebar_width: 0,
             now_playing_width: 5000,
             ..Layout::default()
         }
         .sanitized();
         assert_eq!((silly.window_width, silly.window_height), (MIN_WINDOW_WIDTH, 10_000));
-        assert_eq!(
-            (silly.sidebar_width, silly.now_playing_width),
-            (MIN_SIDEBAR, MAX_NOW_PLAYING)
-        );
+        assert_eq!(silly.now_playing_width, MAX_NOW_PLAYING);
     }
 }

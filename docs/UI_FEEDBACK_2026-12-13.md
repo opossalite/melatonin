@@ -300,7 +300,9 @@ longer), and a setting to turn fades off (`playback.fade_ms = 0` exists).
 3. **Cut-off text in dropdowns** (`18.png`). The `adw::ComboRow` list items ellipsize. Give combo rows a list factory whose labels do not
    ellipsize (or `wrap`), and shorten the option texts. Check every `ComboRow`/`DropDown` in settings, the spectrum window and the tag editor.
    (The specific row in `18.png` goes away with B8, but the fix is general.)
-4. **Missing dot on "i", stray dots near text** (the tag is a plain ASCII "i"; `GSK_RENDERER=gl` and `=cairo` both still show it, cairo slightly better. Next: check other GTK 4 apps, and try `font-hinting none`. If hinting is the cause, set Melatonin's own `gtk::Settings` hint style instead of the desktop's) (`15.png`: "Amanatı" in the album header, panel and playbar; marks above the lyrics). This
+4. ✅ (2026-12-17) Cause: Inter is not installed, so the theme fell back to Cantarell, whose "i" dot is a single dim pixel at
+   the small size. The font list now has Adwaita Sans before Cantarell. Rendering and hinting were compared pixel by pixel and are
+   not the cause. Original note: **Missing dot on "i", stray dots near text** (the tag is a plain ASCII "i"; `GSK_RENDERER=gl` and `=cairo` both still show it, cairo slightly better. Next: check other GTK 4 apps, and try `font-hinting none`. If hinting is the cause, set Melatonin's own `gtk::Settings` hint style instead of the desktop's) (`15.png`: "Amanatı" in the album header, panel and playbar; marks above the lyrics). This
    is likely the GSK glyph cache (renderer issue), not our code. Ask the user to run with `GSK_RENDERER=gl`, then `GSK_RENDERER=cairo`, and
    say whether it disappears. If one renderer fixes it, do not force a renderer in code; tell the user and note the GTK version
    (4.24) in ARCHITECTURE §11. Rule out our CSS first: `letter-spacing`, `opacity`, transforms or `line-height` on those labels.

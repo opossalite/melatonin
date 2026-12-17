@@ -60,7 +60,25 @@ pub fn build_data(db: &Db, tree: &[PlaylistNode]) -> SearchData {
         });
     }
     let titles: std::collections::HashMap<&AlbumId, &str> = albums.iter().map(|a| (&a.id, a.title.as_str())).collect();
-    for t in db.all_tracks().unwrap_or_default() {
+    // Album order (album, disc, track, title): equally good hits are listed in the order they insert, and the
+    // database's own order put "Track 3" before "Track 1".
+    let mut all = db.all_tracks().unwrap_or_default();
+    all.sort_by_cached_key(|t| {
+        let album = t
+            .album_id
+            .as_ref()
+            .and_then(|id| titles.get(id).copied())
+            .or(t.meta.album.as_deref())
+            .unwrap_or_default()
+            .to_lowercase();
+        (
+            album,
+            t.meta.disc_number.unwrap_or(1),
+            t.meta.track_number.unwrap_or(u32::MAX),
+            t.display_title().to_lowercase(),
+        )
+    });
+    for t in all {
         let title = t.display_title();
         let album_title = t
             .album_id
@@ -219,6 +237,13 @@ mod tests {
 
         let r = d.index.search("album one", 10);
         assert_eq!(d.albums[r.albums[0].handle as usize].title, "Album One");
+        // Regression (2026-12-17): equally good track hits came in the database's order ("3, 2, 1").
+        let titles: Vec<&str> = r
+            .tracks
+            .iter()
+            .map(|h| d.tracks[h.handle as usize].title.as_str())
+            .collect();
+        assert_eq!(&titles[..3], ["One", "Two", "Three"], "{titles:?}");
         // Accent- and case-insensitive artist search finds the tracks of that artist.
         let r = d.index.search("ARTIST a", 50);
         assert!(r.tracks.len() >= 3, "{r:?}");

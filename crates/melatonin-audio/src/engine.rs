@@ -1299,6 +1299,11 @@ impl Inner {
                 let _ = self.events.send(EngineEvent::Error { path, message });
                 let _ = self.events.send(EngineEvent::StateChanged(PlayState::Stopped));
             }
+            // With the PipeWire output, playsink has no volume element on purpose (the output applies the volume)
+            // and says so once per track: expected, not worth a warning.
+            MessageView::Warning(w) if self.pw.lock().is_some() && is_missing_volume_warning(&w.error()) => {
+                tracing::trace!("gstreamer: {}", w.error());
+            }
             MessageView::Warning(w) => tracing::warn!("gstreamer: {}", w.error()),
             MessageView::StateChanged(sc) => {
                 // On the PipeWire path playbin stays PLAYING while paused: the engine reports its own state.
@@ -1363,6 +1368,11 @@ impl Inner {
             _ => {}
         }
     }
+}
+
+/// playsink's "No volume control found" (a sink without volume, soft-volume off).
+fn is_missing_volume_warning(e: &gst::glib::Error) -> bool {
+    e.message().contains("No volume control found")
 }
 
 /// Expose a filter bin's first sink pad and last src pad. playsink links the filter by pad NAME: they must be
@@ -1431,4 +1441,18 @@ fn push_to_tap(tap: &SpectrumTap, sample: &gst::Sample) {
         .map(|c| f32::from_ne_bytes(*c))
         .collect();
     tap.push(&floats, info.channels() as usize, info.rate(), running.nseconds());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognises_playsinks_missing_volume_warning() {
+        gst::init().unwrap();
+        let e = gst::glib::Error::new(gst::CoreError::MissingPlugin, "No volume control found");
+        assert!(is_missing_volume_warning(&e));
+        let other = gst::glib::Error::new(gst::CoreError::Failed, "Internal data stream error.");
+        assert!(!is_missing_volume_warning(&other));
+    }
 }

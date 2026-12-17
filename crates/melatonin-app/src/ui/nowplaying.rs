@@ -208,10 +208,15 @@ struct Inner {
     prefer_synced: Cell<bool>,
 }
 
-/// The title and the artists always take two lines, so the lyrics below do not jump when the next song has a
-/// longer or shorter name (a trailing newline makes a one-line text two lines tall).
-fn two_lines(text: &str) -> String {
-    format!("{text}\n")
+/// The title and the artists sit together at their natural height, inside a block that always reserves two lines
+/// of each, so the lyrics below do not jump when the next song has a longer or shorter name. (Padding each label to
+/// two lines instead left a blank line between a one-line title and the artists.)
+fn reserve_name_lines(title: &gtk::Label, artists: &gtk::Label) {
+    let Some(block) = title.parent().and_downcast::<gtk::Box>() else {
+        return;
+    };
+    let lines = |l: &gtk::Label| l.create_pango_layout(Some("Ag\nAg")).pixel_size().1;
+    block.set_height_request(lines(title) + block.spacing() + lines(artists));
 }
 
 impl NowPlaying {
@@ -251,6 +256,10 @@ impl NowPlaying {
             l.set_ellipsize(gtk::pango::EllipsizeMode::End);
             l.set_xalign(0.0);
         }
+        let names = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        names.append(&title);
+        names.append(&artists);
+        reserve_name_lines(&title, &artists);
         let tech_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
         tech_box.set_visible(false);
 
@@ -334,8 +343,7 @@ impl NowPlaying {
 
         for w in [
             art.upcast_ref::<gtk::Widget>(),
-            title.upcast_ref(),
-            artists.upcast_ref(),
+            names.upcast_ref(),
             tech_box.upcast_ref(),
             header.upcast_ref(),
             stack.upcast_ref(),
@@ -416,8 +424,10 @@ impl NowPlaying {
         }
         i.applying.set(false);
         i.art.set_visible(cfg.now_playing_show_cover);
-        i.title.set_visible(cfg.now_playing_show_title);
-        i.artists.set_visible(cfg.now_playing_show_title);
+        if let Some(names) = i.title.parent() {
+            names.set_visible(cfg.now_playing_show_title);
+        }
+        i.reserve_name_lines();
         i.tech_box.set_visible(cfg.now_playing_show_tech && i.has_tech.get());
         for w in &i.lyrics_parts {
             w.set_visible(lyrics_on);
@@ -569,6 +579,11 @@ fn active_index(times: &[Option<u64>], pos_ms: u64) -> Option<usize> {
 }
 
 impl Inner {
+    /// Re-measured each time, so it follows font and text-size changes.
+    fn reserve_name_lines(&self) {
+        reserve_name_lines(&self.title, &self.artists);
+    }
+
     fn on_player(&self, s: &PlayerSnapshot) {
         let id = s.current.as_ref().map(|e| e.id);
         if id == self.entry.get() {
@@ -584,8 +599,8 @@ impl Inner {
         let Some(e) = &s.current else {
             *self.track.borrow_mut() = None;
             *self.art_track.borrow_mut() = None;
-            self.title.set_text(&two_lines(""));
-            self.artists.set_text(&two_lines(""));
+            self.title.set_text("");
+            self.artists.set_text("");
             self.set_tech(None);
             self.art.set_visible_child_name("none");
             self.show_status("Nothing playing", "");
@@ -595,18 +610,18 @@ impl Inner {
         let track = self.ctx.db.track_by_path(&e.path).ok().flatten();
         match &track {
             Some(t) => {
-                self.title.set_text(&two_lines(&t.display_title()));
+                self.title.set_text(&t.display_title());
                 self.artists
-                    .set_text(&two_lines(&t.meta.artists.join(&self.ctx.artist_separator())));
+                    .set_text(&t.meta.artists.join(&self.ctx.artist_separator()));
                 self.set_tech(Some(&t.meta));
             }
             None => {
-                self.title
-                    .set_text(&two_lines(&melatonin_core::model::file_stem_lossy(&e.path)));
-                self.artists.set_text(&two_lines(""));
+                self.title.set_text(&melatonin_core::model::file_stem_lossy(&e.path));
+                self.artists.set_text("");
                 self.set_tech(None);
             }
         }
+        self.reserve_name_lines();
         *self.art_track.borrow_mut() = Some(e.path.clone());
         artwork::show(&self.ctx.art, &self.art, ArtworkTarget::Track(e.path.clone()), 384);
         self.show_status("Looking for lyrics…", "");

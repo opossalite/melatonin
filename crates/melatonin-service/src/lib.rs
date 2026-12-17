@@ -355,6 +355,7 @@ pub fn start(paths: AppPaths, config: Config) -> Result<(ServiceHandle, async_ch
             if resume {
                 player.resume_on_launch();
             }
+            player.announce();
             player_loop(&mut player, &player_rx, &eng_rx, &player_shutdown);
             player.shutdown();
         })

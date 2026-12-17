@@ -44,6 +44,7 @@ pub const BUILTIN_THEMES: &[(&str, &str)] = &[
 pub const CSS_CLASSES: &[&str] = &[
     "mel-topbar",
     "mel-sidebar",
+    "mel-rail",
     "mel-content",
     "mel-nowplaying",
     "mel-playbar",
@@ -52,6 +53,7 @@ pub const CSS_CLASSES: &[&str] = &[
     "mel-row",
     "mel-row-playing",
     "mel-row-unavailable",
+    "mel-row-header",
     "mel-title-xl",
     "mel-title",
     "mel-subtitle",
@@ -62,6 +64,8 @@ pub const CSS_CLASSES: &[&str] = &[
     "mel-icon-button",
     "mel-row-hover",
     "mel-artwork",
+    "mel-viewer-backdrop",
+    "mel-viewer-open",
     "mel-lyrics-line",
     "mel-lyrics-active",
     "mel-badge",
@@ -509,6 +513,14 @@ pub fn to_css(t: &Theme) -> String {
             sh.radius_large,
             u
         ),
+        // The icon rail: tall rows, so the three icons fill more of the column.
+        format!(
+            ".mel-rail {{ padding: {}px {}px; }} .mel-rail > row {{ padding: {}px 0; margin-bottom: {}px; }}",
+            u,
+            u * 0.75,
+            u * 1.5,
+            u * 0.5
+        ),
         format!(
             ".mel-content {{ background-color: {}; border-radius: {}px; }}",
             c.content_bg.to_css(),
@@ -584,6 +596,9 @@ pub fn to_css(t: &Theme) -> String {
             u
         ),
         format!(".mel-row:hover {{ background-color: {}; }}", c.hover.to_css()),
+        // Column titles above a list of `.mel-row`s: the same horizontal inset, so they line up (+1px: the
+        // boxed list's border).
+        format!(".mel-row-header {{ padding: {}px {}px; }}", u * 0.5, u + 1.0),
         format!(".mel-row:selected {{ background-color: {}; }}", c.selection.to_css()),
         format!(
             ".mel-row-playing .mel-title, .mel-row-playing {{ color: {}; }}",
@@ -626,7 +641,23 @@ pub fn to_css(t: &Theme) -> String {
         // A text button that looks like a label (no padding, so it lines up with the labels around it).
         r(
             ".mel-link { padding: 0; min-width: 0; min-height: 0; background: none; border: none; box-shadow: none; } \
-             .mel-link:hover { background: none; text-decoration: underline; }",
+             .mel-link:hover { background: none; } \
+             .mel-link:hover label { text-decoration: underline; }",
+        ),
+        // The enlarged cover's backdrop: the window dimmed behind it.
+        // It opens like Spotify's: the backdrop darkens, the cover fades in growing from slightly smaller; closing
+        // plays it backwards. The backdrop animates its color, never its opacity: GTK does not deliver clicks to a
+        // widget at opacity 0, and a fast double-click then reached the cover below and opened a second viewer.
+        // (GTK skips transitions when the desktop turns animations off.)
+        format!(
+            ".mel-viewer-backdrop {{ background-color: rgba({r},{g},{b},0); transition: background-color 110ms ease-out; }} \
+             .mel-viewer-backdrop > .mel-artwork {{ opacity: 0; transform: scale(0.92); \
+             transition: opacity 110ms ease-out, transform 150ms cubic-bezier(0.2, 0.9, 0.3, 1.0); }} \
+             .mel-viewer-backdrop.mel-viewer-open {{ background-color: rgba({r},{g},{b},0.8); }} \
+             .mel-viewer-backdrop.mel-viewer-open > .mel-artwork {{ opacity: 1; transform: none; }}",
+            r = c.window_bg.r,
+            g = c.window_bg.g,
+            b = c.window_bg.b
         ),
         // A button around an image: the highlight is exactly the image's shape.
         format!(
@@ -651,7 +682,12 @@ pub fn to_css(t: &Theme) -> String {
             c.hover.to_css(),
             c.selection.to_css()
         ),
-        format!(".mel-artwork {{ border-radius: {}px; }}", sh.artwork_radius),
+        // The faint square shows where a cover is missing (a bare placeholder icon floated, and the grid looked
+        // ragged next to real covers); a real cover hides it. Tinted from the text color, so it suits every theme.
+        format!(
+            ".mel-artwork {{ border-radius: {}px; background-color: alpha(currentColor, 0.07); }}",
+            sh.artwork_radius
+        ),
         format!(
             ".mel-lyrics-line {{ color: {}; font-size: {}pt; font-weight: {}; transition: color 200ms ease; \
              padding: {}px {}px; line-height: 1.25; }}",

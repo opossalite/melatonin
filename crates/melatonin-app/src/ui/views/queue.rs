@@ -97,18 +97,27 @@ pub fn build(ctx: &Ctx) -> Page {
     );
 
     // ---- header ----
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    // Title on the left, actions on the right; when the page is too narrow for both, the actions wrap onto a
+    // second line instead of being cut off.
+    let bar = adw::WrapBox::builder()
+        .child_spacing(8)
+        .line_spacing(4)
+        .justify(adw::JustifyMode::Spread)
+        .build();
     bar.set_margin_start(16);
     bar.set_margin_end(16);
     bar.set_margin_top(8);
     bar.set_margin_bottom(4);
     let title = gtk::Label::new(Some("Queue"));
     title.add_css_class("mel-title-xl");
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let count = gtk::Label::new(None);
     count.add_css_class("mel-dim");
     count.set_hexpand(true);
     count.set_xalign(0.0);
     count.set_valign(gtk::Align::End);
+    // Sits on the title's baseline, like the albums count.
+    count.set_margin_bottom(8);
     let clear = gtk::Button::with_label("Clear queue");
     clear.add_css_class("flat");
     clear.set_valign(gtk::Align::Center);
@@ -131,10 +140,15 @@ pub fn build(ctx: &Ctx) -> Page {
             }
         });
     }
-    bar.append(&title);
-    bar.append(&count);
-    bar.append(&stop_after);
-    bar.append(&clear);
+    let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    heading.append(&title);
+    heading.append(&count);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_valign(gtk::Align::Center);
+    actions.append(&stop_after);
+    actions.append(&clear);
+    bar.append(&heading);
+    bar.append(&actions);
 
     let empty = adw::StatusPage::builder()
         .icon_name("media-playlist-consecutive-symbolic")

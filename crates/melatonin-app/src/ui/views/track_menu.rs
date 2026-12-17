@@ -43,8 +43,7 @@ pub fn popup(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, at: Option<(f64, f64)>, 
     }
     let col = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let add = |label: &str, run: Rc<dyn Fn()>| {
-        let b = gtk::Button::with_label(label);
-        b.add_css_class("flat");
+        let b = super::menu_item(label);
         let pop = pop.clone();
         b.connect_clicked(move |_| {
             pop.popdown();

@@ -152,8 +152,7 @@ pub fn build(ctx: &Ctx, path: &Path) -> Page {
     menu_pop.set_child(Some(&menu_col));
     more.set_popover(Some(&menu_pop));
     let menu_button = |label: &str| {
-        let b = gtk::Button::with_label(label);
-        b.add_css_class("flat");
+        let b = super::menu_item(label);
         menu_col.append(&b);
         b
     };
@@ -431,8 +430,21 @@ pub fn build(ctx: &Ctx, path: &Path) -> Page {
         reverse.connect_toggled(move |_| apply());
     }
     {
+        let mine = original.clone();
+        let owns = super::follow_playback(
+            ctx,
+            &play,
+            "Play",
+            move |s| matches!(s, PlaybackSource::Playlist { path, .. } if *path == mine),
+        );
         let (c, s) = (ctx.clone(), st.clone());
-        play.connect_clicked(move |_| play_from(&c, &s.borrow(), None));
+        play.connect_clicked(move |_| {
+            if owns.get() {
+                c.handle.player(PlayerCommand::TogglePlayPause);
+            } else {
+                play_from(&c, &s.borrow(), None);
+            }
+        });
         let (c, s) = (ctx.clone(), st.clone());
         shuffle.connect_clicked(move |_| {
             c.handle.player(PlayerCommand::SetShuffle(true));

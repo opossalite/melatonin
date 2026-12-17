@@ -51,7 +51,8 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
     page.set_margin_bottom(24);
     page.set_margin_start(24);
     page.set_margin_end(24);
-    page.append(&header(ctx, &album, &tracks, &sep, items.clone()));
+    let head = header(ctx, &album, &tracks, &sep, items.clone());
+    page.append(&head);
     if let Some(bar) = problems_bar(ctx, &album, &tracks) {
         page.append(&bar);
     }
@@ -64,10 +65,16 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
     // Row index → index into `items` (None for headers and unavailable tracks).
     let mut row_target: Vec<Option<usize>> = Vec::new();
     let rows: Rc<RefCell<Vec<TrackRowRef>>> = Rc::default();
+    let more_width = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
     let mut last_disc = None;
     let mut play_index = 0usize;
+    let mut on_disc = 0usize;
     for t in &tracks {
         let disc = t.meta.disc_number.unwrap_or(1);
+        if last_disc != Some(disc) {
+            on_disc = 0;
+        }
+        on_disc += 1;
         if album.disc_count > 1 && last_disc != Some(disc) {
             last_disc = Some(disc);
             let label = gtk::Label::new(Some(&format!("Disc {disc}")));
@@ -94,7 +101,7 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
                 Action::TogglePlayPause => ctx.handle.player(PlayerCommand::TogglePlayPause),
             }
         };
-        let (row, cell, number) = track_row(t, &album, &sep, on_action);
+        let (row, cell, number) = track_row(t, &album, &sep, shown_number(t.meta.track_number, on_disc), on_action);
         list.append(&row);
         if t.available {
             row_target.push(Some(play_index));
@@ -128,6 +135,7 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
                         track_menu::popup(&ctx, btn, None, m);
                     }
                 });
+                more_width.add_widget(&more);
                 line.append(&more);
             }
             let item = (t.path.clone(), source.clone());
@@ -153,7 +161,11 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
             }
         });
     }
-    page.append(&list);
+    // Titles and list as one block: the page's spacing between sections would set the titles apart from their list.
+    let tracks_block = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    tracks_block.append(&column_titles(&more_width));
+    tracks_block.append(&list);
+    page.append(&tracks_block);
 
     // ---- highlight the playing track; the number cell follows playback ----
     let mark = {
@@ -184,11 +196,27 @@ pub fn build(ctx: &Ctx, id: &AlbumId) -> Page {
         });
     }
 
+    // "External": the page never asks its pane for the width of its widest row, so the pane cannot clip it on the
+    // left. The header stacks instead when the cover leaves the title too little room.
     let scroller = gtk::ScrolledWindow::builder()
         .child(&page)
         .vexpand(true)
-        .hscrollbar_policy(gtk::PolicyType::Never)
+        .hscrollbar_policy(gtk::PolicyType::External)
         .build();
+    {
+        let head = head.downgrade();
+        scroller.hadjustment().connect_page_size_notify(move |adj| {
+            // Not inside this notification: it runs during allocation, and a box changed then kept its old height
+            // (the stacked header showed a cover-high gap under the cover, user 2026-12-17).
+            let stacked = adj.page_size() > 0.0 && adj.page_size() < STACK_BELOW_PX;
+            let head = head.clone();
+            gtk::glib::idle_add_local_once(move || {
+                if let Some(h) = head.upgrade() {
+                    stack_header(&h, stacked);
+                }
+            });
+        });
+    }
     Page {
         widget: scroller.clone().upcast(),
         scroll: Some(scroller.vadjustment()),
@@ -222,6 +250,29 @@ fn problems_bar(ctx: &Ctx, album: &Album, tracks: &[Track]) -> Option<gtk::Widge
     let paths: Vec<PathBuf> = tracks.iter().filter(|t| t.available).map(|t| t.path.clone()).collect();
     bar.connect_button_clicked(move |b| crate::ui::tagedit::open(&ctx, b, &title, paths.clone(), None));
     Some(bar.upcast())
+}
+
+/// Below this page width the header puts the information under the cover instead of beside it: page margins
+/// (2 × 24) + cover (384) + spacing (24) leave the title at least 224 px.
+const STACK_BELOW_PX: f64 = 680.0;
+
+/// Cover beside the information (wide) or above it (narrow).
+fn stack_header(h: &gtk::Box, stacked: bool) {
+    let orientation = if stacked {
+        gtk::Orientation::Vertical
+    } else {
+        gtk::Orientation::Horizontal
+    };
+    if h.orientation() != orientation {
+        h.set_orientation(orientation);
+        if let Some(info) = h.last_child() {
+            info.set_valign(if stacked { gtk::Align::Start } else { gtk::Align::End });
+        }
+        // Stacked, the cover lines up with the text under it.
+        if let Some(art) = h.first_child() {
+            art.set_halign(if stacked { gtk::Align::Start } else { gtk::Align::Center });
+        }
+    }
 }
 
 fn header(
@@ -298,18 +349,18 @@ fn header(
         .tooltip_text("More")
         .build();
     more.add_css_class("circular");
-    let open = gtk::Button::with_label("Open folder");
+    let open = super::menu_item("Open folder");
     open.add_css_class("flat");
-    let add_all = gtk::Button::with_label("Add album to playlist…");
+    let add_all = super::menu_item("Add album to playlist…");
     add_all.add_css_class("flat");
-    let edit_tags = gtk::Button::with_label("Edit tags…");
+    let edit_tags = super::menu_item("Edit tags…");
     edit_tags.add_css_class("flat");
-    let check_audio = gtk::Button::with_label("Check audio integrity");
+    let check_audio = super::menu_item("Check audio integrity");
     check_audio.add_css_class("flat");
     check_audio.set_tooltip_text(Some("Verify that the audio of these files is intact"));
-    let set_cover = gtk::Button::with_label("Choose cover image…");
+    let set_cover = super::menu_item("Choose cover image…");
     set_cover.add_css_class("flat");
-    let reset_cover = gtk::Button::with_label("Use the automatic cover");
+    let reset_cover = super::menu_item("Use the automatic cover");
     reset_cover.add_css_class("flat");
     let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
     menu.append(&open);
@@ -346,12 +397,23 @@ fn header(
     play.set_sensitive(!items.is_empty());
     shuffle.set_sensitive(!items.is_empty());
     {
+        let id = album.id.clone();
+        let owns = super::follow_playback(
+            ctx,
+            &play,
+            "Play album",
+            move |s| matches!(s, PlaybackSource::Album { id: a, .. } if *a == id),
+        );
         let (ctx, items) = (ctx.clone(), items.clone());
         play.connect_clicked(move |_| {
-            ctx.handle.player(PlayerCommand::Play {
-                items: items.to_vec(),
-                start: 0,
-            });
+            if owns.get() {
+                ctx.handle.player(PlayerCommand::TogglePlayPause);
+            } else {
+                ctx.handle.player(PlayerCommand::Play {
+                    items: items.to_vec(),
+                    start: 0,
+                });
+            }
         });
     }
     {
@@ -443,6 +505,7 @@ fn track_row(
     t: &Track,
     album: &Album,
     sep: &str,
+    number: String,
     on_action: impl Fn(Action) + 'static,
 ) -> (gtk::ListBoxRow, IndexCell, String) {
     let row = gtk::ListBoxRow::new();
@@ -456,7 +519,6 @@ fn track_row(
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     b.set_margin_top(2);
     b.set_margin_bottom(2);
-    let number = t.meta.track_number.map(|n| n.to_string()).unwrap_or_default();
     let cell = IndexCell::new(on_action);
     cell.set(&number, false, PlayState::Stopped);
     let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -484,10 +546,58 @@ fn track_row(
     (row, cell, number)
 }
 
+/// The number shown for a track: its track-number tag, or else its position on the disc (a single, or a file
+/// without the tag, showed no number at all).
+fn shown_number(tag: Option<u32>, position_on_disc: usize) -> String {
+    tag.map_or_else(|| position_on_disc.to_string(), |n| n.to_string())
+}
+
+/// "#", "Title" and "Time" above the track list, aligned with the rows (`track_row`: index cell, spacing 8, title
+/// that expands, duration, then the "⋯" button).
+fn column_titles(more_width: &gtk::SizeGroup) -> gtk::Box {
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    b.add_css_class("mel-row-header");
+    let label = |text: &str| {
+        let l = gtk::Label::new(Some(text));
+        l.add_css_class("mel-dim");
+        l.add_css_class("caption-heading");
+        l
+    };
+    let index = label("#");
+    index.set_size_request(super::index_cell::WIDTH, -1);
+    index.set_xalign(0.5);
+    let title = label("Title");
+    title.set_xalign(0.0);
+    title.set_hexpand(true);
+    let time = label("Time");
+    time.set_xalign(1.0);
+    // The rows end with the "⋯" button that appears on hover: a spacer as wide as that button (`more_width`, a
+    // width-only size group, so the header stays one text line tall) keeps "Time" above the durations.
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    more_width.add_widget(&spacer);
+    b.append(&index);
+    b.append(&title);
+    b.append(&time);
+    b.append(&spacer);
+    b
+}
+
 /// What the page keeps of each track row to update it while playing.
 struct TrackRowRef {
     path: PathBuf,
     row: gtk::ListBoxRow,
     cell: IndexCell,
     number: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression (2026-12-17): a track without a track-number tag showed no number on its album page.
+    #[test]
+    fn number_falls_back_to_the_position_on_the_disc() {
+        assert_eq!(shown_number(Some(7), 1), "7");
+        assert_eq!(shown_number(None, 3), "3");
+    }
 }

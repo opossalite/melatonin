@@ -153,7 +153,7 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | Risk | Mitigation (where) |
 |---|---|
 | Unplugged drive or unmounted mount point looks like an empty dir → mass delete | `check_root`: device id differs from the recorded one, equals the parent's device and none of a sample of known tracks exists (btrfs changes st_dev every boot, so the id alone is not enough), or the dir is empty while the DB has tracks → *unavailable*, nothing deleted (scanner.rs, tested) |
-| Enlarged cover bigger than the window → bottom sheet covers the backdrop, cannot be closed by clicking outside | `present_viewer` sizes the cover to the window with a margin and forces floating presentation (artwork.rs `viewer_size`, tested) |
+| Enlarged cover could not be closed by clicking outside (libadwaita's dialog backdrop swallowed the click; two fixes on the dialog failed) | The cover is no longer an `adw::Dialog`: it is our own widget in the main window's `mel-viewer-layer` overlay, a dimmed backdrop whose own click gesture closes it when press and release are both outside the cover; Escape closes too. Sized with a margin (artwork.rs `show_in_layer`, `viewer_size` tested) |
 | A page wider than its pane (long album table) pushed the dividers and resized the side panels | The content side of the right pane may shrink (`shrink_start_child`); dragging is still clamped to `MIN_CONTENT` (window.rs) |
 | Focus rings shown after Alt+Tab or around clicked covers and links | Pointer presses and window (de)activation clear `focus-visible`; outlines are transparent app-wide and keyboard focus uses the hover color (window.rs, theme.rs) |
 | Playlist custom order with playlists added, removed or renamed later | Unknown paths go after the ordered ones, by name; folders always first (playlists.rs `order_nodes`, tested) |
@@ -252,3 +252,15 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 | "Save lyrics…" target is a music or image file | `AppFs::write_user_chosen_lyrics` writes only `.lrc` / `.txt`, only absolute paths without `..`, never through or over a symlink |
 | Drop on the lower half of a track row in the tag editor | `DiscLayout::move_after`; the upper half uses `move_before`; a line (`mel-drop-above/below`) shows which |
 | ID3v2.3 file in the tag editor | A banner warns (`edit_session::is_id3v23`). Saving as 2.4 is the profile's `id3v23 = "upgrade"`; a per-file selector and downgrading 2.4 → 2.3 are not built |
+| Window got ~10 px smaller on every launch | The saved size is `default_size()` (the size asked for), not `width()/height()` (which leave out the decorations) |
+| Page wider than the space between the panels | The pages sit in a holder (`ScrolledWindow`, horizontal "External") so the extra is cut on the right, never on the left (titles read "ueue"); the content stack is not homogeneous |
+| Album page narrower than cover + title | The header stacks the information under the cover below 680 px (`album_detail::STACK_BELOW_PX`). The switch runs after the allocation (idle), not inside it: a box re-oriented during allocation kept its old height and left a cover-high gap |
+| "i" without its dot in small text ("Amanatı") | Not a renderer or hinting bug: Cantarell's dot is one pixel at 12–13 px and disappears in dim secondary text. The themes ask for Inter, then Adwaita Sans (GNOME's Inter, usually installed), and only then Cantarell |
+| Queue header narrower than title + actions | `adw::WrapBox`: "Stop after this track" / "Clear queue" wrap onto a second line instead of being cut |
+| Cover viewer while it fades out (opacity 0 cannot be clicked) | The backdrop animates its background colour, not opacity; a second viewer is refused while one is open |
+| Album/playlist card clicks | `interface.single_click_opens` (read at each click): one click opens; otherwise one click selects and a click on the selected card (or a double-click) opens. A double-click in one-click mode opens once (`Nav::push` ignores the route already shown) |
+| Sidebar width saved by older versions | The sidebar is a fixed icon rail (`layout::RAIL_WIDTH`, names in tooltips); the old `sidebar_width` in the saved layout is ignored |
+| Volume slider and seek bar before anything plays | The player announces its snapshot and queue once at launch (`Player::announce`); a restored track that is not loaded gets its library length and its waveform prepared there |
+| Dropdown/combo row choice | Combo rows write the choice into the subtitle themselves; the popup check mark follows the owner's `selected` (the list item's own flag is never set there) |
+| Equal search hits for tracks | Ordered by album, disc, track number, title before indexing, so ties come in album order |
+| Track that cannot be played | Toast in plain language: "Cannot play “name”: missing decoder / moved or deleted / no permission / damaged or unsupported" |

@@ -262,6 +262,7 @@ fn link_button() -> gtk::Button {
     b.set_child(Some(&l));
     b.add_css_class("flat");
     b.add_css_class("mel-link");
+    b.set_cursor_from_name(Some("pointer"));
     b.set_valign(gtk::Align::Center);
     b
 }
@@ -323,6 +324,7 @@ fn row_widget(ctx: &Ctx, opts: &Rc<TableOpts>, store: &gio::ListStore) -> (gtk::
         let source = gtk::Button::new();
         source.add_css_class("flat");
         source.add_css_class("mel-link");
+        source.set_cursor_from_name(Some("pointer"));
         fixed_width(&source, SOURCE_W);
         source.set_valign(gtk::Align::Center);
         let inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
