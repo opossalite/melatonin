@@ -420,6 +420,18 @@ pub enum SpectrumWindow {
     None,
 }
 
+/// How many bars the musical style draws per note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpectrumDensity {
+    /// One per note, two when one would be too wide (wide windows).
+    Auto,
+    /// Always one bar per note.
+    Single,
+    /// Always two bars per note.
+    Double,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpectrumStyle {
@@ -489,6 +501,9 @@ pub struct SpectrumConfig {
     pub fft_size: u32,
     pub window: SpectrumWindow,
     pub style: SpectrumStyle,
+    /// Bars per note (musical style): one, two, or two once one bar per note would be wider than
+    /// `spectrum::DOUBLE_ABOVE_PX` (wide windows).
+    pub density: SpectrumDensity,
     pub note_min: i32,
     pub note_max: i32,
     pub pitch_hz: f64,
@@ -628,6 +643,7 @@ impl Default for SpectrumConfig {
             fft_size: 8192,
             window: SpectrumWindow::Hann,
             style: SpectrumStyle::Musical,
+            density: SpectrumDensity::Auto,
             note_min: 0,
             note_max: 125,
             pitch_hz: 440.0,

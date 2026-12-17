@@ -119,7 +119,7 @@ fn choice(
 }
 
 fn bars_column(ctx: &Ctx, c: &SpectrumConfig) -> gtk::Box {
-    use melatonin_core::config::{SpectrumDraw, SpectrumStyle};
+    use melatonin_core::config::{SpectrumDensity, SpectrumDraw, SpectrumStyle};
     let (col, g) = column("Bars");
     choice(
         ctx,
@@ -131,6 +131,22 @@ fn bars_column(ctx: &Ctx, c: &SpectrumConfig) -> gtk::Box {
             "musical"
         } else {
             "solid"
+        },
+    );
+    choice(
+        ctx,
+        &g,
+        "Bars per note",
+        "density",
+        &[
+            ("auto", "One, two on wide windows"),
+            ("single", "One"),
+            ("double", "Two"),
+        ],
+        match c.density {
+            SpectrumDensity::Auto => "auto",
+            SpectrumDensity::Single => "single",
+            SpectrumDensity::Double => "double",
         },
     );
     choice(

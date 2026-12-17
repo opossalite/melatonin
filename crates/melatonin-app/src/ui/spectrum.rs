@@ -86,7 +86,12 @@ impl Spectrum {
                     .and_then(|t| handle.spectrum_tap.window(t, cfg.fft_size as usize));
                 match window {
                     Some(w) => {
-                        let needs_new = g.analyzer.as_ref().is_none_or(|a| a.sample_rate() != w.rate);
+                        // Also when the width needs another number of bars (two per note on wide windows).
+                        let bands = melatonin_audio::spectrum::band_count_for(&cfg, area.width().max(1) as usize);
+                        let needs_new = g
+                            .analyzer
+                            .as_ref()
+                            .is_none_or(|a| a.sample_rate() != w.rate || a.band_count() != bands);
                         if needs_new {
                             g.analyzer = Some(SpectrumAnalyzer::new(&cfg, w.rate, area.width().max(1) as usize));
                         }
@@ -125,7 +130,7 @@ impl Spectrum {
                 let colors = melatonin_core::theme::spectrum_colors(&theme.spectrum, cfg.colors, &cfg.custom_colors);
                 let mut st = inner.borrow_mut();
                 let bands = st.analyzer.as_ref().map_or_else(
-                    || (cfg.note_max.clamp(0, 143) - cfg.note_min.clamp(0, 143) + 1).max(1) as usize,
+                    || melatonin_audio::spectrum::band_count_for(&cfg, w.max(1) as usize),
                     SpectrumAnalyzer::band_count,
                 );
                 let frame = Frame::new(&cfg, f64::from(w), f64::from(h), bands);
@@ -257,20 +262,21 @@ fn draw_static(
     cr.set_antialias(gtk::cairo::Antialias::None);
     cr.set_line_width(1.0);
     if musical {
-        // The keys' columns.
-        for i in 0..f.layout.bands {
-            let black = sp::is_black_key(first + i as i32);
+        // The keys' columns (one per note, across all of its bars).
+        let l = &f.layout;
+        for i in (0..l.bands).filter(|i| l.starts_note(*i)) {
+            let black = sp::is_black_key(first + l.note_of(i) as i32);
             if (black && !cfg.black_keys) || (!black && !cfg.white_keys) {
                 continue;
             }
             set_color(cr, colors.labels, if black { 0.06 } else { 0.157 });
-            let (left, right) = f.layout.slot_edges(i);
+            let (left, right) = l.note_edges(i);
             cr.rectangle(left, 0.0, right - left, f.plot_h);
             let _ = cr.fill();
         }
         if cfg.octave_grid {
             set_color(cr, colors.grid, 1.0);
-            for i in (0..f.layout.bands).filter(|i| sp::is_c(first + *i as i32)) {
+            for i in (0..l.bands).filter(|i| l.starts_note(*i) && sp::is_c(first + l.note_of(*i) as i32)) {
                 let x = f.layout.slot_edges(i).0 + 0.5;
                 cr.move_to(x, 0.0);
                 cr.line_to(x, f.plot_h);
@@ -311,15 +317,17 @@ fn draw_static(
         cr.set_font_size(9.0);
         set_color(cr, colors.labels, 1.0);
         // Every note when they are far enough apart, otherwise every C.
-        let every_note = f.layout.pitch >= 24.0;
-        for i in 0..f.layout.bands {
-            let note = first + i as i32;
+        let l = &f.layout;
+        let every_note = l.pitch * l.per_note as f64 >= 24.0;
+        for i in (0..l.bands).filter(|i| l.starts_note(*i)) {
+            let note = first + l.note_of(i) as i32;
             if !(every_note || sp::is_c(note)) {
                 continue;
             }
             let text = sp::index_name(note);
             if let Ok(ext) = cr.text_extents(&text) {
-                let x = f.layout.slot_x(i) + f.layout.pitch / 2.0 - ext.width() / 2.0;
+                let (left, right) = l.note_edges(i);
+                let x = (left + right) / 2.0 - ext.width() / 2.0;
                 if x >= 0.0 && x + ext.width() <= f.w {
                     cr.move_to(x, f.h - 3.0);
                     let _ = cr.show_text(&text);
@@ -466,7 +474,7 @@ fn draw_hover(
         cr.set_antialias(gtk::cairo::Antialias::None);
         cr.set_line_width(1.0);
         set_color(cr, colors.peak, 1.0);
-        for b in melatonin_audio::spectrum::octave_bands(hover.band, l.bands) {
+        for b in melatonin_audio::spectrum::octave_bands(hover.band, l.bands, l.per_note) {
             let x = l.slot_edges(b).0 + 0.5;
             cr.move_to(x, 0.0);
             cr.line_to(x, f.plot_h);

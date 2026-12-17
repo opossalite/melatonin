@@ -151,6 +151,9 @@ fft_size = 8192
 window = "hann"
 # "musical" draws one bar per semitone. "solid" draws a continuous curve.
 style = "musical"
+# Bars per note for the musical style: "single", "double", or "auto" (one per note, two once a single bar would be
+# wider than 12 px, so a wide window stays as dense as a narrow one).
+density = "auto"
 # Note range as semitone indices from C0. 0 = C0, 57 = A4, 125 = F10.
 note_min = 0
 note_max = 125

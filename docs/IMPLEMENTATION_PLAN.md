@@ -352,6 +352,20 @@ Decisions and the full task list are in `docs/UI_FEEDBACK_2026-12-13.md`. Part A
 
 **Progress (Sonnet, 2026-12-13):** ✅ B1 config cleanup, ✅ B2 small fixes (2.4 missing "i" dot still open), ✅ B3 spectrum, ✅ B4 right panel, ✅ B5 lyrics download, 🟡 B6 (done: buttons, drop line, ID3v2.3 banner; open: per-file 2.3/2.4 selector, 6.3, 6.5), ✅ B7 album card menu. Open for Opus: A1, A2, A4; then B8, B9, B10. None of the UI work was looked at on a screen (no way to take screenshots here): it needs one pass by eye.
 
+## Phase 12: Seek bar and spectrum vs. window size (user, 2026-12-17) ✅
+- ✅ 12.1 (2026-12-17, sized like Spotify's from the user's screenshots: the center column is 40% of the playbar, at most
+  722 px, centered; `playbar::playbar_columns`, an `adw::Clamp` whose maximum follows the bar's width) **Waveform seek bar
+  size vs. window size.** Look at how wide (and tall) the waveform seek bar is and how it
+  changes as the window is resized, from the minimum window (900 px) to wide and maximized windows, with and without the
+  side panels. Decide its rules with the user (share of the playbar, minimum and maximum width, bar density), then
+  implement and check by screenshot (Xvfb + xdotool, `docs/` notes in ARCHITECTURE §11).
+- ✅ 12.2 (2026-12-17: the user liked the density at a 1280 px window, ~10 px per bar, and found wider windows
+  stretched. `spectrum.density` = auto / single / double: auto draws two bars per note, a quarter semitone either side
+  of it, once one bar would be wider than 12 px; key columns, C lines and note names stay per note. Height unchanged,
+  still `spectrum.height`) **Musical spectrum size vs. window size.** The same for the spectrum above the playbar: its height
+  (`interface.spectrum_height`), its width, the number of bars / note labels and how they scale as the window changes.
+  Settle the behaviour with the user, then implement and check by screenshot.
+
 ## Later (after v1, only if needed) ⬜
 - 🟡 L.2 Small features seen in Strawberry that fit our non-goals. ✅ *Stop after this track* (`PlayerCommand::StopAfterCurrent`: the engine gets no next file, at the end playback stops with the next entry ready; the flag belongs to the playing entry only; tested with the real engine; toggle on the Queue page). Open: *undo/redo for playlist edits*, album/grouping shuffle modes. Smart playlists and ratings stay out (spec §21 non-goals). CUE sheets only if users ask.
 - ⬜ L.1 **Direct Genius provider (web scraping).** Deferred because lrcmux already queries Genius. Do it only if lrcmux misses lyrics that Genius has, or lrcmux becomes unavailable. Plan: search (optional `Authorization: Bearer` token, which means re-adding a `lyrics.genius_token` config key with its default and comment), GET the song page, extract `div[data-lyrics-container="true"]` text with the `scraper` crate, convert `<br>` to newlines, strip annotations. Keep all scraping in `providers/genius.rs`. Test against a saved, trimmed fixture page. Register it as `"genius"` in `providers_from_config`, placed after lrcmux.

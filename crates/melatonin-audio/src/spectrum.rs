@@ -51,13 +51,14 @@ pub struct SpectrumAnalyzer {
 }
 
 impl SpectrumAnalyzer {
-    /// `solid_bands`: number of bands for the solid style (usually the widget width).
-    pub fn new(cfg: &SpectrumConfig, sample_rate: u32, solid_bands: usize) -> Self {
+    /// `width`: the widget's width in pixels. It is the number of bands of the solid style, and decides between one and
+    /// two bars per note for the musical style with `density = "auto"` (0: one).
+    pub fn new(cfg: &SpectrumConfig, sample_rate: u32, width: usize) -> Self {
         let n = (cfg.fft_size as usize).clamp(512, 32768).next_power_of_two();
         let fft = FftPlanner::new().plan_fft_forward(n);
         let scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
         let window = window_table(cfg.window, n);
-        let (frequencies, keys) = frequency_table(cfg, sample_rate.max(1), n, solid_bands);
+        let (frequencies, keys) = frequency_table(cfg, sample_rate.max(1), n, width);
         let bands = keys.len();
         let low_res = low_res_indices(&keys);
         Self {
@@ -327,21 +328,62 @@ pub fn window_table(kind: SpectrumWindow, n: usize) -> Vec<f32> {
         .collect()
 }
 
-/// `create_frequency_table`: center frequency and FFT bin of every band.
-pub fn frequency_table(cfg: &SpectrumConfig, sample_rate: u32, n: usize, solid_bands: usize) -> (Vec<f64>, Vec<usize>) {
+/// Above this many pixels per bar (one bar per note), `density = "auto"` draws two bars per note. The user liked
+/// ~10 px bars (a 1280 px window) and found ~13 px (1697 px) too sparse.
+pub const DOUBLE_ABOVE_PX: f64 = 12.0;
+
+/// Number of notes (semitones) the musical style shows.
+pub fn note_count(cfg: &SpectrumConfig) -> usize {
     let note_min = cfg.note_min.clamp(0, 143);
-    let note_max = cfg.note_max.clamp(note_min, 143);
-    let notes = (note_max - note_min + 1) as f64;
-    let bands = match cfg.style {
-        SpectrumStyle::Musical => notes as usize,
-        SpectrumStyle::Solid => solid_bands.clamp(1, 4096),
+    (cfg.note_max.clamp(note_min, 143) - note_min + 1) as usize
+}
+
+/// Bars per note for a spectrum `width` px wide (musical style; the solid style has no notes and gets 1).
+pub fn bands_per_note(cfg: &SpectrumConfig, width: usize) -> usize {
+    use melatonin_core::config::SpectrumDensity;
+    if cfg.style != SpectrumStyle::Musical {
+        return 1;
+    }
+    match cfg.density {
+        SpectrumDensity::Single => 1,
+        SpectrumDensity::Double => 2,
+        SpectrumDensity::Auto => {
+            if width as f64 / note_count(cfg) as f64 > DOUBLE_ABOVE_PX {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
+/// Number of bands for a spectrum `width` px wide: notes × bars per note (musical), or one per pixel (solid).
+pub fn band_count_for(cfg: &SpectrumConfig, width: usize) -> usize {
+    match cfg.style {
+        SpectrumStyle::Musical => note_count(cfg) * bands_per_note(cfg, width),
+        SpectrumStyle::Solid => width.clamp(1, 4096),
+    }
+}
+
+/// `create_frequency_table`: center frequency and FFT bin of every band. `width` as for [`SpectrumAnalyzer::new`].
+///
+/// With two bars per note they sit a quarter of a semitone below and above the note, so the pair is centered on it
+/// (and in its key column).
+pub fn frequency_table(cfg: &SpectrumConfig, sample_rate: u32, n: usize, width: usize) -> (Vec<f64>, Vec<usize>) {
+    let note_min = cfg.note_min.clamp(0, 143);
+    let notes = note_count(cfg);
+    let per_note = bands_per_note(cfg, width);
+    let bands = band_count_for(cfg, width);
+    let note_size = bands as f64 / notes as f64;
+    // Semitones from `note_min` to band `i`'s center.
+    let position = |i: usize| match cfg.style {
+        SpectrumStyle::Musical => (i as f64 + 0.5) / per_note as f64 - 0.5,
+        SpectrumStyle::Solid => i as f64 / note_size,
     };
-    let note_size = bands as f64 / notes;
-    let a4pos = (A4_INDEX + cfg.transpose as f64 - note_min as f64) * note_size;
-    let octave = 12.0 * note_size;
+    let a4 = A4_INDEX + cfg.transpose as f64 - note_min as f64;
     let nyquist_bin = n / 2 - 1;
     let freqs: Vec<f64> = (0..bands)
-        .map(|i| cfg.pitch_hz * 2f64.powf((i as f64 - a4pos) / octave))
+        .map(|i| cfg.pitch_hz * 2f64.powf((position(i) - a4) / 12.0))
         .collect();
     let keys = freqs
         .iter()
@@ -358,6 +400,8 @@ pub fn frequency_table(cfg: &SpectrumConfig, sample_rate: u32, n: usize, solid_b
 pub struct Layout {
     /// Number of bars.
     pub bands: usize,
+    /// Bars per note (1 or 2; always 1 for the solid style).
+    pub per_note: usize,
     /// Distance from one bar's slot to the next (fractional).
     pub pitch: f64,
     /// Width of a bar as a percentage of its slot.
@@ -367,8 +411,13 @@ pub struct Layout {
 impl Layout {
     pub fn new(cfg: &SpectrumConfig, bands: usize, width: f64) -> Self {
         let bands = bands.max(1);
+        let per_note = match cfg.style {
+            SpectrumStyle::Musical => (bands / note_count(cfg)).max(1),
+            SpectrumStyle::Solid => 1,
+        };
         Self {
             bands,
+            per_note,
             pitch: width / bands as f64,
             percent: f64::from(cfg.bar_width_percent.clamp(1, 100)),
         }
@@ -398,6 +447,23 @@ impl Layout {
         (x, x + bar)
     }
 
+    /// The note of band `i`, in semitones from the first note shown.
+    pub fn note_of(&self, i: usize) -> usize {
+        i / self.per_note
+    }
+
+    /// Whether band `i` is the first (leftmost) bar of its note: key columns, C lines and note names go there.
+    pub fn starts_note(&self, i: usize) -> bool {
+        i.is_multiple_of(self.per_note)
+    }
+
+    /// The column of the note that band `i` starts, across all its bars: (left, right) in whole pixels.
+    pub fn note_edges(&self, i: usize) -> (f64, f64) {
+        let first = i - i % self.per_note;
+        let last = (first + self.per_note - 1).min(self.bands - 1);
+        (self.slot_edges(first).0, self.slot_edges(last).1)
+    }
+
     /// The band whose slot contains `x`.
     pub fn band_at(&self, x: f64) -> Option<usize> {
         let i = (x / self.pitch).floor();
@@ -422,10 +488,11 @@ pub fn index_name(index: i32) -> String {
     format!("{}{}", NAMES[(index % 12) as usize], index / 12)
 }
 
-/// Bands (not notes) at which the octave lines go for a hover over band `band`: every 12 notes, in both
-/// directions. Only for the musical style, where a band is a note.
-pub fn octave_bands(band: usize, bands: usize) -> Vec<usize> {
-    (0..bands).filter(|b| b % 12 == band % 12).collect()
+/// Bands at which the octave lines go for a hover over band `band`: every 12 notes (`12 × per_note` bands), in
+/// both directions. Only for the musical style.
+pub fn octave_bands(band: usize, bands: usize, per_note: usize) -> Vec<usize> {
+    let octave = 12 * per_note.max(1);
+    (0..bands).filter(|b| b % octave == band % octave).collect()
 }
 
 /// What is under the mouse pointer on the spectrum.
@@ -765,6 +832,46 @@ mod tests {
         assert!(is_c(0) && is_c(60) && !is_c(61));
         assert_eq!(index_name(57), "A4");
         assert_eq!(index_name(0), "C0");
-        assert_eq!(octave_bands(2, 30), vec![2, 14, 26]);
+        assert_eq!(octave_bands(2, 30, 1), vec![2, 14, 26]);
+        assert_eq!(octave_bands(5, 60, 2), vec![5, 29, 53]);
+    }
+
+    #[test]
+    fn wide_spectrums_get_two_bars_per_note() {
+        use melatonin_core::config::SpectrumDensity;
+        let mut cfg = SpectrumConfig::default(); // C0..F10: 126 notes, density auto
+        assert_eq!(note_count(&cfg), 126);
+        // The user's windows: ~10 px per bar is right, ~13 px and ~20 px look stretched.
+        assert_eq!(bands_per_note(&cfg, 1270), 1);
+        assert_eq!(bands_per_note(&cfg, 1690), 2);
+        assert_eq!(bands_per_note(&cfg, 2540), 2);
+        assert_eq!(bands_per_note(&cfg, 0), 1);
+        cfg.density = SpectrumDensity::Single;
+        assert_eq!(bands_per_note(&cfg, 2540), 1);
+        cfg.density = SpectrumDensity::Double;
+        assert_eq!(bands_per_note(&cfg, 800), 2);
+        cfg.style = SpectrumStyle::Solid;
+        assert_eq!(bands_per_note(&cfg, 2540), 1, "the solid style has no notes");
+    }
+
+    #[test]
+    fn two_bars_per_note_sit_around_the_note() {
+        use melatonin_core::config::SpectrumDensity;
+        let cfg = SpectrumConfig {
+            density: SpectrumDensity::Double,
+            ..SpectrumConfig::default()
+        };
+        let (f, _) = frequency_table(&cfg, 48000, 8192, 2000);
+        assert_eq!(f.len(), 252);
+        // A4 is note 57: bars 114 and 115, a quarter semitone below and above 440 Hz.
+        let quarter = 2f64.powf(0.25 / 12.0);
+        assert!((f[114] - 440.0 / quarter).abs() < 1e-6, "{}", f[114]);
+        assert!((f[115] - 440.0 * quarter).abs() < 1e-6, "{}", f[115]);
+        let l = Layout::new(&cfg, f.len(), 2016.0);
+        assert_eq!(
+            (l.per_note, l.note_of(115), l.starts_note(114), l.starts_note(115)),
+            (2, 57, true, false)
+        );
+        assert_eq!(l.note_edges(115), (l.slot_edges(114).0, l.slot_edges(115).1));
     }
 }

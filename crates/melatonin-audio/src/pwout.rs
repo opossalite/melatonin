@@ -113,6 +113,23 @@ impl Mixer {
         volume: f32,
         draining: bool,
     ) -> Rendered {
+        self.render_tapped(out, &mut [], a, b, playing, volume, draining)
+    }
+
+    /// [`Mixer::render`], and the same samples without the volume into `tap` (when it is as long as `out`): what the
+    /// spectrum shows. It follows the pause/resume fade like the sound, but not the volume slider (user, 2026-12-17).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_tapped(
+        &mut self,
+        out: &mut [f32],
+        tap: &mut [f32],
+        a: &[f32],
+        b: &[f32],
+        playing: bool,
+        volume: f32,
+        draining: bool,
+    ) -> Rendered {
+        let tapped = tap.len() >= out.len();
         let frames = out.len() / CHANNELS;
         let available = (a.len() + b.len()) / CHANNELS;
         if self.gate <= 0.0 && available < PREFILL.min(frames.max(1) * 4) && !draining {
@@ -148,11 +165,15 @@ impl Mixer {
             } else {
                 (self.volume - self.volume_step).max(volume)
             };
-            let g = shape(self.gate) * self.volume;
+            let fade = shape(self.gate);
+            let g = fade * self.volume;
             for c in 0..CHANNELS {
                 let i = consumed * CHANNELS + c;
                 let s = if i < a.len() { a[i] } else { b[i - a.len()] };
                 out[f * CHANNELS + c] = s * g;
+                if tapped {
+                    tap[f * CHANNELS + c] = s * fade;
+                }
             }
             consumed += 1;
             audible += 1;
@@ -488,6 +509,8 @@ fn run(
 
     let mut mixer = Mixer::new(shared.fade_ms.load(Ordering::Relaxed), 1.0);
     let mut scratch: Vec<f32> = Vec::with_capacity(8192);
+    // What the spectrum gets: the same samples before the volume.
+    let mut tap_scratch: Vec<f32> = Vec::with_capacity(8192);
     let cb_shared = Arc::clone(&shared);
     let _listener = stream
         .add_local_listener_with_user_data(())
@@ -529,6 +552,8 @@ fn run(
                     let draining = s.draining.load(Ordering::Acquire);
                     scratch.clear();
                     scratch.resize(frames * CHANNELS, 0.0);
+                    tap_scratch.clear();
+                    tap_scratch.resize(frames * CHANNELS, 0.0);
                     let still_discarding = s.discard_to.load(Ordering::Acquire) > s.consumed.load(Ordering::Acquire);
                     let readable = if still_discarding {
                         0
@@ -538,11 +563,14 @@ fn run(
                     let rendered = match consumer.read_chunk(readable * CHANNELS) {
                         Ok(chunk) => {
                             let (a, b) = chunk.as_slices();
-                            let r = mixer.render(&mut scratch, a, b, playing, volume, draining);
+                            let r =
+                                mixer.render_tapped(&mut scratch, &mut tap_scratch, a, b, playing, volume, draining);
                             chunk.commit(r.consumed * CHANNELS);
                             r
                         }
-                        Err(_) => mixer.render(&mut scratch, &[], &[], playing, volume, draining),
+                        Err(_) => {
+                            mixer.render_tapped(&mut scratch, &mut tap_scratch, &[], &[], playing, volume, draining)
+                        }
                     };
                     for (dst, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(scratch.iter()) {
                         *dst = v.to_le_bytes();
@@ -551,7 +579,7 @@ fn run(
                         let start = s.played.fetch_add(rendered.audible as u64, Ordering::AcqRel);
                         s.consumed.fetch_add(rendered.consumed as u64, Ordering::AcqRel);
                         s.tap.try_push(
-                            &scratch[..rendered.audible * CHANNELS],
+                            &tap_scratch[..rendered.audible * CHANNELS],
                             CHANNELS,
                             RATE,
                             start * 1_000_000_000 / u64::from(RATE),
@@ -742,6 +770,19 @@ mod tests {
         let mut out = vec![0.0; 20];
         m.render(&mut out, &tone(10), &[], true, 0.0, true);
         assert!(out[0] > 0.9 && out[18] < out[0], "{out:?}");
+    }
+
+    #[test]
+    fn spectrum_tap_ignores_the_volume() {
+        // Regression (user, 2026-12-17): the spectrum shrank with the volume slider.
+        let mut m = Mixer::new(0, 0.1);
+        let (mut out, mut tap) = (vec![0.0; 40], vec![0.0; 40]);
+        let r = m.render_tapped(&mut out, &mut tap, &tone(20), &[], true, 0.1, true);
+        assert_eq!(r.audible, 20);
+        assert!(tap.iter().any(|v| *v > 0.5), "{tap:?}");
+        for (o, t) in out.iter().zip(&tap) {
+            assert!((o - t * 0.1).abs() < 1e-6, "out {o} tap {t}");
+        }
     }
 
     #[test]

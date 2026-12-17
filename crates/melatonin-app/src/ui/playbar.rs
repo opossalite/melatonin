@@ -138,16 +138,49 @@ pub fn clock_labels(pos_ms: u64, dur_ms: Option<u64>, remaining: bool) -> (Strin
     (left, right)
 }
 
+/// The center column (transport and seek bar) takes this share of the playbar, like Spotify's ...
+const CENTER_SHARE: f64 = 0.4;
+/// ... up to this width, so on wide windows the seek bar does not run across the whole screen.
+const CENTER_MAX: i32 = 722;
+/// The center column (without its margins) is never narrower than this: transport, clocks and a usable seek bar.
+const CENTER_MIN: i32 = 300;
+
+/// Where the playbar's columns go in a bar `width` px wide: (x of the center column, its width). The center is
+/// `CENTER_SHARE` of the bar (at most `CENTER_MAX`, at least what it needs) and sits in the middle of the window;
+/// the left column gets everything before it and the right column everything after it. When the sides need more
+/// room than that leaves, the center shrinks first (down to `center_min`), and only then gives up being centered.
+fn playbar_columns(width: i32, left_min: i32, center_min: i32, right_min: i32) -> (i32, i32) {
+    let target = ((width as f64 * CENTER_SHARE).round() as i32).min(CENTER_MAX);
+    let room_centered = width - 2 * left_min.max(right_min);
+    let center = target.min(room_centered).max(center_min);
+    let room = (width - left_min - right_min).max(center_min);
+    let center = center.min(room);
+    let x = ((width - center) / 2)
+        .max(left_min)
+        .min(width - right_min - center)
+        .max(0);
+    (x, center)
+}
+
 impl Playbar {
     pub fn new(ctx: &Ctx, state: Shared) -> Self {
         let handle = ctx.handle.clone();
-        // A CenterBox keeps the transport and the seek bar at the window's horizontal center, whatever the
-        // widths of the track info on the left and the buttons on the right.
+        // Three columns sized like Spotify's playbar (`playbar_columns`): the transport and the seek bar in the middle
+        // of the window, 40% of its width up to 722 px; the track info and the buttons beside it.
+        // The CenterBox keeps the center column in the middle of the window; its width is set from the bar's width
+        // (an invisible probe over the bar reports it), after the layout pass that reported it.
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         root.add_css_class("mel-playbar");
         let bar = gtk::CenterBox::new();
         bar.set_hexpand(true);
-        root.append(&bar);
+        let overlay = gtk::Overlay::new();
+        overlay.set_hexpand(true);
+        overlay.set_child(Some(&bar));
+        let probe = gtk::DrawingArea::new();
+        probe.set_can_target(false);
+        overlay.add_overlay(&probe);
+        overlay.set_measure_overlay(&probe, false);
+        root.append(&overlay);
 
         // Left: cover and track info.
         let art = artwork::new_art(ART);
@@ -159,7 +192,9 @@ impl Playbar {
             .build();
         art_button.update_property(&[gtk::accessible::Property::Label("Show the cover larger")]);
         let info = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        info.set_size_request(220, -1);
+        // Fills the left column (the title ellipsizes there); never narrower than this.
+        info.set_size_request(140, -1);
+        info.set_hexpand(true);
         info.set_valign(gtk::Align::Center);
         // The title fills the info column and ellipsizes. (A start-aligned button around a label that may be
         // one character wide shrinks to "…".) `hexpand` stays off so it does not push the center column.
@@ -189,12 +224,17 @@ impl Playbar {
 
         // Center: transport + seek.
         let center = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        // The center takes all the room the sides leave (the CenterBox keeps it centered), so the seek bar grows
-        // with the window instead of staying at its minimum.
-        center.set_hexpand(true);
-        center.set_size_request(440, -1);
-        center.set_margin_start(24);
-        center.set_margin_end(24);
+        // Its width is set from the bar's (`playbar_columns`); the seek bar fills what the clocks leave.
+        center.set_size_request(CENTER_MIN, -1);
+        center.set_margin_start(12);
+        center.set_margin_end(12);
+        // The width is a maximum (a clamp), not a size request: a request is also a minimum, and the window could
+        // then no longer be made narrower than the center it had just been given.
+        let center_clamp = adw::Clamp::builder()
+            .child(&center)
+            .maximum_size(CENTER_MAX)
+            .tightening_threshold(CENTER_MAX)
+            .build();
         center.set_valign(gtk::Align::Center);
         let transport = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         transport.set_halign(gtk::Align::Center);
@@ -277,13 +317,38 @@ impl Playbar {
         }
 
         let left = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-        left.set_halign(gtk::Align::Start);
         left.append(&art_button);
         left.append(&info);
-        right.set_halign(gtk::Align::End);
         bar.set_start_widget(Some(&left));
-        bar.set_center_widget(Some(&center));
+        bar.set_center_widget(Some(&center_clamp));
         bar.set_end_widget(Some(&right));
+        {
+            let (left, center, right) = (left.downgrade(), center_clamp.downgrade(), right.downgrade());
+            let shown = Rc::new(Cell::new(0));
+            probe.connect_resize(move |_, width, _| {
+                let (Some(left), Some(center), Some(right)) = (left.upgrade(), center.upgrade(), right.upgrade())
+                else {
+                    return;
+                };
+                let min_w = |w: &gtk::Widget| w.measure(gtk::Orientation::Horizontal, -1).0;
+                let (_, wanted) = playbar_columns(
+                    width,
+                    min_w(left.upcast_ref()),
+                    min_w(center.upcast_ref()),
+                    min_w(right.upcast_ref()),
+                );
+                if shown.replace(wanted) != wanted {
+                    // Not during this allocation: a size changed while GTK lays out is only used a layout later.
+                    let center = center.downgrade();
+                    gtk::glib::idle_add_local_once(move || {
+                        if let Some(c) = center.upgrade() {
+                            c.set_maximum_size(wanted);
+                            c.set_tightening_threshold(wanted);
+                        }
+                    });
+                }
+            });
+        }
 
         let this = Self {
             root,
@@ -566,6 +631,20 @@ impl Playbar {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn playbar_center_is_like_spotify() {
+        // Roomy: 40% of the bar, centered.
+        assert_eq!(playbar_columns(1280, 200, 320, 330), (384, 512));
+        // Wide: capped at 722 px, still centered.
+        assert_eq!(playbar_columns(2550, 200, 320, 330), (914, 722));
+        // The buttons need more than the centered layout leaves: the center shrinks, still centered.
+        assert_eq!(playbar_columns(1000, 200, 320, 330), (330, 340));
+        // Too narrow for that: the center keeps its minimum and moves left of the middle.
+        assert_eq!(playbar_columns(900, 200, 320, 330), (250, 320));
+        // Not even the minimums fit: everything starts at the left edge in order.
+        assert_eq!(playbar_columns(600, 200, 320, 330), (0, 320));
+    }
 
     #[test]
     fn volume_label_shows_percent_and_gain() {
