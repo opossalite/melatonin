@@ -425,8 +425,16 @@ impl Worker {
     /// Detect drives coming and going. A root that came back is rescanned.
     fn check_availability(&mut self) {
         for row in self.db.roots().unwrap_or_default() {
-            let has_tracks = self.db.scan_stamps(row.id).map(|s| !s.is_empty()).unwrap_or(false);
-            let status = melatonin_library::scanner::check_root(&row.path, row.device_id, has_tracks);
+            let probe: Vec<std::path::PathBuf> = self
+                .db
+                .scan_stamps(row.id)
+                .map(|s| {
+                    s.into_keys()
+                        .take(melatonin_library::scanner::ROOT_PROBE_TRACKS)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let status = melatonin_library::scanner::check_root(&row.path, row.device_id, &probe);
             if status.available != row.available {
                 tracing::info!(root = %row.path.display(), available = status.available, "library root availability changed");
                 if status.available {

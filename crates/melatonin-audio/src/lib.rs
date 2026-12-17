@@ -7,7 +7,9 @@
 pub mod devices;
 pub mod engine;
 pub mod fade;
+pub mod keepawake;
 pub mod loudness;
+pub mod pwout;
 pub mod reserve;
 pub mod spectrum;
 pub mod tap;

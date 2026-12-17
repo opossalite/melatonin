@@ -84,12 +84,20 @@ bit_perfect = false
 exclusive = false
 # Fade in milliseconds when pausing, stopping, seeking or starting a track by hand, so the
 # sound never stops or starts mid-waveform (which pops). Too short to hear as a fade.
-# Gapless transitions are never faded. 0 = off. Not applied with exclusive/bit-perfect output.
+# Gapless transitions are never faded. 0 = off (the PipeWire output still ramps over 3 ms, since a
+# hard cut clicks). Not applied with exclusive/bit-perfect output.
 fade_ms = 15
-# How much sound the output stream buffers, in milliseconds (20 to 1000). 0 = the default, 200. Pausing and seeking
-# wait for what is buffered to play out, so a smaller number feels snappier. Too small can crackle on a busy
-# computer. Takes effect the next time the output is opened (restart Melatonin).
-output_buffer_ms = 0
+# Only for the fallback output (pulsesink, used when PipeWire is not available, or with
+# MELATONIN_AUDIO_OUTPUT=gst). How much sound that stream buffers, in milliseconds (20 to 1000).
+# 0 = the sound server's default, 200. Pausing and seeking wait for what is buffered to play out, so a
+# smaller number feels snappier. Too small can crackle on a busy computer. The normal PipeWire output
+# pauses within ~20 ms whatever this says. Takes effect the next time the output is opened.
+output_buffer_ms = 50
+# After pausing or stopping (and when Melatonin starts), keep the output device awake for this many seconds by
+# playing silence to it. A device that went to sleep cuts off the start of the next sound, which pops.
+# After this the output stream is released and the device may sleep. 0 = off (released at once).
+# Not used with exclusive output.
+keep_device_awake_secs = 60
 # "Previous" restarts the current track if more than this many seconds have played.
 previous_restarts_after_secs = 3.0
 

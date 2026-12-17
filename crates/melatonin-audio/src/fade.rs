@@ -8,6 +8,13 @@
 //! the moment the ramp reached silence is actually audible ([`Fade::silent_from_ns`], stream time) before it
 //! pauses, and seeks back to that moment so resuming loses nothing.
 //!
+//! Fading in after a flush has the opposite problem: the sink drops the first few ms of the new stream as late
+//! (measured on a USB DAC, 2026-12-16: sound came back 1-5 ms after resume, mid-waveform, with no ramp), and those
+//! ms held the ramp. So after the flush of a pause or a seek, the fade first holds silence for [`Fade::set_hold_ms`]
+//! (about the output's buffer), then ramps, and the engine seeks back by the same amount ([`Fade::held_seek`]): the
+//! silence covers audio already heard, nothing new is skipped. A track started from its beginning gets no hold
+//! (measured: nothing is dropped there once the device is awake, see `keepawake.rs`), so no song loses its opening.
+//!
 //! STATUS: done and tested (pure part). Engine wiring: `engine.rs` `fade_out_and_wait`.
 
 use parking_lot::Mutex;
@@ -22,6 +29,12 @@ struct State {
     silent_from_ns: Option<u64>,
     /// Stay silent until the next segment (the stream after a flush or a new file), then fade in.
     fade_in_pending: bool,
+    /// Silence held after such a segment before the ramp starts (ns).
+    hold_ns: u64,
+    /// What is left of that hold (ns of stream).
+    hold_left_ns: u64,
+    /// The hold the next segment starts with (set by [`Fade::fade_in_after_flush_held`]).
+    pending_hold_ns: u64,
 }
 
 #[derive(Debug)]
@@ -49,6 +62,9 @@ impl Fade {
                 ramp_ms,
                 silent_from_ns: None,
                 fade_in_pending: false,
+                hold_ns: 0,
+                hold_left_ns: 0,
+                pending_hold_ns: 0,
             }),
         }
     }
@@ -61,9 +77,19 @@ impl Fade {
         self.state.lock().ramp_ms
     }
 
+    /// Silence held before the fade-in that follows a flush (see the module docs).
+    pub fn set_hold_ms(&self, ms: u32) {
+        self.state.lock().hold_ns = u64::from(ms) * 1_000_000;
+    }
+
+    pub fn hold_ms(&self) -> u32 {
+        (self.state.lock().hold_ns / 1_000_000) as u32
+    }
+
     /// The next buffers start silent and ramp up.
     pub fn fade_in(&self) {
         let mut s = self.state.lock();
+        s.hold_left_ns = 0;
         s.pos = 0.0;
         s.target = 1.0;
         s.silent_from_ns = None;
@@ -73,10 +99,25 @@ impl Fade {
     /// Before a flush (seek, new file, stop): stay silent, and fade in once the new stream's first segment arrives
     /// ([`Fade::on_segment`]). Arming the fade-in right away would fade the old stream's last buffers back up.
     pub fn fade_in_after_flush(&self) {
+        self.fade_in_after_flush_held(0);
+    }
+
+    /// [`Fade::fade_in_after_flush`], holding `hold_ns` of silence before the ramp. Only with a seek back by as much
+    /// (see [`Fade::held_seek`]), or the hold would cover music that was never heard.
+    pub fn fade_in_after_flush_held(&self, hold_ns: u64) {
         let mut s = self.state.lock();
+        s.hold_left_ns = 0;
+        s.pending_hold_ns = hold_ns;
         s.pos = 0.0;
         s.target = 0.0;
         s.fade_in_pending = true;
+    }
+
+    /// For a flushing seek to `target_ns` that resumes sound: where to seek and how much silence to hold, so the
+    /// music is heard from exactly `target_ns`. Near the start the hold shrinks (it can never cover music).
+    pub fn held_seek(&self, target_ns: u64) -> (u64, u64) {
+        let hold = self.state.lock().hold_ns.min(target_ns);
+        (target_ns - hold, hold)
     }
 
     /// A segment event reached the output: start a pending fade-in. Gapless transitions never set one.
@@ -87,12 +128,14 @@ impl Fade {
             s.pos = 0.0;
             s.target = 1.0;
             s.silent_from_ns = None;
+            s.hold_left_ns = s.pending_hold_ns;
         }
     }
 
     /// Ramp down from the next buffer on, then output silence.
     pub fn fade_out(&self) {
         let mut s = self.state.lock();
+        s.hold_left_ns = 0;
         s.target = 0.0;
         s.silent_from_ns = None;
         s.fade_in_pending = false;
@@ -101,6 +144,7 @@ impl Fade {
     /// Full volume, no ramp.
     pub fn reset(&self) {
         let mut s = self.state.lock();
+        s.hold_left_ns = 0;
         s.pos = 1.0;
         s.target = 1.0;
         s.silent_from_ns = None;
@@ -134,7 +178,13 @@ impl Fade {
         }
         let ramp_frames = (f64::from(rate.max(1)) * f64::from(s.ramp_ms) / 1000.0).max(1.0);
         let step = (1.0 / ramp_frames) as f32;
+        let ns_per_frame = 1_000_000_000 / u64::from(rate.max(1));
         for (i, frame) in data.chunks_exact_mut(frame_bytes).enumerate() {
+            if s.hold_left_ns > 0 {
+                s.hold_left_ns = s.hold_left_ns.saturating_sub(ns_per_frame.max(1));
+                frame.fill(0);
+                continue;
+            }
             if s.pos < s.target {
                 s.pos = (s.pos + step).min(s.target);
             } else if s.pos > s.target {
@@ -241,6 +291,38 @@ mod tests {
         let mut more = bytes(&[0.5; 4]);
         f.process_f32_bytes(&mut more, 1, 1000, Some(20_000_000));
         assert_eq!(floats(&more), vec![0.5; 4]);
+    }
+
+    /// Regression (2026-12-16, measured): the sink dropped the start of the stream after a flush, ramp included,
+    /// so resuming popped. After a flush the fade now holds silence, then ramps.
+    #[test]
+    fn fade_in_after_flush_holds_silence_first() {
+        let f = Fade::new(10);
+        f.set_hold_ms(5);
+        let (to, hold) = f.held_seek(2_000_000_000);
+        assert_eq!((to, hold), (1_995_000_000, 5_000_000), "seek back by the hold");
+        f.fade_in_after_flush_held(hold);
+        f.on_segment();
+        let mut d = bytes(&[1.0; 30]);
+        f.process_f32_bytes(&mut d, 1, 1000, Some(0));
+        let out = floats(&d);
+        assert!(out[..5].iter().all(|v| *v == 0.0), "held: {out:?}");
+        assert!(out[5] < 0.05, "ramp starts low: {out:?}");
+        assert!(out[5..].windows(2).all(|w| w[1] >= w[0]), "then rises: {out:?}");
+        assert!((out[29] - 1.0).abs() < 1e-6);
+        // Near the start the hold shrinks: it never covers music.
+        assert_eq!(f.held_seek(2_000_000), (0, 2_000_000));
+        // A track started from its beginning (plain flush) does not hold: its opening is never cut.
+        f.fade_in_after_flush();
+        f.on_segment();
+        let mut d = bytes(&[1.0; 3]);
+        f.process_f32_bytes(&mut d, 1, 1000, Some(0));
+        assert!(floats(&d)[1] > 0.0, "no hold: {:?}", floats(&d));
+        // A plain fade-in (resume without a flush) does not hold.
+        f.fade_in();
+        let mut d = bytes(&[1.0; 3]);
+        f.process_f32_bytes(&mut d, 1, 1000, Some(0));
+        assert!(floats(&d)[1] > 0.0);
     }
 
     #[test]

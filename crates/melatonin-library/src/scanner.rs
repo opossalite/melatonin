@@ -117,11 +117,15 @@ pub struct RootStatus {
     pub is_network: bool,
 }
 
+/// How many known track paths `check_root` probes when the device id changed.
+pub const ROOT_PROBE_TRACKS: usize = 16;
+
 /// Decide whether a root is usable right now. `recorded_device` is the `st_dev` from the
-/// last time it was available, and `has_tracks` says whether the DB holds tracks for it.
+/// last time it was available, and `known_tracks` is a sample of the track paths the DB
+/// holds for it (empty when it holds none; see [`ROOT_PROBE_TRACKS`]).
 ///
 /// May block on a hung network mount: call only from a worker thread.
-pub fn check_root(path: &Path, recorded_device: Option<u64>, has_tracks: bool) -> RootStatus {
+pub fn check_root(path: &Path, recorded_device: Option<u64>, known_tracks: &[PathBuf]) -> RootStatus {
     let unavailable = RootStatus {
         available: false,
         device_id: None,
@@ -135,15 +139,19 @@ pub fn check_root(path: &Path, recorded_device: Option<u64>, has_tracks: bool) -
     }
     let dev = meta.dev();
     let parent_dev = path.parent().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.dev());
-    // A mount point whose drive is not mounted shows the parent's device.
+    // A mount point whose drive is not mounted shows the parent's device. But st_dev alone is
+    // not proof: btrfs subvolumes (and some other filesystems) get a new anonymous device id
+    // at every boot. So a changed id only counts when none of the known tracks are there.
     if let Some(rec) = recorded_device
         && rec != dev
         && Some(dev) == parent_dev
+        && !known_tracks.is_empty()
+        && !known_tracks.iter().any(|t| t.exists())
     {
         return unavailable;
     }
     let empty = std::fs::read_dir(path).map(|mut d| d.next().is_none()).unwrap_or(true);
-    if empty && has_tracks {
+    if empty && !known_tracks.is_empty() {
         return unavailable;
     }
     RootStatus {
@@ -194,7 +202,8 @@ pub fn scan_root(
     mut on_event: impl FnMut(ScanEvent),
 ) -> Result<ScanSummary, DbError> {
     let stamps = db.scan_stamps(root.id)?;
-    let status = check_root(&root.path, root.device_id, !stamps.is_empty());
+    let probe: Vec<PathBuf> = stamps.keys().take(ROOT_PROBE_TRACKS).cloned().collect();
+    let status = check_root(&root.path, root.device_id, &probe);
     db.set_root_available(root.id, status.available, status.device_id, status.is_network)?;
     if !status.available {
         on_event(ScanEvent::Warning(format!(
@@ -540,6 +549,24 @@ mod tests {
         let s = scan_root(&mut db, &root, &opts(), &cancel, |_| {}).unwrap();
         assert!(!s.available);
         assert_eq!(db.all_tracks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn changed_device_id_with_tracks_present_is_available() {
+        // btrfs hands out a new st_dev at every boot: a stale id must not hide the library.
+        let t = tempfile::tempdir().unwrap();
+        let root_path = t.path().join("music");
+        std::fs::create_dir_all(&root_path).unwrap();
+        let track = root_path.join("a.mp3");
+        std::fs::write(&track, b"x").unwrap();
+        let dev = std::fs::metadata(&root_path).unwrap().dev();
+        let stale = dev.wrapping_add(1);
+        assert!(check_root(&root_path, Some(stale), std::slice::from_ref(&track)).available);
+
+        // Same stale id, but the known tracks are gone (non-empty unmounted mount point).
+        std::fs::remove_file(&track).unwrap();
+        std::fs::write(root_path.join("stray.txt"), b"y").unwrap();
+        assert!(!check_root(&root_path, Some(stale), std::slice::from_ref(&track)).available);
     }
 
     #[test]

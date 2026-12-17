@@ -5,10 +5,15 @@
 //! ```text
 //! audio-filter = [rgvolume ! rglimiter !] tee ─┬─► (to playsink / audio-sink)
 //!                                              └─► queue(leaky) ! audioconvert ! F32 ! appsink → SpectrumTap
-//! audio-sink   = pulsesink (through pipewire-pulse) for the default output and for PipeWire
-//!                devices, because pipewiresink stutters at each stream start; the GstDevice's
-//!                own element otherwise (alsasink hw:… for exclusive, …)
+//! audio-sink   = shared outputs (default, PipeWire devices): audioconvert ! audioresample ! F32 48 kHz ! appsink,
+//!                feeding our own PipeWire stream (`pwout.rs`, the Tauon design: fades, pause and volume at the
+//!                device edge, the stream stays open). Fallbacks, and exclusive mode: pulsesink (through
+//!                pipewire-pulse; pipewiresink stutters at each stream start) or the GstDevice's own element
+//!                (alsasink hw:… for exclusive, …)
 //! ```
+//!
+//! With the PipeWire output, playbin runs (PLAYING) whenever a track is loaded: pause closes the output's gate and
+//! GStreamer simply waits on the full ring. The engine keeps its own [`PlayState`] for that path.
 //!
 //! Gapless: the controller keeps the NEXT file registered with [`Engine::set_next`]. On
 //! playbin's `about-to-finish` (streaming thread) the engine sets it as the new `uri`.
@@ -16,7 +21,8 @@
 //! is emitted and the controller advances its queue. If nothing is registered, playback
 //! ends with [`EngineEvent::EndOfStream`].
 //!
-//! Fades: pause, stop, seek and manual starts fade over `fade_ms` (`fade.rs`); gapless transitions do not.
+//! Fades: pause, stop, seek and manual starts fade over `fade_ms`, in the PipeWire output's gate (`pwout.rs`) or, on
+//! the fallback sinks, in a probe at the sink's input (`fade.rs`); gapless transitions do not.
 //!
 //! Bit-perfect mode: no fades, no rgvolume/rglimiter, `native-audio` flag (no audioconvert or
 //! audioresample inside playsink), no soft volume, volume locked at 100%.
@@ -40,6 +46,7 @@ use parking_lot::Mutex;
 
 use crate::devices::{self, DEFAULT_DEVICE_ID, DeviceWatcher, OutputDevice};
 use crate::fade::Fade;
+use crate::pwout::PwOutput;
 use crate::tap::SpectrumTap;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +62,8 @@ pub struct EngineSettings {
     /// Length of the sound server stream's buffer in ms (0 = the sink's default, 200 ms). A shorter buffer makes
     /// pausing and seeking react sooner; too short can crackle.
     pub output_buffer_ms: u32,
+    /// Keep the shared output awake this many seconds after a pause or stop, and at launch (`keepawake.rs`).
+    pub keep_device_awake_secs: u32,
 }
 
 impl From<&PlaybackConfig> for EngineSettings {
@@ -69,6 +78,7 @@ impl From<&PlaybackConfig> for EngineSettings {
             exclusive: c.exclusive,
             fade_ms: c.fade_ms,
             output_buffer_ms: c.output_buffer_ms,
+            keep_device_awake_secs: c.keep_device_awake_secs,
         }
     }
 }
@@ -138,6 +148,16 @@ struct Inner {
     reservation: Mutex<Option<(String, crate::reserve::Reservation)>>,
     /// Fades around manual transport changes (`fade.rs`); its probe exists only outside bit-perfect mode.
     fade: Arc<Fade>,
+    keep_awake: crate::keepawake::KeepAwake,
+    /// The native PipeWire output and the node it targets (`None` target = the default output). `None` output = a
+    /// GStreamer sink plays (exclusive, bit-perfect, tests, no PipeWire).
+    pw: Mutex<Option<(Arc<PwOutput>, Option<String>)>>,
+    /// The play state on the PipeWire path (playbin itself stays PLAYING while paused).
+    pw_state: Mutex<PlayState>,
+    /// EOS reached the appsink; announced once the ring has played out.
+    eos_pending: AtomicBool,
+    /// A track whose STREAM_START arrived, announced once its first sample is audible: (ring position, path).
+    pending_start: Mutex<Option<(u64, Option<PathBuf>)>>,
 }
 
 pub struct Engine {
@@ -187,8 +207,15 @@ impl Engine {
             sink_override,
             reservation: Mutex::new(None),
             fade,
+            keep_awake: Default::default(),
+            pw: Mutex::new(None),
+            pw_state: Mutex::new(PlayState::Stopped),
+            eos_pending: AtomicBool::new(false),
+            pending_start: Mutex::new(None),
         });
         inner.configure_pipeline()?;
+        // A DAC asleep since before launch would cut the start of the first track.
+        inner.keep_device_awake();
 
         let weak: Weak<Inner> = Arc::downgrade(&inner);
         inner.playbin.connect("about-to-finish", false, move |_| {
@@ -233,6 +260,9 @@ impl Engine {
         *i.queued.lock() = None;
         *i.last_group.lock() = None;
         i.restarting.store(false, Ordering::SeqCst);
+        if let Some(out) = i.pw_out() {
+            return i.pw_load(&out, path, play, start_ms);
+        }
         // Fade the old track out before cutting it, and the new one in (both only when something is audible).
         self.fade_out_and_wait();
         *i.current.lock() = Some(path.to_path_buf());
@@ -265,21 +295,41 @@ impl Engine {
     }
 
     pub fn play(&self) {
-        if self.inner.current.lock().is_some() {
-            let _ = self.inner.playbin.set_state(gst::State::Playing);
+        if self.inner.current.lock().is_none() {
+            return;
         }
+        if let Some(out) = self.inner.pw_out() {
+            // After the end of the queue playbin is READY: start the track again from its beginning.
+            if self.inner.playbin.current_state() != gst::State::Playing {
+                let _ = self.inner.playbin.set_state(gst::State::Playing);
+            }
+            out.set_playing(true);
+            self.inner.set_pw_state(PlayState::Playing);
+            return;
+        }
+        let _ = self.inner.playbin.set_state(gst::State::Playing);
     }
 
     /// Pause after a short fade-out. The sink still holds audio that was faded to silence, so the stream is
     /// moved back to where the silence starts: resuming loses nothing and fades in from there.
     pub fn pause(&self) {
         let i = &self.inner;
+        if let Some(out) = i.pw_out() {
+            // Returns at once: the output fades out and keeps the rest queued (pwout.rs).
+            out.set_playing(false);
+            i.set_pw_state(PlayState::Paused);
+            return;
+        }
         let silent = self.fade_out_and_wait();
         let _ = i.playbin.set_state(gst::State::Paused);
+        i.keep_device_awake();
         if i.fade_enabled() {
             if let Some(t) = silent {
                 let cut_rt = i.sink_stream_to_running_ns(t);
-                i.fade.fade_in_after_flush();
+                // Back by the silence the fade-in holds after this flush, so the music resumes exactly where
+                // it faded out (fade.rs).
+                let (to, hold) = i.fade.held_seek(t);
+                i.fade.fade_in_after_flush_held(hold);
                 let _ = i.playbin.state(gst::ClockTime::from_seconds(2));
                 // Keep the spectrum's history across the seek-back (it looks as it did before the fades existed).
                 if let Some(rt) = cut_rt {
@@ -287,7 +337,7 @@ impl Engine {
                 }
                 let sought = i.playbin.seek_simple(
                     gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                    gst::ClockTime::from_nseconds(t),
+                    gst::ClockTime::from_nseconds(to),
                 );
                 if sought.is_err() {
                     i.tap.cancel_continue();
@@ -327,25 +377,47 @@ impl Engine {
         *i.next.lock() = None;
         *i.queued.lock() = None;
         i.restarting.store(false, Ordering::SeqCst);
+        if let Some(out) = i.pw_out() {
+            out.fade_out_and_wait();
+            out.begin_flush();
+            let _ = i.playbin.set_state(gst::State::Ready);
+            out.reset();
+            i.eos_pending.store(false, Ordering::SeqCst);
+            *i.pending_start.lock() = None;
+            i.set_pw_state(PlayState::Stopped);
+            return;
+        }
         self.fade_out_and_wait();
         let _ = i.playbin.set_state(gst::State::Ready);
+        i.keep_device_awake();
         i.fade.fade_in_after_flush();
         i.tap.clear();
         let _ = i.events.send(EngineEvent::StateChanged(PlayState::Stopped));
     }
 
     pub fn seek(&self, ms: u64) {
+        if let Some(out) = self.inner.pw_out() {
+            self.inner.pw_seek(&out, ms);
+            return;
+        }
         self.fade_out_and_wait();
-        self.inner.fade.fade_in_after_flush();
+        // Seek a little earlier and hold silence there, so the music is heard from exactly `ms` (fade.rs).
+        let (to, hold) = self.inner.fade.held_seek(ms * 1_000_000);
+        self.inner.fade.fade_in_after_flush_held(hold);
         let _ = self.inner.playbin.seek_simple(
             gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-            gst::ClockTime::from_mseconds(ms),
+            gst::ClockTime::from_nseconds(to),
         );
     }
 
     /// Position of the audio at the output. Not `playbin`'s answer: that is the furthest sink, and the spectrum's
     /// unsynced appsink runs ahead of the output by playsink's queue (about 1 s), which made lyrics and the seek bar early.
     pub fn position_ms(&self) -> Option<u64> {
+        if let Some(out) = self.inner.pw_out()
+            && let Some(ns) = out.position_ns()
+        {
+            return Some(ns / 1_000_000);
+        }
         self.inner
             .sink_position_ns()
             .or_else(|| {
@@ -365,6 +437,9 @@ impl Engine {
     }
 
     pub fn state(&self) -> PlayState {
+        if self.inner.pw_out().is_some() {
+            return *self.inner.pw_state.lock();
+        }
         map_state(self.inner.playbin.current_state())
     }
 
@@ -373,6 +448,9 @@ impl Engine {
     /// running time is stale (it resets only on resume), and the frozen spectrum would show a later moment.
     /// During playback both agree to the ms (measured through pulsesink).
     pub fn audible_running_time(&self) -> Option<u64> {
+        if let Some(out) = self.inner.pw_out() {
+            return Some(out.audible_running_ns());
+        }
         if let Some(rt) = self
             .inner
             .sink_position_ns()
@@ -393,7 +471,9 @@ impl Engine {
             cubic.clamp(0.0, 1.0),
         );
         *self.inner.user_volume.lock() = linear;
-        if !self.inner.settings.lock().bit_perfect {
+        if let Some(out) = self.inner.pw_out() {
+            out.set_volume(linear as f32);
+        } else if !self.inner.settings.lock().bit_perfect {
             self.inner.playbin.set_property("volume", linear);
         }
     }
@@ -418,7 +498,9 @@ impl Engine {
             return Ok(());
         }
         *self.inner.settings.lock() = settings;
-        self.inner.reconfigure_preserving_position()
+        let r = self.inner.reconfigure_preserving_position();
+        self.inner.keep_device_awake();
+        r
     }
 
     pub fn devices(&self) -> Vec<OutputDevice> {
@@ -431,14 +513,21 @@ impl Engine {
 
     pub fn set_device(&self, id: &str) -> Result<(), EngineError> {
         *self.inner.device_id.lock() = id.to_string();
-        self.inner.reconfigure_preserving_position()
+        let r = self.inner.reconfigure_preserving_position();
+        self.inner.keep_device_awake();
+        r
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
         self.inner.shutdown.store(true, Ordering::Relaxed);
+        self.inner.keep_awake.stop();
+        if let Some(out) = self.inner.pw_out() {
+            out.begin_flush();
+        }
         let _ = self.inner.playbin.set_state(gst::State::Null);
+        *self.inner.pw.lock() = None;
         if let Some(t) = self.bus_thread.take() {
             let _ = t.join();
         }
@@ -480,13 +569,26 @@ impl Inner {
     /// (Re)build flags, audio-filter and audio-sink. Pipeline must be in NULL/READY.
     fn configure_pipeline(&self) -> Result<(), EngineError> {
         let s = self.settings.lock().clone();
+        if let Some(out) = self.ensure_pw(&s) {
+            self.playbin.set_property_from_str("flags", "audio");
+            self.playbin
+                .set_property("audio-filter", &self.build_filter(&s, false)?);
+            let sink = self.build_pw_sink(&out)?;
+            self.watch_sink_formats(&sink);
+            self.playbin.set_property("audio-sink", &sink);
+            self.playbin.set_property("volume", 1.0f64);
+            out.set_volume(*self.user_volume.lock() as f32);
+            out.set_fade_ms(s.fade_ms);
+            self.keep_awake.stop();
+            return Ok(());
+        }
         let flags = if s.bit_perfect {
             "audio+native-audio"
         } else {
             "audio+soft-volume"
         };
         self.playbin.set_property_from_str("flags", flags);
-        self.playbin.set_property("audio-filter", &self.build_filter(&s)?);
+        self.playbin.set_property("audio-filter", &self.build_filter(&s, true)?);
         let sink = self.build_sink(&s)?;
         self.watch_sink_formats(&sink);
         // The fade runs on the sink's input: upstream of playsink's queue it would be ~1 s ahead of the speakers.
@@ -595,8 +697,10 @@ impl Inner {
         );
     }
 
-    fn build_filter(&self, s: &EngineSettings) -> Result<gst::Element, EngineError> {
+    /// `analysis`: add the spectrum's tee branch (the PipeWire output feeds the tap itself, from what it plays).
+    fn build_filter(&self, s: &EngineSettings, analysis: bool) -> Result<gst::Element, EngineError> {
         self.fade.set_ramp_ms(s.fade_ms);
+        self.fade.set_hold_ms(fade_hold_ms(s));
         let bin = gst::Bin::with_name("melatonin-filter");
         let mut chain: Vec<gst::Element> = Vec::new();
         if !s.bit_perfect && s.replaygain != ReplayGainMode::Off {
@@ -630,6 +734,17 @@ impl Inner {
                 .map_err(|_| EngineError::MissingElement("capsfilter"))?;
             chain.push(convert);
             chain.push(caps);
+        }
+        if !analysis {
+            let refs: Vec<&gst::Element> = chain.iter().collect();
+            bin.add_many(&refs).map_err(|e| EngineError::Gst(e.to_string()))?;
+            gst::Element::link_many(&refs).map_err(|e| EngineError::Gst(e.to_string()))?;
+            let first = chain.first().and_then(|e| e.static_pad("sink"));
+            let last = chain.last().and_then(|e| e.static_pad("src"));
+            let (Some(first), Some(last)) = (first, last) else {
+                return Err(EngineError::Gst("empty audio filter".into()));
+            };
+            return finish_filter(bin, &first, &last);
         }
         let tee = make("tee")?;
         chain.push(tee.clone());
@@ -684,18 +799,7 @@ impl Inner {
         let tee_out = tee
             .request_pad_simple("src_%u")
             .ok_or_else(|| EngineError::Gst("tee pad".into()))?;
-        // playsink links the filter by pad NAME: they must be called "sink" and "src".
-        let ghost_sink = gst::GhostPad::builder_with_target(&first_sink)
-            .map_err(|e| EngineError::Gst(e.to_string()))?
-            .name("sink")
-            .build();
-        let ghost_src = gst::GhostPad::builder_with_target(&tee_out)
-            .map_err(|e| EngineError::Gst(e.to_string()))?
-            .name("src")
-            .build();
-        bin.add_pad(&ghost_sink).map_err(|e| EngineError::Gst(e.to_string()))?;
-        bin.add_pad(&ghost_src).map_err(|e| EngineError::Gst(e.to_string()))?;
-        Ok(bin.upcast())
+        finish_filter(bin, &first_sink, &tee_out)
     }
 
     fn build_sink(&self, s: &EngineSettings) -> Result<gst::Element, EngineError> {
@@ -810,7 +914,257 @@ impl Inner {
         out
     }
 
+    // ---- the native PipeWire output (pwout.rs) ----
+
+    fn pw_out(&self) -> Option<Arc<PwOutput>> {
+        self.pw.lock().as_ref().map(|(o, _)| Arc::clone(o))
+    }
+
+    fn set_pw_state(&self, state: PlayState) {
+        let changed = {
+            let mut s = self.pw_state.lock();
+            std::mem::replace(&mut *s, state) != state
+        };
+        if changed {
+            let _ = self.events.send(EngineEvent::StateChanged(state));
+        }
+    }
+
+    /// The PipeWire node a shared output plays to: `Some(None)` = the default output, `None` = not a PipeWire
+    /// output (exclusive, bit-perfect, a test sink, an ALSA device, or `MELATONIN_AUDIO_OUTPUT=gst`).
+    fn pw_target(&self, s: &EngineSettings) -> Option<Option<String>> {
+        if self.sink_override.is_some()
+            || s.exclusive
+            || s.bit_perfect
+            || std::env::var("MELATONIN_AUDIO_OUTPUT").is_ok_and(|v| v == "gst")
+        {
+            return None;
+        }
+        let id = self.device_id.lock().clone();
+        if id == DEFAULT_DEVICE_ID {
+            return Some(None);
+        }
+        devices::pulse_device_name(&id).map(|n| Some(n.to_string()))
+    }
+
+    /// Open (or keep) the PipeWire output for the current device. `None` when a GStreamer sink must play instead.
+    fn ensure_pw(&self, s: &EngineSettings) -> Option<Arc<PwOutput>> {
+        let Some(target) = self.pw_target(s) else {
+            *self.pw.lock() = None;
+            return None;
+        };
+        let mut pw = self.pw.lock();
+        if let Some((out, t)) = pw.as_ref()
+            && *t == target
+        {
+            return Some(Arc::clone(out));
+        }
+        *pw = None;
+        match PwOutput::start(target.clone(), s.fade_ms, Arc::clone(&self.tap)) {
+            Ok(out) => {
+                let out = Arc::new(out);
+                *pw = Some((Arc::clone(&out), target));
+                Some(out)
+            }
+            Err(e) => {
+                tracing::warn!("PipeWire output unavailable, using a GStreamer sink: {e}");
+                None
+            }
+        }
+    }
+
+    /// convert ! resample ! F32 stereo 48 kHz ! appsink, whose samples go to the PipeWire output. A FLUSH_STOP
+    /// reaching the appsink resets the output's ring, in order with the data: nothing from after a seek is lost.
+    fn build_pw_sink(&self, out: &Arc<PwOutput>) -> Result<gst::Element, EngineError> {
+        let bin = gst::Bin::with_name("melatonin-pw-sink");
+        let convert = make("audioconvert")?;
+        let resample = make("audioresample")?;
+        let caps = gst_audio::AudioCapsBuilder::new_interleaved()
+            .format(gst_audio::AudioFormat::F32le)
+            .rate(crate::pwout::RATE as i32)
+            .channels(crate::pwout::CHANNELS as i32)
+            .build();
+        let appsink = gst_app::AppSink::builder()
+            .caps(&caps)
+            .sync(false)
+            .max_buffers(1)
+            .build();
+        let weak = Arc::downgrade(out);
+        appsink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Flushing)?;
+                    let Some(out) = weak.upgrade() else {
+                        return Err(gst::FlowError::Flushing);
+                    };
+                    let Some(buffer) = sample.buffer() else {
+                        return Ok(gst::FlowSuccess::Ok);
+                    };
+                    let stream_ns = buffer.pts().and_then(|pts| {
+                        sample
+                            .segment()
+                            .and_then(|s| s.downcast_ref::<gst::ClockTime>())
+                            .and_then(|s| s.to_stream_time(pts))
+                            .map(|t| t.nseconds())
+                    });
+                    let Ok(map) = buffer.map_readable() else {
+                        return Ok(gst::FlowSuccess::Ok);
+                    };
+                    let floats: Vec<f32> = map
+                        .as_slice()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect();
+                    // A flush under way: drop these (old) samples; the flush itself stops the stream.
+                    let _ = out.write(&floats, stream_ns);
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        if let Some(pad) = appsink.static_pad("sink") {
+            let weak = Arc::downgrade(out);
+            pad.add_probe(gst::PadProbeType::EVENT_FLUSH, move |_, info| {
+                if let Some(gst::PadProbeData::Event(ev)) = &info.data
+                    && let gst::EventView::FlushStop(_) = ev.view()
+                    && let Some(out) = weak.upgrade()
+                {
+                    out.reset();
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+        bin.add_many([&convert, &resample, appsink.upcast_ref()])
+            .map_err(|e| EngineError::Gst(e.to_string()))?;
+        gst::Element::link_many([&convert, &resample, appsink.upcast_ref()])
+            .map_err(|e| EngineError::Gst(e.to_string()))?;
+        let pad = convert.static_pad("sink").expect("audioconvert sink");
+        let ghost = gst::GhostPad::builder_with_target(&pad)
+            .map_err(|e| EngineError::Gst(e.to_string()))?
+            .name("sink")
+            .build();
+        bin.add_pad(&ghost).map_err(|e| EngineError::Gst(e.to_string()))?;
+        Ok(bin.upcast())
+    }
+
+    fn pw_load(&self, out: &Arc<PwOutput>, path: &Path, play: bool, start_ms: u64) -> Result<(), EngineError> {
+        out.fade_out_and_wait();
+        out.begin_flush();
+        let uri = path_to_uri(path)?;
+        self.playbin
+            .set_state(gst::State::Ready)
+            .map_err(|e| EngineError::Gst(e.to_string()))?;
+        out.reset();
+        self.eos_pending.store(false, Ordering::SeqCst);
+        *self.pending_start.lock() = None;
+        *self.current.lock() = Some(path.to_path_buf());
+        self.playbin.set_property("uri", &uri);
+        if start_ms > 0 {
+            self.playbin
+                .set_state(gst::State::Paused)
+                .map_err(|e| EngineError::Gst(e.to_string()))?;
+            let _ = self.playbin.state(gst::ClockTime::from_seconds(5));
+            out.begin_flush();
+            let _ = self.playbin.seek_simple(
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::ClockTime::from_mseconds(start_ms),
+            );
+        }
+        // Decoding runs even when not playing: the ring fills, and Play is then instant.
+        self.playbin
+            .set_state(gst::State::Playing)
+            .map_err(|e| EngineError::Gst(e.to_string()))?;
+        out.set_playing(play);
+        self.set_pw_state(if play { PlayState::Playing } else { PlayState::Paused });
+        Ok(())
+    }
+
+    fn pw_seek(&self, out: &Arc<PwOutput>, ms: u64) {
+        let playing = out.is_playing();
+        out.fade_out_and_wait();
+        out.begin_flush();
+        self.eos_pending.store(false, Ordering::SeqCst);
+        // The FLUSH_STOP probe resets the ring (build_pw_sink).
+        let sought = self.playbin.seek_simple(
+            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+            gst::ClockTime::from_mseconds(ms),
+        );
+        if sought.is_err() {
+            out.reset();
+        }
+        out.set_playing(playing);
+    }
+
+    /// Bus-thread housekeeping for the PipeWire path: announce a track once it is audible, the end once the ring has
+    /// played out, and let the device sleep after a long silence.
+    fn pw_tick(&self, idle_check: bool) {
+        let Some(out) = self.pw_out() else { return };
+        let due = matches!(&*self.pending_start.lock(), Some((frame, _)) if out.heard_frames() >= *frame);
+        if due && let Some((_, path)) = self.pending_start.lock().take() {
+            if let Some(p) = path {
+                let _ = self.events.send(EngineEvent::TrackStarted(p));
+            }
+            let _ = self.events.send(EngineEvent::DurationChanged(
+                self.playbin.query_duration::<gst::ClockTime>().map(|d| d.mseconds()),
+            ));
+        }
+        if self.eos_pending.load(Ordering::SeqCst) && out.drained() {
+            std::thread::sleep(Duration::from_millis(out.delay_ms().min(200)));
+            self.eos_pending.store(false, Ordering::SeqCst);
+            out.set_playing(false);
+            let _ = self.playbin.set_state(gst::State::Ready);
+            out.reset();
+            self.tap.clear();
+            let _ = self.events.send(EngineEvent::EndOfStream);
+            self.set_pw_state(PlayState::Stopped);
+        }
+        if idle_check {
+            out.sleep_if_idle(self.settings.lock().keep_device_awake_secs);
+        }
+    }
+
     fn reconfigure_preserving_position(&self) -> Result<(), EngineError> {
+        if let Some(out) = self.pw_out() {
+            // Same as below, with the PipeWire path's own state and position.
+            let state = *self.pw_state.lock();
+            let pos = out.position_ns().map(gst::ClockTime::from_nseconds);
+            out.fade_out_and_wait();
+            out.begin_flush();
+            let _ = self.playbin.set_state(gst::State::Ready);
+            out.reset();
+            self.configure_pipeline()?;
+            if self.current.lock().is_some() && state != PlayState::Stopped {
+                let resume_at = pos.map(|p| p.mseconds()).unwrap_or(0);
+                if let Some(queued) = self.queued.lock().take() {
+                    *self.next.lock() = Some(queued);
+                }
+                self.restarting.store(true, Ordering::SeqCst);
+                let cur = self.current.lock().clone();
+                if let Some(cur) = cur {
+                    let next = self.next.lock().clone();
+                    // pw_load resets `next`'s owner only through the public load; keep it here.
+                    if let Some(new_out) = self.pw_out() {
+                        self.pw_load(&new_out, &cur, state == PlayState::Playing, resume_at)?;
+                    } else {
+                        self.playbin.set_property("uri", path_to_uri(&cur)?);
+                        self.playbin
+                            .set_state(gst::State::Paused)
+                            .map_err(|e| EngineError::Gst(e.to_string()))?;
+                        let _ = self.playbin.state(gst::ClockTime::from_seconds(5));
+                        let _ = self.playbin.seek_simple(
+                            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                            gst::ClockTime::from_mseconds(resume_at),
+                        );
+                        if state == PlayState::Playing {
+                            let _ = self.playbin.set_state(gst::State::Playing);
+                        }
+                    }
+                    *self.next.lock() = next;
+                }
+            }
+            return Ok(());
+        }
         let (_, state, _) = self.playbin.state(gst::ClockTime::ZERO);
         let pos = self.playbin.query_position::<gst::ClockTime>();
         self.playbin
@@ -848,16 +1202,43 @@ impl Inner {
         Ok(())
     }
 
+    /// Start or extend the keep-awake stream for the current output, when it is a shared one.
+    fn keep_device_awake(&self) {
+        if self.pw.lock().is_some() {
+            // The PipeWire output stays open itself (pwout.rs).
+            self.keep_awake.stop();
+            return;
+        }
+        let s = self.settings.lock().clone();
+        if self.sink_override.is_some() || s.exclusive || s.bit_perfect || !devices::pulse_server_available() {
+            self.keep_awake.stop();
+            return;
+        }
+        let id = self.device_id.lock().clone();
+        let device = if id == DEFAULT_DEVICE_ID {
+            None
+        } else {
+            match devices::pulse_device_name(&id) {
+                Some(name) => Some(name.to_string()),
+                None => return, // not a Pulse device: nothing to keep awake
+            }
+        };
+        self.keep_awake.hold(device.as_deref(), s.keep_device_awake_secs);
+    }
+
     fn bus_loop(&self) {
         let Some(bus) = self.playbin.bus() else { return };
         let mut last_device_poll = Instant::now();
         while !self.shutdown.load(Ordering::Relaxed) {
-            if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
+            if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(20)) {
                 self.handle_message(&msg);
             }
-            if last_device_poll.elapsed() > Duration::from_secs(1) {
+            let second = last_device_poll.elapsed() > Duration::from_secs(1);
+            self.pw_tick(second);
+            if second {
                 last_device_poll = Instant::now();
                 self.poll_devices();
+                self.keep_awake.tick();
             }
         }
     }
@@ -886,8 +1267,15 @@ impl Inner {
         use gst::MessageView;
         match msg.view() {
             MessageView::Eos(_) => {
+                if let Some(out) = self.pw_out() {
+                    // The ring still holds the end of the track: pw_tick announces it once it has played.
+                    out.set_draining();
+                    self.eos_pending.store(true, Ordering::SeqCst);
+                    return;
+                }
                 let _ = self.playbin.set_state(gst::State::Ready);
                 self.tap.clear();
+                self.keep_device_awake();
                 let _ = self.events.send(EngineEvent::EndOfStream);
                 let _ = self.events.send(EngineEvent::StateChanged(PlayState::Stopped));
             }
@@ -899,13 +1287,24 @@ impl Inner {
                     e.debug().map(|d| d.to_string()).unwrap_or_default()
                 );
                 tracing::error!(?path, %message, "playback error");
+                if let Some(out) = self.pw_out() {
+                    out.begin_flush();
+                    out.set_playing(false);
+                }
                 let _ = self.playbin.set_state(gst::State::Ready);
+                if let Some(out) = self.pw_out() {
+                    out.reset();
+                    *self.pw_state.lock() = PlayState::Stopped;
+                }
                 let _ = self.events.send(EngineEvent::Error { path, message });
                 let _ = self.events.send(EngineEvent::StateChanged(PlayState::Stopped));
             }
             MessageView::Warning(w) => tracing::warn!("gstreamer: {}", w.error()),
             MessageView::StateChanged(sc) => {
-                if msg.src().is_some_and(|s| s == self.playbin.upcast_ref::<gst::Object>()) && sc.current() != sc.old()
+                // On the PipeWire path playbin stays PLAYING while paused: the engine reports its own state.
+                if msg.src().is_some_and(|s| s == self.playbin.upcast_ref::<gst::Object>())
+                    && sc.current() != sc.old()
+                    && self.pw.lock().is_none()
                 {
                     let _ = self.events.send(EngineEvent::StateChanged(map_state(sc.current())));
                 }
@@ -934,6 +1333,11 @@ impl Inner {
                     }
                     None => self.current.lock().clone(),
                 };
+                if let Some(out) = self.pw_out() {
+                    // Announce it when its first sample is heard, not when it is decoded (the ring is ahead).
+                    *self.pending_start.lock() = Some((out.written_frames(), started));
+                    return;
+                }
                 if let Some(p) = started {
                     let _ = self.events.send(EngineEvent::TrackStarted(p));
                 }
@@ -958,6 +1362,30 @@ impl Inner {
             }
             _ => {}
         }
+    }
+}
+
+/// Expose a filter bin's first sink pad and last src pad. playsink links the filter by pad NAME: they must be
+/// called "sink" and "src".
+fn finish_filter(bin: gst::Bin, first_sink: &gst::Pad, last_src: &gst::Pad) -> Result<gst::Element, EngineError> {
+    let ghost_sink = gst::GhostPad::builder_with_target(first_sink)
+        .map_err(|e| EngineError::Gst(e.to_string()))?
+        .name("sink")
+        .build();
+    let ghost_src = gst::GhostPad::builder_with_target(last_src)
+        .map_err(|e| EngineError::Gst(e.to_string()))?
+        .name("src")
+        .build();
+    bin.add_pad(&ghost_sink).map_err(|e| EngineError::Gst(e.to_string()))?;
+    bin.add_pad(&ghost_src).map_err(|e| EngineError::Gst(e.to_string()))?;
+    Ok(bin.upcast())
+}
+
+/// Silence held before a fade-in after a flush: the sink can drop up to about its buffer of the new stream's start.
+fn fade_hold_ms(s: &EngineSettings) -> u32 {
+    match s.output_buffer_ms {
+        0 => 200,
+        ms => ms.clamp(20, 1000),
     }
 }
 

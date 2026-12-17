@@ -47,6 +47,21 @@ impl SpectrumTap {
             return;
         }
         let mut g = self.inner.lock();
+        Self::push_locked(&mut g, interleaved, channels, rate, start_running_ns);
+    }
+
+    /// [`SpectrumTap::push`] for a real-time thread (the PipeWire output): never waits for the lock. When the UI holds
+    /// it, these samples are skipped (the window is drawn a few ms short; nothing is heard differently).
+    pub fn try_push(&self, interleaved: &[f32], channels: usize, rate: u32, start_running_ns: u64) {
+        if channels == 0 || rate == 0 || interleaved.is_empty() {
+            return;
+        }
+        if let Some(mut g) = self.inner.try_lock() {
+            Self::push_locked(&mut g, interleaved, channels, rate, start_running_ns);
+        }
+    }
+
+    fn push_locked(g: &mut Inner, interleaved: &[f32], channels: usize, rate: u32, start_running_ns: u64) {
         let frames = interleaved.len() / channels;
         let expected_start = g.end_ns;
         // Format change or discontinuity (seek, new segment): start over.

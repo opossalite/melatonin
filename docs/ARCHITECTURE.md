@@ -152,7 +152,16 @@ In-memory index (`core/src/search.rs`), rebuilt from the DB after `LibraryChange
 
 | Risk | Mitigation (where) |
 |---|---|
-| Unplugged drive or unmounted mount point looks like an empty dir → mass delete | `check_root`: device id differs from the recorded one and equals the parent's device, or the dir is empty while the DB has tracks → *unavailable*, nothing deleted (scanner.rs, tested) |
+| Unplugged drive or unmounted mount point looks like an empty dir → mass delete | `check_root`: device id differs from the recorded one, equals the parent's device and none of a sample of known tracks exists (btrfs changes st_dev every boot, so the id alone is not enough), or the dir is empty while the DB has tracks → *unavailable*, nothing deleted (scanner.rs, tested) |
+| Enlarged cover bigger than the window → bottom sheet covers the backdrop, cannot be closed by clicking outside | `present_viewer` sizes the cover to the window with a margin and forces floating presentation (artwork.rs `viewer_size`, tested) |
+| A page wider than its pane (long album table) pushed the dividers and resized the side panels | The content side of the right pane may shrink (`shrink_start_child`); dragging is still clamped to `MIN_CONTENT` (window.rs) |
+| Focus rings shown after Alt+Tab or around clicked covers and links | Pointer presses and window (de)activation clear `focus-visible`; outlines are transparent app-wide and keyboard focus uses the hover color (window.rs, theme.rs) |
+| Playlist custom order with playlists added, removed or renamed later | Unknown paths go after the ordered ones, by name; folders always first (playlists.rs `order_nodes`, tested) |
+| (Fallback pulsesink output) Sink drops the first ms of a stream after a flush, fade-in ramp included → pop on resume/seek/start | After a pause or seek flush the fade holds silence ~one buffer, then ramps, and the seek goes back by the hold so no unheard audio is covered; track starts get no hold, so no song loses its opening (fade.rs `held_seek`, tested; measured with examples/pause_probe.rs) |
+| (Fallback output; the PipeWire output keeps its own stream open) DAC suspended by PipeWire during a long pause wakes late and cuts in mid-waveform | Silent keep-awake stream to the same device after pause/stop/end and at launch, `keep_device_awake_secs` (keepawake.rs) |
+| Native PipeWire output: ring runs dry mid-cycle (after a seek, decoder slower than the device) → cut to zero, click | Starting from silence waits for ~21 ms of samples; a starving cycle closes the gate over its last samples (pwout.rs `Mixer`, tested) |
+| Native PipeWire output: `fade_ms = 0` → hard cut on pause | The gate always ramps at least 3 ms (pwout.rs `MIN_RAMP_MS`) |
+| Native PipeWire output: playbin runs ahead of the device by the ring, so its events come early | `TrackStarted` waits until the new track's first sample is heard, EOS until the ring has played out; the engine reports its own play state (engine.rs `pw_tick`) |
 | Transient I/O or permission error mid-walk | Tracks under failed dirs are kept (scanner.rs) |
 | Symlink loops in library | walkdir loop detection, playlist discovery depth cap of 32 |
 | Nested library roots | Other roots are skipped during a walk, so each file has exactly one root |

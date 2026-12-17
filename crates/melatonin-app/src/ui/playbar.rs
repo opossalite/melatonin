@@ -53,6 +53,17 @@ pub struct Playbar {
     duration_ms: Rc<Cell<Option<u64>>>,
     repeat_mode: Rc<Cell<RepeatMode>>,
     updating: Rc<Cell<bool>>,
+    /// After a click on play/pause: the state the click asked for, until the player confirms it (or 1 s passes).
+    expected_play: Rc<Cell<Option<(bool, std::time::Instant)>>>,
+}
+
+/// What the play/pause button shows: the player's state, except right after a click, when an update sent before
+/// the click must not flip the icon back. After 1 s the player's word wins (the click may have done nothing).
+fn shown_playing(reported: bool, expected: Option<(bool, std::time::Instant)>, now: std::time::Instant) -> bool {
+    match expected {
+        Some((want, at)) if now.duration_since(at) < std::time::Duration::from_secs(1) => want,
+        _ => reported,
+    }
 }
 
 fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
@@ -101,6 +112,7 @@ impl Playbar {
             .child(&art)
             .css_classes(["flat", "mel-image-button"])
             .tooltip_text("Show the cover larger")
+            .focus_on_click(false)
             .build();
         art_button.update_property(&[gtk::accessible::Property::Label("Show the cover larger")]);
         let info = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -112,6 +124,7 @@ impl Playbar {
             .css_classes(["flat", "mel-link"])
             .halign(gtk::Align::Fill)
             .hexpand(false)
+            .focus_on_click(false)
             .build();
         let title_label = gtk::Label::builder()
             .xalign(0.0)
@@ -132,8 +145,12 @@ impl Playbar {
 
         // Center: transport + seek.
         let center = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        center.set_hexpand(false);
+        // The center takes all the room the sides leave (the CenterBox keeps it centered), so the seek bar grows
+        // with the window instead of staying at its minimum.
+        center.set_hexpand(true);
         center.set_size_request(440, -1);
+        center.set_margin_start(24);
+        center.set_margin_end(24);
         center.set_valign(gtk::Align::Center);
         let transport = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         transport.set_halign(gtk::Align::Center);
@@ -241,12 +258,29 @@ impl Playbar {
             duration_ms: Rc::new(Cell::new(None)),
             repeat_mode: Rc::new(Cell::new(RepeatMode::Off)),
             updating: Rc::new(Cell::new(false)),
+            expected_play: Rc::default(),
         };
 
         let h = handle.clone();
         prev.connect_clicked(move |_| h.player(PlayerCommand::Previous));
         let h = handle.clone();
-        play.connect_clicked(move |_| h.player(PlayerCommand::TogglePlayPause));
+        {
+            // Flip the icon at once: pausing waits for the fade to be heard (the output's buffer, ~200 ms), and
+            // the button only followed when the player reported back. The next snapshot sets the real state.
+            let (current, expected) = (this.current_path.clone(), this.expected_play.clone());
+            play.connect_clicked(move |b| {
+                if current.borrow().is_some() {
+                    let playing = b.icon_name().as_deref() == Some("media-playback-pause-symbolic");
+                    b.set_icon_name(if playing {
+                        "media-playback-start-symbolic"
+                    } else {
+                        "media-playback-pause-symbolic"
+                    });
+                    expected.set(Some((!playing, std::time::Instant::now())));
+                }
+                h.player(PlayerCommand::TogglePlayPause)
+            });
+        }
         let h = handle.clone();
         next.connect_clicked(move |_| h.player(PlayerCommand::Next));
         let h = handle.clone();
@@ -386,7 +420,11 @@ impl Playbar {
 
     fn update(&self, s: &PlayerSnapshot) {
         self.updating.set(true);
-        let playing = s.state == PlayState::Playing;
+        let reported = s.state == PlayState::Playing;
+        let playing = shown_playing(reported, self.expected_play.get(), std::time::Instant::now());
+        if self.expected_play.get().is_some_and(|(want, _)| want == reported) {
+            self.expected_play.set(None);
+        }
         let tip = if playing { "Pause" } else { "Play" };
         self.play.set_icon_name(if playing {
             "media-playback-pause-symbolic"
@@ -457,6 +495,24 @@ impl Playbar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn play_button_keeps_the_clicked_state_briefly() {
+        let t = std::time::Instant::now();
+        // A stale "playing" update right after clicking pause keeps the paused icon.
+        assert!(!shown_playing(
+            true,
+            Some((false, t)),
+            t + std::time::Duration::from_millis(100)
+        ));
+        // Later, the player's word wins.
+        assert!(shown_playing(
+            true,
+            Some((false, t)),
+            t + std::time::Duration::from_secs(2)
+        ));
+        assert!(shown_playing(true, None, t));
+    }
 
     #[test]
     fn clocks_show_elapsed_on_the_left_and_length_or_remaining_on_the_right() {

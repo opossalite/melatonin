@@ -375,8 +375,13 @@ pub struct PlaybackConfig {
     pub exclusive: bool,
     /// Short fade (ms) on pause, stop, seek and when a track is started by hand; 0 = off.
     pub fade_ms: u32,
-    /// Length of the output stream's buffer in ms; 0 = the sink's default (200 ms).
+    /// Length of the fallback (pulsesink) output's buffer in ms; 0 = the sink's default (200 ms). 50 was measured on
+    /// the user's DAC (2026-12-16): pause silent in ~60 ms, no dropouts. The native PipeWire output ignores it.
     pub output_buffer_ms: u32,
+    /// After a pause or stop (and at launch), keep the output device awake with a silent stream for this many
+    /// seconds, so it does not sleep and drop the start of the next sound (a pop). The PipeWire output keeps its own
+    /// stream open that long; the fallback output plays a silent stream. 0 = off.
+    pub keep_device_awake_secs: u32,
     pub previous_restarts_after_secs: f64,
 }
 
@@ -575,7 +580,8 @@ impl Default for PlaybackConfig {
             bit_perfect: false,
             exclusive: false,
             fade_ms: 15,
-            output_buffer_ms: 0,
+            output_buffer_ms: 50,
+            keep_device_awake_secs: 60,
             previous_restarts_after_secs: 3.0,
         }
     }

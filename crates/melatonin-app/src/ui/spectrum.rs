@@ -473,22 +473,39 @@ fn draw_hover(
         }
         let _ = cr.stroke();
     }
-    // Only the note's name, just below the pointer (above it near the bottom), kept inside the widget.
+    // Only the note's name, above the pointer (the arrow points down-right from it and would cover the text),
+    // on a backing so it stays legible over the bars.
     let text = &hover.note;
     cr.set_antialias(gtk::cairo::Antialias::Default);
     cr.set_font_size(11.0);
     if let Ok(ext) = cr.text_extents(text) {
-        let x = (px - ext.width() / 2.0).clamp(2.0, (f.w - ext.width() - 2.0).max(2.0));
-        let below = py + 24.0;
-        let y = if below + 2.0 <= f.plot_h {
-            below
-        } else {
-            (py - 10.0).max(ext.height() + 2.0)
-        };
+        let (x, y) = hover_label_pos(px, py, f.w, f.plot_h, ext.width(), ext.height());
+        let pad = 3.0;
+        set_color(cr, colors.background, 0.85);
+        cr.rectangle(
+            x - pad,
+            y - ext.height() - pad,
+            ext.width() + 2.0 * pad,
+            ext.height() + 2.0 * pad,
+        );
+        let _ = cr.fill();
         set_color(cr, colors.labels, 1.0);
-        cr.move_to(x, y);
+        cr.move_to(x - ext.x_bearing(), y);
         let _ = cr.show_text(text);
     }
+}
+
+/// Where the hover label goes: left edge and baseline for a text of `tw`×`th` in a `w`×`h` plot. Above the
+/// pointer, clear of the cursor arrow; below the whole arrow when there is no room above. Always inside the plot.
+fn hover_label_pos(px: f64, py: f64, w: f64, h: f64, tw: f64, th: f64) -> (f64, f64) {
+    /// Gap between the pointer and the label's bottom when above.
+    const ABOVE: f64 = 10.0;
+    /// A cursor arrow is about this tall below its hotspot.
+    const CURSOR: f64 = 26.0;
+    let x = (px - tw / 2.0).clamp(4.0, (w - tw - 4.0).max(4.0));
+    let above = py - ABOVE;
+    let y = if above - th >= 4.0 { above } else { py + CURSOR + th };
+    (x, y.clamp(th + 4.0, (h - 4.0).max(th + 4.0)))
 }
 
 /// Right-clicking the spectrum offers its settings window (B3.6).
@@ -520,4 +537,24 @@ fn install_menu(ctx: &Ctx, area: &gtk::DrawingArea) {
         pop.popup();
     });
     area.add_controller(click);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_label_stays_off_the_pointer() {
+        // Room above: the label's whole box is above the pointer.
+        let (_, y) = hover_label_pos(100.0, 80.0, 400.0, 160.0, 20.0, 9.0);
+        assert!(y <= 80.0 - 10.0);
+        // Near the top: below the cursor arrow, not over it.
+        let (_, y) = hover_label_pos(100.0, 5.0, 400.0, 160.0, 20.0, 9.0);
+        assert!(y - 9.0 >= 5.0 + 20.0);
+        // Kept inside horizontally.
+        let (x, _) = hover_label_pos(1.0, 80.0, 400.0, 160.0, 20.0, 9.0);
+        assert!(x >= 4.0);
+        let (x, _) = hover_label_pos(399.0, 80.0, 400.0, 160.0, 20.0, 9.0);
+        assert!(x + 20.0 <= 396.0);
+    }
 }

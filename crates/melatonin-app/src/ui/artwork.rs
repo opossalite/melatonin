@@ -188,11 +188,29 @@ pub fn present_viewer(
     target: ArtworkTarget,
     playlist_tracks: Option<Vec<std::path::PathBuf>>,
 ) {
-    let big = new_art(VIEWER_ART);
+    // Fit the window with room to spare: a cover larger than the window turns the dialog into a
+    // bottom sheet that covers the whole backdrop, and then there is nothing left to click to close it.
+    let size = anchor
+        .as_ref()
+        .root()
+        .map(|r| viewer_size(r.width(), r.height()))
+        .unwrap_or(VIEWER_ART);
+    let big = new_art(size);
     show_with(cache, &big, target, 768, playlist_tracks);
     // No close button: a click on the backdrop (window.rs) or Escape closes it.
-    let dialog = adw::Dialog::builder().title("Cover").child(&big).build();
+    let dialog = adw::Dialog::builder()
+        .title("Cover")
+        .child(&big)
+        .presentation_mode(adw::DialogPresentationMode::Floating)
+        .build();
     adw::prelude::AdwDialogExt::present(&dialog, Some(anchor));
+}
+
+/// Side of the enlarged cover for a window of `w`×`h`: at most [`VIEWER_ART`], leaving a margin of
+/// backdrop on every side so a click outside can close it.
+fn viewer_size(w: i32, h: i32) -> i32 {
+    const MARGIN: i32 = 96;
+    (w.min(h) - 2 * MARGIN).clamp(128, VIEWER_ART)
 }
 
 /// Make a cover clickable (it is not a button: the pointer changes and a click calls `f`).
@@ -235,6 +253,20 @@ pub fn new_art_icon(size: i32, icon: &str) -> gtk::Stack {
     stack
 }
 
+/// Change the icon shown while there is no art.
+pub fn set_placeholder(art: &gtk::Stack, icon: &str) {
+    if let Some(img) = art.child_by_name("none").and_downcast::<gtk::Image>() {
+        img.set_icon_name(Some(icon));
+    }
+}
+
+/// Show only the placeholder `icon`, and drop any answer still on its way for what the widget showed before.
+pub fn clear(art: &gtk::Stack, icon: &str) {
+    set_placeholder(art, icon);
+    art.set_widget_name("");
+    art.set_visible_child_name("none");
+}
+
 /// Show the art of `target` at thumbnail `size` (a `THUMB_SIZES` value) in `art`.
 pub fn show(cache: &ArtworkCache, art: &gtk::Stack, target: ArtworkTarget, size: u32) {
     show_with(cache, art, target, size, None);
@@ -269,6 +301,14 @@ mod tests {
     use melatonin_core::model::AlbumId;
 
     use super::*;
+
+    #[test]
+    fn viewer_leaves_backdrop_around_cover() {
+        assert_eq!(viewer_size(1920, 1080), VIEWER_ART);
+        assert_eq!(viewer_size(900, 700), 700 - 192);
+        assert!(viewer_size(1200, 760) < 760);
+        assert_eq!(viewer_size(100, 100), 128);
+    }
 
     fn key(n: usize) -> Key {
         (ArtworkTarget::Album(AlbumId(n.to_string())), 192)

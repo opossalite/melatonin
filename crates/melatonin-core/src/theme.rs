@@ -537,13 +537,21 @@ pub fn to_css(t: &Theme) -> String {
         ),
         format!(".mel-card:hover {{ background-color: {}; }}", c.card_hover_bg.to_css()),
         // A grid's own child draws a second hover/selection background around the card: the card keeps the one.
-        // Keyboard focus stays visible as an outline.
         r(
             "gridview.mel-content > child, gridview.mel-content > child:hover, gridview.mel-content > child:selected, \
              flowbox.mel-content > flowboxchild, flowbox.mel-content > flowboxchild:hover, \
-             flowbox.mel-content > flowboxchild:selected { background: none; box-shadow: none; padding: 0; } \
-             gridview.mel-content > child:focus-visible, flowbox.mel-content > flowboxchild:focus-visible \
-             { outline: 2px solid currentColor; outline-offset: -2px; }",
+             flowbox.mel-content > flowboxchild:selected { background: none; box-shadow: none; padding: 0; }",
+        ),
+        // No focus outlines anywhere (user, 2026-12-16): they showed up after switching windows and around clicked
+        // covers and links. Keyboard focus is shown with the ordinary hover highlight instead.
+        r("*:focus-visible { outline-color: transparent; }"),
+        format!(
+            "button:focus-visible:not(:checked):not(.suggested-action):not(.destructive-action):not(.mel-play-button), \
+             row:focus-visible:not(:selected), \
+             gridview.mel-content > child:focus-visible:not(:selected) .mel-card, \
+             flowbox.mel-content > flowboxchild:focus-visible:not(:selected) .mel-card \
+             {{ background-color: {}; }}",
+            c.card_hover_bg.to_css()
         ),
         // The selected card (one click) shows it on the card itself, in the selection color.
         format!(

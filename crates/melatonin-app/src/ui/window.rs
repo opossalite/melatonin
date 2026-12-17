@@ -203,13 +203,25 @@ pub fn build(
         click.set_button(0);
         click.set_propagation_phase(gtk::PropagationPhase::Capture);
         let router = router.clone();
-        click.connect_pressed(move |g, _, _, _| match g.current_button() {
-            8 => router.back(),
-            9 => router.forward(),
-            _ => {}
+        let win = window.downgrade();
+        click.connect_pressed(move |g, _, _, _| {
+            // Focus rings are for keyboard use: once a key turned them on, GTK keeps drawing them on whatever is
+            // clicked next (a cover, a title link). Any mouse press turns them off again until the next key.
+            if let Some(w) = win.upgrade() {
+                w.set_focus_visible(false);
+            }
+            match g.current_button() {
+                8 => router.back(),
+                9 => router.forward(),
+                _ => {}
+            }
         });
         window.add_controller(click);
     }
+
+    // Alt+Tab is a key press in this window, so coming back to it showed focus highlights: clear them whenever the
+    // window loses or gains focus.
+    window.connect_is_active_notify(|w| w.set_focus_visible(false));
 
     // Clicking the dimmed backdrop closes the open dialog (libadwaita has no such option for floating
     // dialogs). Both the press and the release must land outside, so a text-selection drag that ends
@@ -235,7 +247,15 @@ pub fn build(
         let pressed_outside = Rc::new(Cell::new(false));
         {
             let (window, pressed_outside) = (window.clone(), pressed_outside.clone());
-            click.connect_pressed(move |_, _, x, y| pressed_outside.set(outside(&window, x, y)));
+            click.connect_pressed(move |g, _, x, y| {
+                let out = outside(&window, x, y);
+                pressed_outside.set(out);
+                // Claim right away: the dialog's backdrop has its own gestures, and if one of them claims the
+                // press first, GTK cancels this gesture and `released` never comes.
+                if out {
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                }
+            });
         }
         let window2 = window.clone();
         click.connect_released(move |g, _, x, y| {
@@ -244,7 +264,9 @@ pub fn build(
                 && let Some(dialog) = window2.visible_dialog()
             {
                 g.set_state(gtk::EventSequenceState::Claimed);
-                dialog.close();
+                if !dialog.close() {
+                    tracing::debug!("dialog refused to close (can-close is false)");
+                }
             }
         });
         window.add_controller(click);
@@ -272,7 +294,10 @@ pub fn build(
         .end_child(&nowplaying)
         .resize_start_child(true)
         .resize_end_child(false)
-        .shrink_start_child(false)
+        // The page's own minimum width must never move the dividers or widen the window (user, 2026-12-16: opening
+        // some albums changed the right panel's width). The content may shrink under the divider; dragging is
+        // still clamped to MIN_CONTENT below.
+        .shrink_start_child(true)
         .shrink_end_child(false)
         .position((saved_layout.window_width - saved_layout.sidebar_width - saved_layout.now_playing_width).max(300))
         .build();

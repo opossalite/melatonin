@@ -24,8 +24,38 @@ GStreamer is not chosen for popularity. It is the only option meeting every hard
 playbin (flags: audio+soft-volume | audio+native-audio in bit-perfect)
   audio-filter: [rgvolume ! rglimiter !] tee ─┬─► playsink → audio-sink
                                              └─► queue(leaky, 300 ms) ! audioconvert ! F32 ! appsink(sync=false, async=false)
-  audio-sink:   GstDevice.create_element() | pipewiresink | pulsesink | autoaudiosink
+  audio-sink:   shared output (default, PipeWire nodes): audioconvert ! audioresample ! F32 48 kHz stereo ! appsink
+                  → ring buffer → our own PipeWire stream (pwout.rs)
+                fallback / exclusive: GstDevice.create_element() (alsasink hw:…) | pulsesink | autoaudiosink
 ```
+
+### The native PipeWire output (2026-12-17)
+
+Modeled on Tauon's PHAzOR, the player the user hears no pops with. GStreamer still decodes (formats, gapless, ReplayGain);
+the last step is ours: a `pw_stream` (F32, AUTOCONNECT | MAP_BUFFERS | RT_PROCESS, `node.latency` 256/48000) whose
+real-time callback reads a 300 ms ring (`rtrb`) filled by the appsink.
+- **Pause** closes a gain gate (raised cosine over `fade_ms`, at least 3 ms) and then stops reading the ring; the rest
+  stays queued and GStreamer blocks on the full ring. The call returns at once; silence is audible ~15-20 ms later.
+  **Resume** ramps up from the next sample. No flush, no seek-back, nothing lost.
+- **The stream stays open** while paused or stopped, sending silence, so the DAC never sleeps between tracks and pauses.
+  After `keep_device_awake_secs` of silence it is deactivated so the device may sleep.
+- **Seek/stop/load**: ramp down, flush GStreamer; a pad probe on the appsink resets the ring at FLUSH_STOP. Starting from
+  silence waits for ~21 ms of samples, and a ring that runs dry fades over its last samples instead of cutting.
+- **Position, track start, end**: each written buffer carries its stream time; the callback counts frames handed to the
+  device, minus PipeWire's reported delay. `TrackStarted` fires when the new track's first sample is heard, EOS when the
+  ring has played out.
+- **Volume** and the **spectrum tap** are fed from the callback (volume glides over 30 ms).
+- Used unless: exclusive or bit-perfect, `MELATONIN_AUDIO_SINK` set (tests), `MELATONIN_AUDIO_OUTPUT=gst`, an ALSA-only
+  device, or PipeWire is not running. Those use the GStreamer sinks with `fade.rs` (hold, seek-back) and `keepawake.rs`.
+
+Measured on the user's Modius (`examples/pause_probe.rs`, 2026-12-17): every start, pause, resume (also after 8 s and
+after the device slept), seek and stop at 0.002-0.007 (a clean tone), pause silent after 14-18 ms, resume audible after
+10-14 ms, nothing of a track's opening lost, no glitches.
+
+Why `pipewiresink` was not enough (A3, A4 in docs/UI_FEEDBACK_2026-12-13.md): it is a GStreamer sink, so pause and seek
+still go through GStreamer's flush and state changes, and on PipeWire 1.6 it dropped ~90 ms at each stream start and
+popped at pause/seek/stop. pulsesink (through pipewire-pulse) was smoother, which is why it became the default first.
+The pops were never PipeWire's: they came from stopping and starting the stream.
 
 - The filter bin's ghost pads **must be named `sink` and `src`**. playsink links the filter by pad name (found the hard way).
 - The analysis branch can never stall playback: leaky queue, unsynced appsink, `drop=true`.

@@ -1,7 +1,7 @@
 //! The spectrum's settings window (docs/UI_FEEDBACK_2026-12-13.md B3.6): three columns of every spectrum option.
 //!
 //! Every change is written to the overrides file at once, so the spectrum behind the window shows it (live
-//! preview). "Cancel" writes the settings back as they were when the window opened; "OK" keeps them.
+//! preview). There is no Cancel: "OK" (or Escape, or a click outside) closes the window.
 
 use adw::prelude::*;
 use melatonin_core::config::{SpectrumColorScheme, SpectrumConfig};
@@ -13,7 +13,7 @@ const KEY: &str = "spectrum";
 
 /// Open the window over `anchor`.
 pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>) {
-    let before = ctx.state.borrow().config.spectrum.clone();
+    let current = ctx.state.borrow().config.spectrum.clone();
     let dialog = adw::Dialog::builder()
         .title("Spectrum settings")
         .content_width(900)
@@ -26,9 +26,9 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>) {
     columns.set_margin_start(18);
     columns.set_margin_end(18);
     columns.set_homogeneous(true);
-    columns.append(&bars_column(ctx, &before));
-    columns.append(&background_column(ctx, &before));
-    columns.append(&colors_column(ctx, &before));
+    columns.append(&bars_column(ctx, &current));
+    columns.append(&background_column(ctx, &current));
+    columns.append(&colors_column(ctx, &current));
 
     let scroll = gtk::ScrolledWindow::builder()
         .child(&columns)
@@ -37,13 +37,11 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>) {
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
 
-    let cancel = gtk::Button::with_label("Cancel");
     let ok = gtk::Button::with_label("OK");
     ok.add_css_class("suggested-action");
     let bar = adw::HeaderBar::new();
     bar.set_show_end_title_buttons(false);
     bar.set_show_start_title_buttons(false);
-    bar.pack_start(&cancel);
     bar.pack_end(&ok);
 
     let view = adw::ToolbarView::new();
@@ -52,53 +50,14 @@ pub fn open(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>) {
     dialog.set_child(Some(&view));
     dialog.set_default_widget(Some(&ok));
 
-    // OK keeps what the preview showed; Cancel (and Escape, and closing) writes the old settings back.
-    let keep = std::rc::Rc::new(std::cell::Cell::new(false));
+    // Every change is already saved (live preview); OK, Escape and a click outside all just close.
     {
-        let (d, keep) = (dialog.clone(), keep.clone());
-        ok.connect_clicked(move |_| {
-            keep.set(true);
-            d.close();
-        });
         let d = dialog.clone();
-        cancel.connect_clicked(move |_| {
+        ok.connect_clicked(move |_| {
             d.close();
-        });
-    }
-    {
-        let ctx = ctx.clone();
-        dialog.connect_closed(move |_| {
-            if !keep.get() {
-                restore(&ctx, &before);
-            }
         });
     }
     dialog.present(Some(anchor));
-}
-
-/// Write every spectrum setting back to the values in `before`.
-fn restore(ctx: &Ctx, before: &SpectrumConfig) {
-    let Ok(text) = toml::to_string(&toml::Table::from_iter([(
-        KEY.to_string(),
-        toml::Value::try_from(before).unwrap_or(toml::Value::Table(Default::default())),
-    )])) else {
-        return;
-    };
-    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
-        return;
-    };
-    let Some(table) = doc.get(KEY).and_then(|i| i.as_table()) else {
-        return;
-    };
-    for (key, item) in table.iter() {
-        if let Some(sub) = item.as_table() {
-            for (k, v) in sub.iter() {
-                ctx.set_config_item(&[KEY, key, k], v.clone());
-            }
-        } else {
-            ctx.set_config_item(&[KEY, key], item.clone());
-        }
-    }
 }
 
 fn column(title: &str) -> (gtk::Box, adw::PreferencesGroup) {
@@ -303,16 +262,38 @@ fn colors_column(ctx: &Ctx, c: &SpectrumConfig) -> gtk::Box {
             b
         })
         .collect();
-    let row = adw::ActionRow::builder()
-        .title("Bars, bottom to top")
-        .subtitle("Add or remove stops in the config file.")
+    // The swatches go on their own line under the title: as a suffix they squeeze the title to one letter a line.
+    let title = gtk::Label::builder()
+        .label("Bars, bottom to top")
+        .xalign(0.0)
+        .wrap(true)
         .build();
-    let strip = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    strip.set_valign(gtk::Align::Center);
+    title.add_css_class("title");
+    let subtitle = gtk::Label::builder()
+        .label("Add or remove stops in the config file.")
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    subtitle.add_css_class("subtitle");
+    subtitle.add_css_class("dim-label");
+    let strip = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .column_spacing(4)
+        .row_spacing(4)
+        .max_children_per_line(12)
+        .build();
     for b in &stops {
         strip.append(b);
     }
-    row.add_suffix(&strip);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    body.set_margin_top(10);
+    body.set_margin_bottom(10);
+    body.set_margin_start(12);
+    body.set_margin_end(12);
+    body.append(&title);
+    body.append(&subtitle);
+    body.append(&strip);
+    let row = adw::PreferencesRow::builder().activatable(false).child(&body).build();
     custom.add(&row);
     for b in &stops {
         let (ctx, stops) = (ctx.clone(), stops.clone());

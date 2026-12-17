@@ -188,7 +188,30 @@ Test session, each step a yes/no from the user:
 Possibly the same cause: **one-ear playback** ("aldn – dog eat dog", while clicking between tracks of one album; all its files are 44.1 kHz,
 16-bit stereo, so this is not the 12-12 format bug). If it happens again, the user runs `pw-link -l | grep -A3 -i melatonin` during it.
 
-### A4. Fades on pause, stop and resume: make pausing snappy and pop-free (open, plan)
+### A4. Fades on pause, stop and resume: make pausing snappy and pop-free (done 2026-12-16, measured)
+
+> **Result (2026-12-16, Opus, measured on the user's Modius with `crates/melatonin-audio/examples/pause_probe.rs`):**
+> - Pause lag is the output buffer: 200 ms → silent after ~150 ms; 100 → ~110; 60 → ~85; 40 → ~50-70. No dropouts at any
+>   size. Default is now `output_buffer_ms = 50` (pause silent in ~50-80 ms). The play button flips at once anyway.
+> - Fade-outs (pause, stop) were always clean (jump 0.006). The pops were all at **fade-in**: after a flush the sink dropped
+>   the first ms of the new stream, ramp included, and sound came back mid-waveform. Fix: after the flush of a pause or a
+>   seek the fade holds silence for about the buffer length, then ramps, and the engine seeks back by the same amount, so
+>   the silence covers audio already heard (`fade.rs` `held_seek`). Track starts get no hold: measured, nothing of a
+>   track's opening is lost (user: "rather 50 ms of lag than 50 ms cut out of a song"). Sink `sync=false` was tried and
+>   rejected (resume clean, but pause/seek/stop popped).
+> - After a pause longer than PipeWire's idle timeout (~5 s), the DAC slept and woke ~110 ms late, mid-waveform. Fix
+>   (Tauon's approach: it keeps its stream running with silence and lets go after 60 s): `keepawake.rs`, a silent stream to
+>   the same device for `playback.keep_device_awake_secs` (60) after pause/stop/end and at launch.
+> - After both fixes: every start, pause, resume (also after 8 s), seek and stop measures 0.006-0.007 (a clean tone).
+> - Option 4 (pause without blocking the player thread) is still open; the UI no longer waits on it.
+>
+> **Superseded (2026-12-17, Opus): native PipeWire output** (`pwout.rs`, docs/AUDIO.md). Why pulse had been chosen:
+> pipewiresink, like any GStreamer sink, starts and stops the stream on every pause, seek and track start, and on
+> PipeWire 1.6 it lost ~90 ms at each start and popped at pause/seek/stop (retested 2026-12-16). Tauon avoids this by
+> owning the stream: it never stops it, it fades in its own buffer. We now do the same: pause returns at once and is
+> silent in ~15-20 ms, every action measures 0.002-0.007 (no pops), nothing is cut, option 4 is done. pulsesink with
+> the fixes above stays as the fallback (no PipeWire, exclusive/bit-perfect, `MELATONIN_AUDIO_OUTPUT=gst`).
+
 
 > **Progress (2026-12-13, Sonnet):** option 1 is built as an experiment, off by default: `playback.output_buffer_ms` (0 = sink default 200 ms; `tune_sink` sets `buffer-time` and `latency-time` on `pulsesink`). Nothing was measured, because measuring needs real sound on the user's DAC. Next step for whoever picks this up: write `examples/pause_probe.rs`, try 40 / 60 / 100 and read the `fade-out audible waited_ms` trace plus `pw-top` ERR counts for each; pick the smallest value with no new errors, then make it the default.
 **State (2026-12-13):** a 15 ms fade on the sink's input (`fade.rs`) removed most pops, but **pausing feels laggy**: `pause()` waits until

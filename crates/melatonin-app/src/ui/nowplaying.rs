@@ -843,7 +843,11 @@ impl Inner {
             self.source_list.append(&row("Nothing found online", false, false));
             actions.push(RowAction::None);
         }
-        if self.track.borrow().is_some() {
+        if self.track.borrow().is_none() {
+            // Nothing playing: say so instead of showing an empty popover.
+            self.source_list.append(&row("None (nothing playing)", false, false));
+            actions.push(RowAction::None);
+        } else {
             self.source_list
                 .append(&row("Search online again", false, !self.searching.get()));
             actions.push(RowAction::Search);
